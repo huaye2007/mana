@@ -59,14 +59,14 @@ public interface EntityMapper {
 
     /**
      * Whether a failure of {@link #write} says the database cannot be written now, so that the batch waits whole for the
-     * next round, and after two such failures in a row nothing more is written here in this round. By default, a lost or
-     * refused connection, a timeout, a deadlock or lock wait (JDBC, MongoDB and {@code java.net}), and a collection a
-     * business thread changed while it was being read.
+     * next round, and after two such failures in a row nothing more is written here in this round. The default checks
+     * common JDBC, network and timeout exceptions, and concurrent modification while reading a collection.
+     * Recognize the database's own transient errors and uncertain commits here. A retryable INSERT may have
+     * succeeded and will be written as DELETE_INSERT on retry.
      *
-     * <p>Any other failure may be a row's or the database's, which no list of errors tells for sure, so the batch is
-     * written again one row at a time. When some rows are written, the database works, and those that fail are handed to
-     * the DataErrorHandler and dropped; when none is, all are kept for the next round. Recognizing more failures here
-     * only saves that second pass: no row is dropped for a failure this method does not know.
+     * <p>Other failures split the batch into individual rows, keeping a group's replacements together. A rejected
+     * insert stays an insert. If no part succeeds, the batch waits. Otherwise rejected rows go to the
+     * DataErrorHandler unless a pending delete or replacement may still hold their keys.
      */
     default boolean isRetryable(Throwable failure) { return RetryableFailures.isRetryable(failure); }
 }

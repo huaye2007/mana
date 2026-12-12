@@ -210,6 +210,10 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   failed write back: a change stays until it is written, and a row changed while it is written gets a new change.
   The replacements (`DELETE_INSERT`) of one group's rows are never split, between batches or when a batch is written
   in parts: rows that trade map keys under a unique key only go through together, deletes before inserts.
+  To move a row between groups, delete the original and copy its data into a new object for the destination.
+  Grouped inserts and deletes share a round boundary across segments, including when the copy retains the same id.
+  Treat a retryable insert as possibly applied without acknowledgement. A rejected insert stays an insert.
+  Backends handle vendor-specific retry rules and write each batch transactionally or each row idempotently.
   Repositories have no hooks, and the builder no settings, for what only some applications need. Every read of the
   database, by either kind of repository, goes through the `EntityMapper` with its `EntityType`, so an application
   that answers some loads itself (the data of a role created minutes ago, which no table has yet) extends

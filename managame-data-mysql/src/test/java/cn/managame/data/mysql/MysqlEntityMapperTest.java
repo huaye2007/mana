@@ -58,6 +58,46 @@ class MysqlEntityMapperTest {
     private List<List<Object>> items() { return database.rows("SELECT uid, player_id, slot, config_id, amount FROM item ORDER BY uid"); }
 
     @Test
+    void aFailedRollbackNeverCommitsPartialChangesByRestoringAutoCommit() {
+        database.refuseRollback = true;
+        SQLException error = assertThrows(SQLException.class, () -> Jdbc.inTransaction(database, connection -> {
+            try (var insert = connection.createStatement()) {
+                insert.execute("INSERT INTO player VALUES (1, 'ann', 1, 0, NULL)");
+            }
+            throw new SQLException("second insert failed");
+        }));
+        assertEquals("rollback refused", error.getSuppressed()[0].getMessage());
+        assertTrue(players().isEmpty());
+    }
+
+    @Test
+    void aRejectedInsertCannotBlockOtherPlayersOrOverwriteAnExistingId() {
+        database.execute("INSERT INTO player VALUES (1, 'original', 1, 0, NULL), (2, 'old', 1, 0, NULL)");
+        players.insert(new Player(1, "dup"));
+        assertThrows(DataException.class, data::flush);
+        players.update(2L, player -> player.name = "new");
+        players.insert(new Player(3, "ok"));
+        assertThrows(DataException.class, data::flush);
+        assertEquals(List.of("original", "new", "ok"), players().stream().map(row -> row.get(1)).toList());
+        assertEquals(1, reported.all().size());
+    }
+
+    @Test
+    void aBadReplacementDoesNotBlockInsertsOrUpdates() {
+        database.execute("INSERT INTO player VALUES (1, 'ann', 1, 0, NULL), (2, 'old', 1, 0, NULL)");
+        players.delete(1L);
+        players.insert(new Player(1, "too-long-name"));
+        players.update(2L, player -> player.name = "new");
+        players.insert(new Player(3, "ok"));
+        assertThrows(DataException.class, data::flush);
+        assertEquals(List.of("ann", "new", "ok"), players().stream().map(row -> row.get(1)).toList());
+        assertEquals(1, data.stats().entities().getFirst().waiting());
+        players.update(1L, player -> player.name = "fixed");
+        data.flush();
+        assertEquals("fixed", players().getFirst().get(1));
+    }
+
+    @Test
     void writesRowsWithJsonColumns() {
         Player player = new Player(1, "ann");
         player.items.put(1001, 5L);
@@ -230,6 +270,9 @@ class MysqlEntityMapperTest {
         assertTrue(mapper.isRetryable(new IllegalStateException(new SQLException("read-only", "HY000", 1290))), "as a cause");
         assertTrue(mapper.isRetryable(new SQLTransientConnectionException("no connection")), "what every mapper tries again");
         assertTrue(mapper.isRetryable(new SQLException("lock wait", "HY000", 1205)));
+        var suppressed = new SQLException("batch rejected");
+        suppressed.addSuppressed(new SQLException("deadlock", "HY000", 1213));
+        assertTrue(mapper.isRetryable(suppressed));
         assertFalse(mapper.isRetryable(new SQLException("Data too long for column", "22001", 1406)));
         assertFalse(mapper.isRetryable(new SQLException("Duplicate entry", "23000", 1062)));
         assertFalse(mapper.isRetryable(new IllegalArgumentException("cannot encode")));

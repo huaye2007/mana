@@ -12,7 +12,7 @@ import java.util.List;
  * LogWriter reporter = (logType, logs) -> logService.post(logType.getSimpleName(), json.encode(logs));
  * }</pre>
  *
- * <p>Runs on the write threads, several log types at once but one type by one thread at a time.
+ * <p>One log writer thread handles each GameData's log queues in order. A manual flush runs on its caller.
  */
 @FunctionalInterface
 public interface LogWriter {
@@ -28,9 +28,9 @@ public interface LogWriter {
 
     /**
      * Whether a failure of {@link #write} says the destination cannot take logs now, so that the batch waits whole for
-     * the next round. By default, a lost or refused connection, a timeout, a deadlock or lock wait (JDBC, MongoDB and
-     * {@code java.net}). A writer over HTTP that wants answers such as 503 tried again without more ado throws its own
-     * exception for them and recognizes it here.
+     * the next round. By default, a lost or refused connection, a timeout, a JDBC rollback or lock timeout.
+     * The writer recognizes driver-specific failures. A writer over HTTP that wants answers such as 503 tried
+     * again throws its own exception for them and recognizes it here.
      *
      * <p>Any other failure may be a log's or the destination's, so the batch is written again one log at a time: when
      * some are written, those that fail are handed to the DataErrorHandler and dropped; when none is, all are kept for

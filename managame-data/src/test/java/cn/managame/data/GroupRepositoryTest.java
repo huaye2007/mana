@@ -24,6 +24,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -40,6 +42,42 @@ class GroupRepositoryTest {
     /** The stored items as uid, slot and amount. */
     private List<List<Object>> rows() {
         return database.rows(Item.class).stream().map(row -> List.of(row.get("uid"), row.get("slot"), row.get("amount"))).toList();
+    }
+
+    @Test
+    void aRejectedDeleteHoldsItsIdAndConflictsWhileIndependentRowsProceed() {
+        List<Object> attempted = new ArrayList<>();
+        MemoryMapper storage = new MemoryMapper() {
+            boolean rejectDelete = true;
+            @Override public void write(EntityType type, DataOperation operation, List<? extends Change> batch)
+                    throws ConnectException, InterruptedException {
+                if (operation == DataOperation.DELETE && rejectDelete) {
+                    rejectDelete = false;
+                    throw new IllegalStateException("delete refused");
+                }
+                if (operation == DataOperation.INSERT) for (Change row : batch) attempted.add(row.id());
+                super.write(type, operation, batch);
+            }
+        };
+        ReportedFailures failures = new ReportedFailures();
+        try (GameData other = GameData.builder().repositories(storage, List.of(Items.class)).errorHandler(failures)
+                .flushInterval(Duration.ofMinutes(1)).build()) {
+            Items bag = other.repository(Items.class);
+            storage.put(Item.class, new Item(1, 7, 1, 100, 1));
+            bag.delete(bag.get(GroupKeys.of(7L), 1));
+            bag.insert(new Item(1, 8, 1, 100, 1)); // same id
+            bag.insert(new Item(2, 7, 1, 101, 1)); // same slot
+            bag.insert(new Item(3, 9, 1, 102, 1)); // independent
+            assertThrows(DataException.class, other::flush);
+            assertFalse(attempted.contains(1L), "an upsert here could be erased by the late delete");
+            assertEquals(List.of(1L, 3L), storage.rows(Item.class).stream().map(row -> row.get("uid")).toList());
+            assertEquals(3, other.stats().entities().getFirst().waiting());
+            other.flush();
+            assertEquals(List.of(), failures.all());
+            assertEquals(3, storage.rows(Item.class).size());
+            bag.evict(GroupKeys.of(8L));
+            assertEquals(1L, bag.get(GroupKeys.of(8L), 1).uid);
+        }
     }
 
     @Test
@@ -135,15 +173,49 @@ class GroupRepositoryTest {
         database.put(Item.class, new Item(1, 100, 0, 5001, 1));
         Item item = items.get(GroupKeys.of(100L), 0);
         items.delete(item);
-        item.playerId = 200;
-        items.insert(item);   // traded to another player with its uid
+        Item copy = new Item(item.uid, 200, item.slot, item.configId, item.amount);
+        items.insert(copy);
         items.evict(GroupKeys.of(100L));
         items.evict(GroupKeys.of(200L));
 
         assertTrue(items.getGroup(GroupKeys.of(100L)).isEmpty());
-        assertSame(item, items.get(GroupKeys.of(200L), 0));
+        assertSame(copy, items.get(GroupKeys.of(200L), 0));
         data.flush();
         assertEquals(List.of(200L), database.rows(Item.class).stream().map(row -> row.get("playerId")).toList());
+    }
+
+    @Test
+    void aCopiedItemCannotBeInsertedAheadOfItsEarlierDeleteDuringAFlush() throws Exception {
+        GroupKeys from = GroupKeys.of(1L), to = GroupKeys.of(21L);
+        database.put(Item.class, new Item(1, 1, 0, 5001, 3));
+        database.put(Item.class, new Item(4, 1, 1, 5002, 4));
+        Item first = items.get(from, 0), second = items.get(from, 1);
+        items.insert(new Item(2, 2, 0, 5001, 1)); // something else starts the round
+        // Hold the writer between the source and destination segments (32 and 52).
+        var changes = GroupRepository.class.getDeclaredField("changes");
+        changes.setAccessible(true);
+        var segments = changes.getType().getDeclaredField("segments");
+        segments.setAccessible(true);
+        Object[] locks = (Object[]) segments.get(changes.get(items));
+        var flush = new FutureTask<Void>(data::flush, null);
+        synchronized (locks[40]) {
+            Thread writer = Thread.ofPlatform().start(flush);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (writer.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) Thread.sleep(1);
+            assertEquals(Thread.State.BLOCKED, writer.getState());
+            items.delete(first);
+            items.insert(new Item(first.uid, 21, 0, first.configId, first.amount));
+            items.delete(second);
+            items.insert(new Item(5, 21, 1, second.configId, second.amount));
+        }
+        flush.get(5, TimeUnit.SECONDS);
+        data.flush();
+        items.evict(from);
+        items.evict(to);
+        assertTrue(items.getGroup(from).isEmpty());
+        assertEquals(1, items.get(to, 0).uid);
+        assertEquals(5, items.get(to, 1).uid);
+        assertEquals(4, items.get(to, 1).amount);
     }
 
     /** Three items of one bag, each moved to the next one's slot before a round wrote any of it. */

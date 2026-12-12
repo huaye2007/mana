@@ -14,6 +14,8 @@ import cn.managame.data.spi.EntityType;
 import com.mongodb.MongoBulkWriteException;
 import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoException;
+import com.mongodb.MongoServerUnavailableException;
+import com.mongodb.MongoTimeoutException;
 import com.mongodb.ServerAddress;
 import com.mongodb.bulk.BulkWriteResult;
 import com.mongodb.bulk.WriteConcernError;
@@ -154,5 +156,12 @@ class MongoMappingTest {
         var result = BulkWriteResult.acknowledged(0, 0, 0, 0, List.of(), List.of());
         assertTrue(mapper.isRetryable(new MongoBulkWriteException(result, List.of(), timeout, new ServerAddress(), Set.of())));
         assertFalse(mapper.isRetryable(new MongoException(11000, "duplicate key")));
+        var wrapped = new IllegalStateException();
+        wrapped.addSuppressed(new MongoTimeoutException("no primary"));
+        assertTrue(mapper.isRetryable(wrapped));
+        assertTrue(mapper.isRetryable(new MongoServerUnavailableException("server away")));
+        MongoException commit = new MongoException("uncertain commit");
+        commit.addLabel(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL);
+        assertTrue(mapper.isRetryable(commit));
     }
 }

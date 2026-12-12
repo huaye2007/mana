@@ -9,6 +9,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import cn.managame.data.Fixtures.Player;
 import cn.managame.data.Fixtures.Players;
 import cn.managame.data.Fixtures.ReportedFailures;
+import cn.managame.data.spi.Change;
+import cn.managame.data.spi.DelegatingEntityMapper;
+import cn.managame.data.spi.EntityType;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -80,6 +83,28 @@ class FailureTest {
         data.flush();   // written again as DELETE_INSERT, so the stored row is no duplicate
         assertEquals(List.of("ann"), names());
         assertEquals(List.of(), reported.all());
+    }
+
+    @Test
+    void replaysAnIdempotentBatchThatPartiallySucceededWithoutATransaction() {
+        var stored = new MemoryMapper();
+        var mapper = new DelegatingEntityMapper(stored) {
+            @Override public void write(EntityType type, DataOperation operation, List<? extends Change> batch) {
+                for (Change row : batch) {
+                    if (row.id().equals(2L)) throw new IllegalArgumentException("bad row");
+                    stored.put(Player.class, row.entity()); // upsert immediately, no rollback
+                }
+            }
+        };
+        try (var other = GameData.builder().repositories(mapper, List.of(Players.class)).errorHandler(reported)
+                .flushInterval(Duration.ofMinutes(1)).build()) {
+            Players users = other.repository(Players.class);
+            for (int i = 1; i <= 3; i++) users.insert(new Player(i, "p" + i));
+            assertThrows(DataException.class, other::flush);
+            assertEquals(List.of(1L, 3L), stored.rows(Player.class).stream().map(row -> row.get("id")).toList());
+            assertEquals(1, reported.all().size());
+            assertEquals(2L, ((Player) reported.all().getFirst().value()).id);
+        }
     }
 
     @Test

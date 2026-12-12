@@ -124,10 +124,10 @@ a preloaded table with one SELECT.
 
 ## Writing entities
 
-- **Each batch is one transaction**, so a batch that failed left nothing behind: written again, or split into single
-  rows, it cannot leave duplicates. A delete followed by an insert is a DELETE and an INSERT in one transaction, all the
-  deletes of the batch before its inserts; managame-data keeps the replacements of one group's rows in one batch, so
-  items that trade slots under a unique `(player_id, slot)` are written whatever their number.
+- **Each batch runs in one transaction.** A rejected statement rolls back before the writer tries smaller batches.
+  Losing the commit acknowledgement can leave the outcome uncertain. A retryable insert is replayed as a replacement,
+  while a duplicate key rejection alone never turns an insert into a replacement. In a replacement batch all deletes
+  precede all inserts in one transaction. Items of a group that trade slots under a unique `(player_id, slot)` stay together.
 - **INSERT** uses a JDBC batch. With `rewriteBatchedStatements=true`, the driver can combine the rows.
 - **UPDATE** writes by id. When the id is unique and every unique index includes it, the mapper batches
   `INSERT ... ON DUPLICATE KEY UPDATE`. With other unique keys, MySQL 8.0.19 or later can join the table with
@@ -139,7 +139,7 @@ a preloaded table with one SELECT.
 - Indexes are checked at startup. Rebuild the mapper after changing them. If an existing group index supports
   lookup but the group and map key columns lack a unique constraint, the mapper logs a warning and leaves
   the application's indexes in place.
-- **What is tried again.** A lost or refused connection, a timeout, a deadlock or lock wait, as with every mapper, and
+- **What is tried again.** A lost or refused connection, a timeout, a deadlock (1213) or lock wait (1205), and
   what MySQL cannot do now, which says nothing about the rows: read-only, as a primary is once another took over (errors
   1290, 1792, 1836), the disk or a table full (1021, 1114), out of memory or resources (1037, 1038, 1041), the user's
   connections or resources used up (1203, 1226) and a statement killed (1317). Such a batch waits whole for the next
