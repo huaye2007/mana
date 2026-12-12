@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | `cn.managame.benchmark.common` | `MetadataBenchmark`、`IdGeneratorBenchmark`、`MetricsBenchmark` | 构建 metadata、读取一个值、包装收到的字节、再设置一个值；生成 id；用 no-op 指标计数，与什么都不做对比；经 `Metrics` 用 LongAdder 计数，与直接用 LongAdder 对比，单线程和四线程（ns/op） |
 | `cn.managame.benchmark.network` | `EchoThroughputBenchmark`、`EchoLatencyBenchmark`，以及对应的 `…ProcessBenchmark` | 在回环地址上回显带长度前缀的消息：多个消息在途时的每秒吞吐，以及单条消息的往返时间 |
-| `cn.managame.benchmark.runtime` | `ExecuteThroughputBenchmark`、`DispatchThroughputBenchmark` | 每秒经过 `GameRuntime.execute` 执行的任务数（不带和带一个拦截器）、经 `Continuation` 回到路由的任务数，以及每秒经 `Dispatcher` 交给注解处理器的玩家请求数（不带和带一个拦截器） |
+| `cn.managame.benchmark.runtime` | `ExecuteThroughputBenchmark`、`DispatchThroughputBenchmark`、`RouteLoadBenchmark` | 带和不带拦截器或指标的任务与请求吞吐，跨路由调用、续接、热键、新键、雪花 ID、满队列交接，以及任务和定时器延迟 |
 | `cn.managame.benchmark.rpc` | `CallThroughputBenchmark`、`CallLatencyBenchmark`、`NotifyThroughputBenchmark`，以及对应的 `…ProcessBenchmark` | 多个请求在途时每秒应答的调用数和处理的通知数，以及单个调用的往返时间 |
 | `cn.managame.benchmark.ai` | `ToolInvokeBenchmark`、`SseParserBenchmark`、`AiHttpBenchmark`、`AiHttpProcessBenchmark` | 直接调用 `McpTools` 的开销（无参、显式参数、DTO record、带拦截器、带指标；ns/op）、W3C SSE 增量解析开销，以及回环 HTTP 下 `AiClient.call`、`AiClient.stream` 与 `McpHttpHandler`（`tools/call`）在单进程和双进程下的每秒吞吐 |
 | `cn.managame.benchmark.data` | `RepositoryBenchmark`、`UpdateThroughputBenchmark`、`WriteThroughputBenchmark`、`LogThroughputBenchmark` | 实体都在内存里时业务线程的开销（读取玩家或背包，登记玩家或背包里一件物品的修改，实体在手里或在同一次调用里按 key 取出；ns/op），四个线程同时登记修改的每秒次数，经一个什么都不保存的 Mapper 每秒写出的修改数，以及四个线程入队、经一个什么都不保存的 Writer 写出的每秒日志数：不含数据库的 managame-data 自身开销 |
@@ -17,6 +17,10 @@
 | `cn.managame.benchmark.mongo` | `SaveBenchmark`、`LoadBenchmark` | 同样的测试，对真实 MongoDB（`MANAGAME_DATA_MONGO_URI`） |
 
 network 回显基准给传输层施加的负载和 rpc 基准相同，所以两者的差值就是 RPC 本身带来的开销。每个基准跑两种形态：两端都在同一个基准 JVM 里；以及对应的 `…ProcessBenchmark`，服务端在单独的进程里，见[两个进程](#两个进程)。
+
+`RouteLoadBenchmark` 用一个提交线程。`hotKey` 和 `snowflake` 每批执行 1,024 个相同计算量的任务，分别发往一个热键和同一生成器在同一时刻生成的不同 ID。两者各测两档计算量（`Blackhole.consumeCPU` 的参数为 512 和 8,192）。任务极短时，唤醒更多线程的开销可能超过并行执行带来的收益。
+
+`newKeys` 每次都创建新上下文、使用新键，虚拟线程队列的空闲超时为 50 ms。`handOnFull` 卡住正在执行的任务，让一个等待任务占满队列，再交接 1,024 个任务。这四项统计每秒任务数。`roundTrip` 测单个任务从提交到唤醒调用方的时间，`timerBurst` 测 1,024 个立即到期的定时器整批执行完成的时间，包含时间轮的 tick，均以微秒采样。吞吐基准的 Metered 版本也会为带拦截器的 runtime 开启计数器。旧版 `ExecuteThroughputMeteredBenchmark.executeIntercepted` 漏开了这些计数器。
 
 ## 运行
 

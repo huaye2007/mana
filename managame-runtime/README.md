@@ -149,11 +149,18 @@ message's route key.
   per key besides the running one, 60 seconds idle and 1 048 576 keys. A key over its limit, or a new key while
   `maxKeys` queues exist, idle ones included, is refused with `ROUTE_EXECUTOR_OVERLOADED`. The key limit bounds what a
   domain keyed by what clients send can hold, such as a login by account before it is checked.
-- `striped(threads)`: fixed platform threads, a key always on thread `hash(key) % threads`. No state per key, but
-  a blocking task holds up every key on its thread. `striped(threads, maxPendingPerThread)`, 65 536 by default.
+- `striped(threads)` assigns each key to one fixed platform thread. Multiplicative hashing spreads even a batch of
+  IDs with identical low bits, such as IDs from one server in one tick. The thread index is internal and may change
+  between versions. A blocking task holds up every key on its thread. `striped(threads, maxPendingPerThread)`
+  allows 65 536 waiting per thread by default.
 - Or your own `RouteExecutor`: `execute`, plus `shutdown` and `awaitTermination`, which finish its work from its own
   state; `handOn` if it refuses for load, so tasks can hand work on past it; and `pending`, which shutdown waits on, with
   `maxPending` and `routes`, for [metrics](#metrics), if it can tell.
+
+Use virtual threads when tasks can block on database calls. For short CPU work, measure striped threads with the
+actual key distribution. Both executors serialize one key. Size the waiting limit for the delay the domain can
+tolerate. For example, 100 tasks ahead taking 1 ms each already add 100 ms. Check `tasks.wait_bucket`,
+`routes.max_pending` and `tasks.refused` under bursts. Work handed on can exceed the limit.
 
 **Route keys.** A domain's resolver gives the key of every message arriving for it, once for the whole domain:
 
@@ -629,6 +636,8 @@ public FullHttpResponse encodeFailure(int errorCode, String[] args) throws IOExc
   runtime holds the request's buffer, gives it back at the end of `run` and in `refused`. A lambda holds nothing, and has
   neither to think of.
 - What a task throws goes to the error handler, which logs by default (`builder.errorHandler((context, cause) -> ...)`).
+  If the error handler throws or a counter update fails, the runtime logs the failure and continues processing
+  the route. A failed counter update does not prevent a reply.
 - Limits and shutdown are for what comes in from outside. `execute` called from a game task is never refused for load
   or shutdown, so what was accepted finishes what it began. What a task began outside the runtime comes back through
   its `continuation()`, which no load refuses either: a route goes past its limit by no more than the results on their
@@ -639,9 +648,9 @@ public FullHttpResponse encodeFailure(int errorCode, String[] args) throws IOExc
   executors shut down once no domain has work left; `awaitTermination(timeout)` waits for that, and `close()` does both
   and must not be called from a task. Close the entries (servers, RPC, timers and the like) before the runtime, so what
   RPC callbacks bring back comes in while the runtime still takes it.
-- The runtime counts no task in flight: it waits on each domain's `pending`, what its executor holds anyway. Once nothing
-  is left, `striped` shuts down through its ThreadPoolExecutors' own shutdown, and `virtualThreads` makes no new queue and
-  retires each as it drains.
+- During shutdown the runtime waits on each domain's `pending`. It sends continuations, explicit handoffs and work
+  submitted by a game task directly to `RouteExecutor.handOn`. Once the executor itself shuts down, both `execute`
+  and `handOn` refuse new tasks even for an existing key. Already accepted tasks finish.
 
 ## Game time
 

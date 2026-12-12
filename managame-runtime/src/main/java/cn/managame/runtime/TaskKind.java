@@ -27,13 +27,13 @@ public final class TaskKind {
 
     /** A task of this kind ran for {@code nanos}; {@code completed} is false when it threw. */
     void ran(long nanos, boolean completed) {
-        calls.increment();
-        runNanos.increment(nanos);
-        if (!completed) failed.increment();
+        GameRuntime.count(calls, 1);
+        GameRuntime.count(runNanos, nanos);
+        if (!completed) GameRuntime.count(failed, 1);
     }
 
     /** A request of this kind was answered with {@code code}: a failure unless it is success or the runtime's own. */
     public void answered(int code) {
-        if (code != FrameworkErrorCodes.SUCCESS && (code < FIRST_RUNTIME_CODE || code > LAST_RUNTIME_CODE)) businessFailed.increment();
+        if (code != FrameworkErrorCodes.SUCCESS && (code < FIRST_RUNTIME_CODE || code > LAST_RUNTIME_CODE)) GameRuntime.count(businessFailed, 1);
     }
 }

@@ -241,12 +241,8 @@ public final class GameRuntime implements AutoCloseable {
         RouteExecutor executor = domain.executor();
         try {
             if (shutdown && !CURRENT.isBound()) throw new GameRuntimeException(RUNTIME_CLOSED, "the runtime is shut down");
-            try {
-                executor.execute(context.routeKey(), work);
-            } catch (GameRuntimeException full) {
-                if (!pastLimits && !CURRENT.isBound()) throw full;
-                executor.handOn(context.routeKey(), work);
-            }
+            if (pastLimits || CURRENT.isBound()) executor.handOn(context.routeKey(), work);
+            else executor.execute(context.routeKey(), work);
             if (shutdown) movedDuringShutdown = true;
         } catch (GameRuntimeException refused) {
             throw refuse(domain, context, refused);
@@ -262,7 +258,7 @@ public final class GameRuntime implements AutoCloseable {
             try {
                 request.fail(refusal.errorCode());
             } catch (RuntimeException e) {
-                refusal.addSuppressed(e);
+                joined(refusal, e);
             }
         }
         return refusal;
@@ -278,19 +274,19 @@ public final class GameRuntime implements AutoCloseable {
             });
             return true;
         } catch (Throwable cause) {
-            domains.get(context.domain()).failed().increment();
+            count(domains.get(context.domain()).failed(), 1);
             // An accepted request is always answered; fail does nothing if the task had already answered it.
             if (context instanceof RequestContext request) {
                 try {
                     request.fail(RUNTIME_EXECUTION_ERROR);
                 } catch (Throwable error) {
-                    cause.addSuppressed(error);
+                    joined(cause, error);
                 }
             }
             try {
                 errorHandler.accept(context, cause);
             } catch (Throwable error) {
-                error.addSuppressed(cause);
+                joined(error, cause);
                 LOG.log(Level.ERROR, "Game task error handler failed", error);
             }
             return false;
@@ -334,8 +330,17 @@ public final class GameRuntime implements AutoCloseable {
 
     private static Throwable joined(Throwable first, Throwable next) {
         if (first == null) return next;
-        first.addSuppressed(next);
+        if (first != next) first.addSuppressed(next);
         return first;
+    }
+
+    /** A backend failure must not interrupt an answer, refusal or the next task on this route. */
+    static void count(Counter counter, long amount) {
+        try {
+            counter.increment(amount);
+        } catch (Throwable failure) {
+            LOG.log(Level.ERROR, "Runtime counter update failed", failure);
+        }
     }
 
     /** An interceptor refused the task; fail does nothing if it answered the request, as it should. */
@@ -451,7 +456,7 @@ public final class GameRuntime implements AutoCloseable {
 
         void refused(int errorCode) {
             Counter counter = refusals.get(errorCode);
-            if (counter != null) counter.increment();
+            if (counter != null) count(counter, 1);
         }
 
         @Override public String toString() { return executor.toString(); }

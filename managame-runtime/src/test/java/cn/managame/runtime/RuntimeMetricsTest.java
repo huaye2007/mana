@@ -1,7 +1,9 @@
 package cn.managame.runtime;
 
 import static cn.managame.FrameworkErrorCodes.ROUTE_EXECUTOR_OVERLOADED;
+import static cn.managame.FrameworkErrorCodes.RUNTIME_CLOSED;
 import static cn.managame.FrameworkErrorCodes.RUNTIME_EXECUTION_ERROR;
+import static cn.managame.FrameworkErrorCodes.SUCCESS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -52,7 +54,7 @@ class RuntimeMetricsTest {
     private static final int GOLD_SHORT = 10_001;
 
     /** Stands in for a backend: adds up counters, and holds gauges until they are closed. */
-    private static final class Backend implements Metrics {
+    private static class Backend implements Metrics {
         private final Map<String, LongAdder> counts = new ConcurrentHashMap<>();
         private final Map<String, DoubleSupplier> gauges = new ConcurrentHashMap<>();
 
@@ -163,6 +165,30 @@ class RuntimeMetricsTest {
     }
 
     private long count(String what, String handler) { return backend.count(HANDLER + what, "handler", handler); }
+
+    @Test void brokenCountersDoNotLoseAnswersErrorsOrTheNextTask() throws Exception {
+        Metrics broken = new Backend() {
+            @Override public Counter counter(String name, String... tags) {
+                return amount -> { throw new IllegalStateException(name); };
+            }
+        };
+        List<Throwable> errors = new CopyOnWriteArrayList<>();
+        GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads())
+                .metrics(broken).errorHandler((context, cause) -> errors.add(cause)).build();
+        Dispatcher dispatcher = Dispatcher.builder(runtime).register(List.of(new Shop())).build();
+        List<Integer> codes = new CopyOnWriteArrayList<>();
+        Consumer<HandleResult> answer = result -> codes.add(result.code());
+        dispatcher.dispatch(PLAYER_ONE, new Broke(1), answer);
+        dispatcher.dispatch(PLAYER_ONE, new Boom(1), answer);
+        dispatcher.dispatch(PLAYER_ONE, new Buy(1), answer);
+        runtime.shutdown();
+        assertTrue(runtime.awaitTermination(Duration.ofSeconds(5)));
+        runtime.close();
+        dispatcher.dispatch(PLAYER_ONE, new Buy(1), answer);
+        assertEquals(List.of(GOLD_SHORT, RUNTIME_EXECUTION_ERROR, SUCCESS, RUNTIME_CLOSED), codes);
+        assertEquals(1, errors.size());
+        assertEquals("boom", errors.getFirst().getMessage());
+    }
 
     @Test void aHandlerReportsHowManyRanAndFailedInTheCodeOrByThrowing() {
         GameRuntime runtime = observed();

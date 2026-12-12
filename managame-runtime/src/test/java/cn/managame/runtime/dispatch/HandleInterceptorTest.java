@@ -215,6 +215,17 @@ class HandleInterceptorTest {
         assertEquals(List.of("task before", "a before Shop#buy Buy[item=5]", "buy", "a after", "task after"), trace, "the other afters run all the same");
     }
 
+    @Test void rethrowingTheHandlersExceptionStillRunsTheOuterAfter() throws Exception {
+        start(new Recorder("outer"), new HandleInterceptor() {
+            @Override public void after(HandleContext context, Method handler, Object message, Throwable failure) {
+                throw (RuntimeException) failure;
+            }
+        });
+        assertEquals("fail " + RUNTIME_EXECUTION_ERROR, ask(new Boom()));
+        assertEquals("boom", errors.remove().getMessage());
+        assertTrue(trace.contains("outer after boom"));
+    }
+
     @Test void aMessageThatReachesNoHandlerReachesNoInterceptor() throws Exception {
         start(new Recorder("a"));
         assertEquals("fail " + HANDLER_NOT_FOUND, ask(new Unknown()));

@@ -6,6 +6,7 @@ import static cn.managame.FrameworkErrorCodes.RUNTIME_CLOSED;
 import static cn.managame.FrameworkErrorCodes.RUNTIME_EXECUTION_ERROR;
 import static cn.managame.FrameworkErrorCodes.SUCCESS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -25,6 +26,8 @@ import java.util.Set;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
@@ -158,6 +161,26 @@ class DispatcherTest {
         dispatch(dispatcher, new Twice());
         assertEquals("ok:first", answer(), "only the first answer counts");
         assertNull(answers.poll(100, TimeUnit.MILLISECONDS), "each message was answered once");
+    }
+
+    @Test void onlyOneConcurrentAnswerTakesTheCallback() throws Exception {
+        BlockingQueue<HandleContext> held = new LinkedBlockingQueue<>();
+        @Domain(PLAYER) class Async {
+            @HandleMethod void later(HandleContext request, Later later) { held.add(request); }
+        }
+        dispatch(Dispatcher.builder(runtime).register(List.of(new Async())).build(), new Later("later"));
+        HandleContext request = held.poll(5, TimeUnit.SECONDS);
+        assertNotNull(request);
+        CountDownLatch start = new CountDownLatch(1);
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            var success = threads.submit(() -> { start.await(); return request.reply("first"); });
+            var failure = threads.submit(() -> { start.await(); return request.fail(NOT_ENOUGH); });
+            start.countDown();
+            boolean won = success.get();
+            assertEquals(!won, failure.get());
+            assertEquals(won ? "ok:first" : "fail:" + NOT_ENOUGH, answer());
+            assertTrue(answers.isEmpty());
+        }
     }
 
     @Test void onlyAVoidHandlerAnswersLater() throws Exception {
