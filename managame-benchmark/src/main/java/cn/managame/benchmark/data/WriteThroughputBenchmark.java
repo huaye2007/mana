@@ -1,5 +1,7 @@
 package cn.managame.benchmark.data;
 
+import cn.managame.benchmark.data.DataFixture.Item;
+import cn.managame.benchmark.data.DataFixture.Items;
 import cn.managame.benchmark.data.DataFixture.Player;
 import cn.managame.benchmark.data.DataFixture.Players;
 import java.util.concurrent.TimeUnit;
@@ -31,7 +33,9 @@ import org.openjdk.jmh.annotations.Warmup;
 public class WriteThroughputBenchmark {
     static final int ROWS = 1000;
     private final Player[] entities = new Player[ROWS];
+    private final Item[] bag = new Item[ROWS];
     private DataFixture fixture;
+    private Items items;
     private Players players;
 
     @Setup(Level.Trial) public void start() {
@@ -41,10 +45,26 @@ public class WriteThroughputBenchmark {
             entities[i] = new Player(i);
             players.insert(entities[i]);
         }
+        items = fixture.items();
+        for (int i = 0; i < ROWS; i++) items.insert(bag[i] = new Item(i, i, 0));
         fixture.data.flush();
     }
 
     @TearDown(Level.Trial) public void stop() { fixture.close(); }
+
+    /** Transfers to another group using a new object and the original id. */
+    @Benchmark @OperationsPerInvocation(ROWS) public void transfer() {
+        for (int i = 0; i < ROWS; i++) {
+            Item old = bag[i];
+            items.delete(old);
+            Item copy = new Item(old.uid, old.playerId == i ? i + ROWS : i, old.slot);
+            copy.amount = old.amount;
+            copy.configId = old.configId;
+            items.insert(copy);
+            bag[i] = copy;
+        }
+        fixture.data.flush();
+    }
 
     @Benchmark @OperationsPerInvocation(ROWS) public void update() {
         for (Player player : entities) {

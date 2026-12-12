@@ -17,7 +17,11 @@ import cn.managame.data.annotation.MapKey;
 import cn.managame.data.mongo.annotation.Collection;
 import cn.managame.data.spi.Change;
 import cn.managame.data.spi.EntityType;
+import com.mongodb.ConnectionString;
+import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoException;
+import com.mongodb.event.CommandListener;
+import com.mongodb.event.CommandStartedEvent;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
@@ -27,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
@@ -142,6 +147,53 @@ class MongoIntegrationTest {
     }
 
     private record Replacement(Object id, Object entity) implements Change {}
+
+    @Test
+    void independentGroupsUseBulkWritesAndAPartialBatchCanBeReplayed() {
+        AtomicInteger transactions = new AtomicInteger();
+        var settings = MongoClientSettings.builder().applyConnectionString(new ConnectionString(System.getenv("MANAGAME_DATA_MONGO_URI")))
+                .addCommandListener(new CommandListener() {
+                    @Override public void commandStarted(CommandStartedEvent event) {
+                        if (event.getCommand().containsKey("startTransaction")) transactions.incrementAndGet();
+                    }
+                }).build();
+        try (MongoClient client = MongoClients.create(settings)) {
+            MongoDatabase db = client.getDatabase("managame_it_" + UUID.randomUUID().toString().replace("-", ""));
+            var mapper = MongoEntityMapper.builder(db).transactions(client).build();
+            List<Object> rejected = new ArrayList<>();
+            try (GameData data = GameData.builder().repositories(mapper, List.of(Items.class))
+                    .errorHandler(failure -> rejected.add(failure.value())).flushInterval(Duration.ofMinutes(1)).build()) {
+                Items items = data.repository(Items.class);
+                items.insert(new Item(1, 100, 1));
+                items.insert(new Item(2, 200, 1));
+                data.flush();
+                items.delete(items.get(GroupKeys.of(100L), 1));
+                items.delete(items.get(GroupKeys.of(200L), 1));
+                items.insert(new Item(1, 100, 2));
+                items.insert(new Item(2, 200, 2));
+                data.flush();
+                assertEquals(0, transactions.get());
+
+                // A conflicting slot in the middle of an ordered bulk leaves an already written prefix.
+                var collection = db.getCollection("item");
+                collection.insertOne(new Document("_id", 9L).append("player_id", 100L).append("slot", 4));
+                Item conflict = new Item(4, 100, 4);
+                items.insert(new Item(3, 100, 3));
+                items.insert(conflict);
+                items.insert(new Item(5, 100, 5));
+                assertThrows(DataException.class, data::flush);
+                assertEquals(List.of(conflict), rejected);
+                assertEquals(0, data.stats().entities().getFirst().waiting());
+                assertEquals(5, collection.countDocuments());
+                items.evict(GroupKeys.of(100L));
+                assertEquals(9L, items.get(GroupKeys.of(100L), 4).uid);
+                assertEquals(3L, items.get(GroupKeys.of(100L), 3).uid);
+                assertEquals(5L, items.get(GroupKeys.of(100L), 5).uid);
+            } finally {
+                db.drop();
+            }
+        }
+    }
 
     @Test
     void tradesSlotsInOneTransactionAndRollsBackAConflict() {

@@ -52,7 +52,7 @@ public final class MysqlLogWriter implements LogWriter {
     /** Reads the base table once; throws as {@link MysqlEntityMapper#prepare} does, and for a bad {@code @PartitionKey}. */
     @Override public void prepare(Class<?> logType) {
         LogTable table = new LogTable(EntityType.of(logType));
-        Jdbc.checkColumnsExist(dataSource, table.baseTable, table.columns);
+        MysqlSchema.checkColumnsExist(dataSource, table.baseTable, table.columns);
         tables.put(logType, table);
     }
 

@@ -60,8 +60,9 @@ MongoEntityMapper mapper = MongoEntityMapper.builder(database).createMissing(fal
 
 ## Writing
 
-Every write is idempotent, so a batch that failed part way is simply written again, with no record of which documents
-made it:
+An ordered bulk may stop after committing some documents. Each write is idempotent by id, so a data error can
+be isolated by replaying individual writes. An uncertain result leaves the batch for the next round.
+Replacement writes include only mapped fields. An older writer can erase fields introduced by a newer version.
 
 | Operation | Written as |
 | --- | --- |
@@ -76,9 +77,9 @@ or sharded cluster. Use the client that supplied the database and keep it open u
 MongoEntityMapper mapper = MongoEntityMapper.builder(database).transactions(client).build();
 ```
 
-For a grouped `DELETE_INSERT` batch with multiple rows the mapper then encodes the documents, deletes their
-ids and inserts the replacements in a single transaction. Ordinary inserts, updates and deletes keep using
-the same bulk operations. A standalone server cannot support this swap. Without transactions a conflicting
+When a `DELETE_INSERT` batch contains at least two rows from the same group, the mapper encodes the documents,
+deletes their ids and inserts the replacements in one transaction. Batches with one replacement per group and
+ordinary inserts, updates and deletes use bulk writes. A standalone server cannot support this swap. Without transactions a conflicting
 swap fails at the unique index. The mapper never performs a separate committed delete for it.
 
 The mapper keeps a batch for retry on write concern errors or driver labels for retryable writes, transient

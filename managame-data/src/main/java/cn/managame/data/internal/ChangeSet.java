@@ -3,6 +3,7 @@ package cn.managame.data.internal;
 import static cn.managame.data.DataOperation.DELETE;
 import static cn.managame.data.DataOperation.DELETE_INSERT;
 import static cn.managame.data.DataOperation.INSERT;
+import static cn.managame.data.DataOperation.UPDATE;
 
 import cn.managame.data.DataOperation;
 import cn.managame.data.GroupKeys;
@@ -27,7 +28,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * have, so the change after it replaces the row (DELETE_INSERT) or deletes it.
  *
  * <p>Rows are spread over segments by id, or by group for a grouped type, each with its own lock, so business threads
- * adding changes rarely wait for each other. Only the one thread writing the type takes changes and ends the round.
+ * adding changes rarely wait for each other. Grouped inserts and deletes share a round boundary across segments:
+ * a transfer must never write the insert at its destination before the delete at its source.
  *
  * <p>Not API: it may change in any release.
  */
@@ -40,6 +42,8 @@ public final class ChangeSet {
     /** What the rounds did since GameData was built, counted by the write thread; read by stats. */
     final AtomicLong written = new AtomicLong(), failures = new AtomicLong(), dropped = new AtomicLong();
     private volatile boolean closed;
+    /** Advanced before the writer visits the first segment of a grouped type. */
+    private volatile long groupRound;
 
     /**
      * The changes of the rows of one segment. Padded to a cache line of its own, so threads locking neighbouring
@@ -53,7 +57,14 @@ public final class ChangeSet {
         final HashMap<GroupKeys, HashMap<Object, PendingChange>> byGroup = new HashMap<>();
         /** How many changes the segment holds, those a round is writing included. */
         int size;
+        long capturedRound;
+        List<PendingChange> captured;
         long p1, p2, p3, p4, p5, p6, p7;
+
+        void takeGroups(long round, List<PendingChange> taken) {
+            if (size != 0) for (var changes : byGroup.values()) take(changes, taken);
+            capturedRound = round;
+        }
     }
 
     public ChangeSet(EntityType type, EntityMapper mapper) {
@@ -95,6 +106,14 @@ public final class ChangeSet {
         Segment segment = segmentOf(grouped ? group : id);
         synchronized (segment) {
             if (closed) throw new IllegalStateException("GameData is closed");
+            if (grouped && operation != UPDATE) {
+                // A move can cross the writer's cursor. If it has not reached us, take this segment for it first.
+                long round = groupRound;
+                if (segment.capturedRound != round) {
+                    segment.captured = new ArrayList<>(segment.size);
+                    segment.takeGroups(round, segment.captured);
+                }
+            }
             HashMap<Object, PendingChange> changes = grouped ? segment.byGroup.computeIfAbsent(group, key -> new HashMap<>()) : segment.byId;
             PendingChange waiting = changes.get(id);
             if (waiting == null) {
@@ -154,11 +173,17 @@ public final class ChangeSet {
      */
     List<PendingChange> takeAll() {
         List<PendingChange> taken = new ArrayList<>();
+        long round = grouped ? ++groupRound : 0;
         for (Segment segment : segments) {
             synchronized (segment) {
-                if (segment.size == 0) continue;
-                if (!grouped) take(segment.byId, taken);
-                else for (HashMap<Object, PendingChange> changes : segment.byGroup.values()) take(changes, taken);
+                if (!grouped) {
+                    if (segment.size > 0) take(segment.byId, taken);
+                } else if (segment.captured == null) {
+                    segment.takeGroups(round, taken);
+                } else {
+                    taken.addAll(segment.captured);
+                    segment.captured = null;
+                }
             }
         }
         return taken;
@@ -166,8 +191,8 @@ public final class ChangeSet {
 
     /**
      * Ends the round {@link #takeAll} started. The changes it finished leave; the others wait for the next round, an
-     * attempted insert among them as DELETE_INSERT, since a write that failed may have reached the database. A change that took
-     * the place of one being written stays as it is.
+     * insert with an uncertain result as DELETE_INSERT, since the database may have applied it. A change that
+     * took the place of one being written stays as it is.
      */
     void endRound() {
         for (Segment segment : segments) {

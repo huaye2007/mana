@@ -210,19 +210,18 @@ Every `flushInterval` (1 second) a round writes what changed since the last one:
   deleted in the same round. Changes go to the mapper in batches of `batchSize` (500), one operation per batch. The
   replacements of one group's rows always go in one batch, which grows past `batchSize` for them: rows that trade map
   keys, such as items moved to each other's slots, only go through together, their deletes before their inserts.
-- **Failures.** A failure the mapper or writer calls retryable (`isRetryable`: by default a lost or refused connection,
-  a timeout, a deadlock or lock wait, from JDBC, MongoDB or `java.net`) keeps the batch for the next round; after two
-  in a row, the round writes nothing more through that mapper or writer, so an outage costs about two timeouts per
-  round. If a delete or replacement is waiting for retry, later batches of that type wait too, as they may need
-  keys it has yet to free. Only inserts already attempted are retried as `DELETE_INSERT`, since they may have reached
-  the database. If the retry decision itself throws, the failed batch is kept.
-- **A row's failure or the database's.** Any other failure may be either, and no list of errors tells for sure, so the
-  batch is written again one row at a time, the replacements of one group's rows still together. When some rows are
-  written, the database works: each that still fails goes
-  to the `DataErrorHandler` and is dropped. When none is written, all are kept for the next round and a WARNING names
-  the failure, so a database that answers every write with an error no mapper knows, such as a column missing after a
-  migration, loses no change. A row that fails alone in its batch is kept the same way, until a round writes another
-  row in a batch with it or `close()` hands it over; `flush()` throws while it waits.
+- **Moving between groups.** Delete the old entity and insert a new object with the destination group and a copy
+  of the data. The copy may keep the id or use a new one. A round takes grouped inserts and deletes at the same
+  boundary across segments, so a later insert cannot overtake the source delete. The two calls are still separate.
+- **Retryable failures.** The mapper or writer decides through `isRetryable`. The batch waits for the next round.
+  Two consecutive retryable failures stop writes to that destination for the round. A retryable delete or replacement
+  pauses the rest of its type. If classification fails, the batch waits too. A retryable insert may have committed
+  and is retried as `DELETE_INSERT`. A rejected insert stays an insert, so a duplicate id cannot turn into an overwrite.
+- **Other failures.** Retry the batch one row at a time, keeping a group's replacements together. When no part succeeds,
+  keep all rows and log a warning. A lone failure also waits. When some parts succeed, report rejected rows to
+  `DataErrorHandler` and keep transient failures. An unresolved delete or replacement allows later independent writes
+  to proceed, but an insert with a pending delete of the same id waits. Later conflicts may need a key still held
+  by a failed row, so failures in those later batches also wait. `flush()` throws while any of these changes wait.
 - **`flush()`** writes every entity change made before the call, now, and returns when it is written; it throws
   `DataException` (`DATA_SAVE_FAILED`) when something failed. It does not wait for logs.
 - **`close()`** refuses further changes, then writes what is waiting, trying again every flush interval for up to
@@ -341,9 +340,11 @@ entity's id and the entity to read. `EntityType` lists the saved fields (`Entity
 set, and the Java field for annotations), the key fields, and makes new instances. Writing a batch again after it
 failed must do no harm: write a batch in one transaction, or every entity idempotently. An UPDATE of an entity whose row
 is missing may write the row again (MySQL's mapper does) or fail (MongoDB's does). `isRetryable` starts from
-`RetryableFailures.isRetryable`, which a mapper can extend. It names the failures that leave a batch whole for the next
-round; a failure it does not know only costs writing the batch one row at a time, and drops no row unless others of the
-batch are written.
+`RetryableFailures.isRetryable`. It checks general JDBC, network and timeout exceptions, including nested and
+suppressed causes. The database adapters recognize their own error codes and driver exceptions. Custom mappers
+that previously relied on the default to recognize MySQL error numbers or MongoDB exception names must now
+classify those errors themselves or delegate to the corresponding mapper. Classify uncertain commits as retryable.
+Without transactions, use idempotent writes such as setting absolute values by id. Increments can be applied twice.
 
 To change what an existing mapper does for some calls, extend `DelegatingEntityMapper` around it rather than write a
 mapper anew: it hands on every call, `isRetryable` and `loadTable` among them, and the application overrides the ones it

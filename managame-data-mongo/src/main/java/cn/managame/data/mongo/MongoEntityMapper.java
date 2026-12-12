@@ -5,6 +5,7 @@ import static cn.managame.FrameworkErrorCodes.DATA_LOAD_FAILED;
 import cn.managame.data.DataException;
 import cn.managame.data.DataOperation;
 import cn.managame.data.GroupKeys;
+import cn.managame.data.internal.WriteFailures;
 import cn.managame.data.mongo.annotation.Collection;
 import cn.managame.data.mongo.annotation.Field;
 import cn.managame.data.spi.Change;
@@ -12,7 +13,15 @@ import cn.managame.data.spi.EntityField;
 import cn.managame.data.spi.EntityMapper;
 import cn.managame.data.spi.EntityType;
 import com.mongodb.MongoBulkWriteException;
+import com.mongodb.MongoConnectionPoolClearedException;
 import com.mongodb.MongoException;
+import com.mongodb.MongoExecutionTimeoutException;
+import com.mongodb.MongoNodeIsRecoveringException;
+import com.mongodb.MongoNotPrimaryException;
+import com.mongodb.MongoServerUnavailableException;
+import com.mongodb.MongoSocketException;
+import com.mongodb.MongoTimeoutException;
+import com.mongodb.MongoWriteConcernException;
 import com.mongodb.bulk.BulkWriteResult;
 import com.mongodb.client.ClientSession;
 import com.mongodb.client.MongoClient;
@@ -22,10 +31,7 @@ import com.mongodb.client.model.IndexOptions;
 import com.mongodb.client.model.ReplaceOneModel;
 import com.mongodb.client.model.ReplaceOptions;
 import com.mongodb.client.model.WriteModel;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.IdentityHashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -98,7 +104,7 @@ public final class MongoEntityMapper implements EntityMapper {
         }
 
         /**
-         * Uses transactions for batches replacing multiple rows of a grouped type, so that they can trade unique
+         * Uses transactions for batches replacing multiple rows in the same group, so that they can trade unique
          * map keys. Pass the client that owns this database and keep it open until GameData closes. Requires a
          * replica set or sharded cluster. Without it a swap under a unique index fails. Ordinary writes are unchanged.
          */
@@ -207,7 +213,7 @@ public final class MongoEntityMapper implements EntityMapper {
         CollectionMapping mapping = mappingOf(type);
         switch (operation) {
             case INSERT, DELETE_INSERT -> {
-                if (operation == DataOperation.DELETE_INSERT && transactions != null && !mapping.groupFields.isEmpty() && batch.size() > 1)
+                if (operation == DataOperation.DELETE_INSERT && transactions != null && mapping.replacesOneGroupTwice(batch))
                     mapping.replaceTogether(batch);
                 else mapping.collection.bulkWrite(mapping.replaces(batch, REPLACE_OR_CREATE));
             }
@@ -228,21 +234,15 @@ public final class MongoEntityMapper implements EntityMapper {
 
     /** A write concern error can mean the server applied the batch but could not confirm it. */
     @Override public boolean isRetryable(Throwable failure) {
-        if (EntityMapper.super.isRetryable(failure)) return true;
-        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
-        var causes = new ArrayDeque<Throwable>();
-        causes.add(failure);
-        while (!causes.isEmpty()) {
-            Throwable cause = causes.removeFirst();
-            if (!seen.add(cause)) continue;
-            if (cause instanceof MongoBulkWriteException bulk && bulk.getWriteConcernError() != null) return true;
-            if (cause instanceof MongoException mongo && (mongo.hasErrorLabel("RetryableWriteError")
-                    || mongo.hasErrorLabel(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)
-                    || mongo.hasErrorLabel(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL))) return true;
-            if (cause.getCause() != null) causes.add(cause.getCause());
-            Collections.addAll(causes, cause.getSuppressed());
-        }
-        return false;
+        return WriteFailures.isRetryable(failure, cause -> cause instanceof MongoSocketException
+                || cause instanceof MongoTimeoutException || cause instanceof MongoExecutionTimeoutException
+                || cause instanceof MongoNotPrimaryException || cause instanceof MongoNodeIsRecoveringException
+                || cause instanceof MongoConnectionPoolClearedException || cause instanceof MongoServerUnavailableException
+                || cause instanceof MongoWriteConcernException
+                || cause instanceof MongoBulkWriteException bulk && bulk.getWriteConcernError() != null
+                || cause instanceof MongoException mongo && (mongo.hasErrorLabel("RetryableWriteError")
+                || mongo.hasErrorLabel(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)
+                || mongo.hasErrorLabel(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL)));
     }
 
     BsonDocument encode(EntityType type, Object entity) { return mappingOf(type).encode(entity); }
@@ -318,6 +318,23 @@ public final class MongoEntityMapper implements EntityMapper {
                 field.field.set(entity, decoded);
             }
             return entity;
+        }
+
+        /** Only a repeated group can trade unique map keys. Also handles batches supplied directly to the mapper. */
+        boolean replacesOneGroupTwice(List<? extends Change> batch) {
+            if (groupFields.isEmpty() || batch.size() < 2) return false;
+            Set<Object> groups = new HashSet<>();
+            for (Change change : batch) {
+                Object entity = change.entity();
+                if (groupFields.size() == 1) {
+                    if (!groups.add(groupFields.getFirst().field.get(entity))) return true;
+                } else {
+                    Object[] values = new Object[groupFields.size()];
+                    for (int i = 0; i < values.length; i++) values[i] = groupFields.get(i).field.get(entity);
+                    if (!groups.add(GroupKeys.of(values))) return true;
+                }
+            }
+            return false;
         }
 
         /** Encode first, then free every old unique key before inserting any of the new documents. */

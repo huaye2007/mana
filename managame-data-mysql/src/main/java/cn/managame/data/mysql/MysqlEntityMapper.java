@@ -119,19 +119,11 @@ public final class MysqlEntityMapper implements EntityMapper {
      * table or a column cannot be created or read.
      */
     @Override public void prepare(EntityType type) {
-        TableMapping mapping = new TableMapping(type);
         if (!urlChecked) {
             urlChecked = true;
             Jdbc.warnUnlessBatchesAreRewritten(dataSource);
         }
-        List<MysqlColumn> groupColumns = type.groupKeys().stream().map(mapping::columnOf).toList();
-        List<MysqlColumn> mapColumns = type.mapKeys().stream().map(mapping::columnOf).toList();
-        if (createMissing)
-            Jdbc.createMissing(dataSource, mapping.table, mapping.columns, mapping.idColumn, groupColumns, mapColumns);
-        Jdbc.checkColumnsExist(dataSource, mapping.table, mapping.columns);
-        mapping.mode = Jdbc.checkIndexes(dataSource, mapping.table, mapping.idColumn, groupColumns, mapColumns);
-        if (mapping.mode == Jdbc.UpdateMode.JOIN && mapping.upsert != null) mapping.join = mapping.joinSql();
-        tables.put(type, mapping);
+        tables.put(type, new TableMapping(type));
     }
 
     @Override public Object load(EntityType type, Object id) throws SQLException {
@@ -194,14 +186,9 @@ public final class MysqlEntityMapper implements EntityMapper {
                 Jdbc.inTransaction(dataSource, connection -> Jdbc.executeBatch(connection, mapping.insert, rows));
             }
             case UPDATE -> {
-                if (mapping.upsert == null) return;   // nothing but keys, which never change
-                if (mapping.mode == Jdbc.UpdateMode.UPSERT) {
-                    List<Object[]> rows = mapping.encodeRows(mapping.columns, batch);
-                    Jdbc.inTransaction(dataSource, connection -> Jdbc.executeBatch(connection, mapping.upsert, rows));
-                } else {
-                    List<Object[]> rows = mapping.encodeRows(mapping.updateColumns, batch);
-                    Jdbc.inTransaction(dataSource, connection -> mapping.update(connection, rows, batch));
-                }
+                if (mapping.update == null) return; // nothing but keys
+                List<Object[]> rows = mapping.encodeRows(mapping.updateColumns, batch);
+                Jdbc.inTransaction(dataSource, connection -> mapping.update(connection, rows, batch));
             }
             case DELETE -> Jdbc.inTransaction(dataSource, connection -> mapping.delete(connection, batch));
             case DELETE_INSERT -> {
@@ -233,11 +220,8 @@ public final class MysqlEntityMapper implements EntityMapper {
     private final class TableMapping {
         final EntityType type;
         final String table, selectFrom, selectById, selectByIds, selectByGroup, insert, delete;
-        /** The INSERT, updating the columns that are not keys when the row exists; null when every column is a key. */
-        final String upsert;
-        final String update, deleteByIds, existingIds;
-        Jdbc.UpdateMode mode;
-        String join;
+        final String update, join, deleteByIds, existingIds;
+        final MysqlSchema.UpdateMode mode;
         final List<MysqlColumn> columns, updateColumns;
         final MysqlColumn idColumn;
 
@@ -248,6 +232,9 @@ public final class MysqlEntityMapper implements EntityMapper {
             table = MysqlColumn.checkName(annotation.name());
             columns = Jdbc.columns(type, jsonCodec, columnCodecs);
             idColumn = columnOf(type.id());
+            List<MysqlColumn> groups = type.groupKeys().stream().map(this::columnOf).toList();
+            List<MysqlColumn> mapKeys = type.mapKeys().stream().map(this::columnOf).toList();
+            mode = MysqlSchema.prepare(dataSource, table, columns, idColumn, groups, mapKeys, createMissing);
             Set<EntityField> keys = new HashSet<>(type.groupKeys());
             keys.addAll(type.mapKeys());
             keys.add(type.id());
@@ -257,18 +244,24 @@ public final class MysqlEntityMapper implements EntityMapper {
             String byIds = " WHERE " + idColumn.quotedName() + " IN (" + String.join(", ", Collections.nCopies(IDS_PER_STATEMENT, "?")) + ")";
             selectByIds = selectFrom + byIds;
             deleteByIds = "DELETE FROM " + MysqlColumn.quote(table) + byIds;
-            existingIds = "SELECT " + idColumn.quotedName() + " FROM " + MysqlColumn.quote(table) + byIds;
-            updateColumns = new ArrayList<>(updated);
-            updateColumns.add(idColumn);
-            update = "UPDATE " + MysqlColumn.quote(table) + " SET "
-                    + updated.stream().map(column -> column.quotedName() + " = ?").collect(Collectors.joining(", "))
-                    + " WHERE " + idColumn.quotedName() + " = ?";
             delete = "DELETE FROM " + MysqlColumn.quote(table) + " WHERE " + idColumn.quotedName() + " = ?";
-            selectByGroup = selectFrom + " WHERE "
-                    + type.groupKeys().stream().map(field -> columnOf(field).quotedName() + " = ?").collect(Collectors.joining(" AND "));
+            selectByGroup = groups.isEmpty() ? null : selectFrom + " WHERE "
+                    + groups.stream().map(column -> column.quotedName() + " = ?").collect(Collectors.joining(" AND "));
             insert = Jdbc.insertSql(table, columns);
-            upsert = updated.isEmpty() ? null : insert + " ON DUPLICATE KEY UPDATE "
-                    + updated.stream().map(column -> column.quotedName() + " = VALUES(" + column.quotedName() + ")").collect(Collectors.joining(", "));
+            if (updated.isEmpty() || mode == MysqlSchema.UpdateMode.UPSERT) {
+                updateColumns = columns;
+                update = updated.isEmpty() ? null : insert + " ON DUPLICATE KEY UPDATE "
+                        + updated.stream().map(column -> column.quotedName() + " = VALUES(" + column.quotedName() + ")").collect(Collectors.joining(", "));
+                join = existingIds = null;
+            } else {
+                updateColumns = new ArrayList<>(updated);
+                updateColumns.add(idColumn);
+                update = "UPDATE " + MysqlColumn.quote(table) + " SET "
+                        + updated.stream().map(column -> column.quotedName() + " = ?").collect(Collectors.joining(", "))
+                        + " WHERE " + idColumn.quotedName() + " = ?";
+                join = mode == MysqlSchema.UpdateMode.JOIN ? joinSql() : null;
+                existingIds = "SELECT " + idColumn.quotedName() + " FROM " + MysqlColumn.quote(table) + byIds;
+            }
         }
 
         Object readEntity(ResultSet resultSet) throws SQLException {
@@ -310,6 +303,10 @@ public final class MysqlEntityMapper implements EntityMapper {
 
         /** Zero may mean the values were unchanged. A driver may also return SUCCESS_NO_INFO. */
         void update(Connection connection, List<Object[]> rows, List<? extends Change> batch) throws SQLException {
+            if (mode == MysqlSchema.UpdateMode.UPSERT) {
+                Jdbc.executeBatch(connection, update, rows);
+                return;
+            }
             if (join != null && rows.size() >= MIN_JOIN_ROWS) {
                 updateJoined(connection, rows, batch);
                 return;

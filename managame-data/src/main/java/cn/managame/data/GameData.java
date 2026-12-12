@@ -116,9 +116,9 @@ public final class GameData implements AutoCloseable {
     }
 
     /**
-     * Writes every entity change made before the call, now, on the write threads, and returns when they are written;
-     * logs are not waited for. Throws {@link DataException} ({@code DATA_SAVE_FAILED}) when some failed: those failing for
-     * a retryable reason wait for the next round, the others went to the DataErrorHandler.
+     * Writes every entity change made before the call, now, waiting for entities only.
+     * Throws {@link DataException} ({@code DATA_SAVE_FAILED}) if any changes waited for a later round or
+     * were given to the DataErrorHandler.
      */
     public void flush() {
         if (closed) throw new IllegalStateException("GameData is closed");
@@ -131,8 +131,8 @@ public final class GameData implements AutoCloseable {
 
     /**
      * Writes every log inserted before the call, now, on this thread, and returns when they are written. Throws
-     * {@link DataException} ({@code DATA_LOG_SAVE_FAILED}) when some failed: those failing for a retryable reason wait for
-     * the next round, the others went to the DataErrorHandler.
+     * {@link DataException} ({@code DATA_LOG_SAVE_FAILED}) if any logs waited for a later round or
+     * were given to the DataErrorHandler.
      */
     public void flushLogs() {
         if (closed) throw new IllegalStateException("GameData is closed");
