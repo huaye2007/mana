@@ -66,13 +66,16 @@ final class MysqlColumn {
      * the field as the constructor made it, as in a row stored before the column was added.
      */
     void read(Object entity, ResultSet resultSet, int index) throws SQLException {
-        Object value;
+        Object value = decode(resultSet, index);
+        if (value != null) field.set(entity, value);
+    }
+
+    Object decode(ResultSet resultSet, int index) throws SQLException {
         try {
-            value = codec.decode(resultSet, index);
+            return codec.decode(resultSet, index);
         } catch (RuntimeException e) {
             throw new IllegalArgumentException("cannot decode " + field.field(), e);
         }
-        if (value != null) field.set(entity, value);
     }
 
     String quotedName() { return quote(name); }

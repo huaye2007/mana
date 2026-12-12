@@ -195,8 +195,8 @@ GameData data = GameData.builder()
   一起写才写得进去，先删后插。
 - **失败。** Mapper 或 Writer 判为可重试的失败（`isRetryable`：默认是 JDBC、MongoDB 或 `java.net` 的连接断开或被拒、超时、
   死锁或锁等待）会把这批留到下一轮；同一个 Mapper 或 Writer 连续失败两次后，本轮不再经它写入，所以出故障时每轮大约只花两次
-  超时。一轮没能写入的插入，之后都以 `DELETE_INSERT` 写入，因为失败的写入可能已经到了数据库，这样它永远不会撞上自己之前
-  写入的行。
+  超时。删除或替换还需要重试时，该类型后续批次也留到下一轮，避免提前占用尚未释放的唯一值。只有已尝试写入的插入才会
+  转为 `DELETE_INSERT` 重试，因为数据库可能已经收到了它。若重试判断本身抛出异常，仍保留失败的批次。
 - **是这一行的问题，还是数据库的问题。** 其他失败两种都有可能，没有哪张错误码表能说准，所以把这批拆成单行再写一遍（同一个组里各行的替换仍然一起写）。有的行
   写成功了，说明数据库是好的：仍然失败的行交给 `DataErrorHandler` 并丢弃。一行都没写成功，就全部留到下一轮，并记一条带
   失败原因的 WARNING；这样，数据库对每次写入都回一个 Mapper 不认识的错误时（例如迁移后少了一列），不会丢任何修改。一批里
@@ -204,10 +204,10 @@ GameData data = GameData.builder()
   期间 `flush()` 会抛异常。
 - **`flush()`** 立刻写入调用之前的所有实体修改，写完才返回；有失败时抛 `DataException`（`DATA_SAVE_FAILED`）。它不等待日志。
 - **`close()`** 拒绝之后的修改，然后写入等待中的修改；写入失败时每个 flush 间隔重试一次，最多持续 `shutdownTimeout`
-  （30 秒）。仍未写入的逐条交给 `DataErrorHandler`，应用可以把它们存到别处，随后 close 抛出异常。关闭进程时要调用它：在那之前
+  （30 秒）。仍未写入的逐条交给 `DataErrorHandler`，应用可以把它们存到别处。关闭期间只要有数据被放弃，包括拆批时放弃的坏行，close 就会抛出 `DATA_SAVE_FAILED`。关闭进程时要调用它，在那之前
   它的线程会让 JVM 一直运行。它是关闭的最后一步：先让修改数据、写日志的业务线程全部停下，再关它。关闭期间的修改会被写入或拒绝，
   但这期间插入的日志可能写不出去；框架不跟踪进行中的插入，正确性靠这个关闭顺序保证。
-- **崩溃**时最多丢失大约一个 flush 间隔的修改。
+- **崩溃**会丢失尚在内存中等待写入的修改。数据库变慢或发生故障时，积压可能超过一个 flush 间隔。
 
 `DataErrorHandler` 收到一个 `DataFailure`：错误码（`DATA_SAVE_FAILED`，日志是 `DATA_LOG_SAVE_FAILED`）、实体类型、操作、
 实体（删除一个从未进过内存的实体时是它的 id）或日志，以及原因。它一次只处理一个失败。它是必填的，没有设置时 `build` 抛
@@ -215,7 +215,7 @@ GameData data = GameData.builder()
 
 ## 日志
 
-`LogRepository` 把日志放进队列（最多 `logQueueCapacity`，100,000 条），每轮按插入顺序分批交给它的 `LogWriter`；队列满时
+`LogRepository` 的队列最多容纳 `logQueueCapacity` 条日志（默认 100,000 条），包括正在写入的批次。每轮按插入顺序分批交给 `LogWriter`。重试的日志留在队首，同类型的后续批次等到下一轮。队列满时
 （例如目的地不可用期间），`insert` 返回 false 并把日志交给 `DataErrorHandler`。日志从不读回，所以可以是任意类，包括 record，
 读取哪些内容由 Writer 决定。日志插入后不要再修改。
 
@@ -261,9 +261,12 @@ for (EntityStats stats : data.stats().entities())
 | `written`、`failures`、`dropped` | build 以来：写入的修改、失败的写入（不论是否重试）、交给 DataErrorHandler 的修改 |
 | `cache` | Caffeine 的 `CacheStats`：命中、未命中、加载、加载失败、加载耗时和淘汰数；`minus` 算出两次读数之间的变化 |
 
-`LogStats` 有 `queued`、`written`、`refused`（队列满被拒）、`failures` 和 `dropped`。每个数各自读取，彼此不保证同一时刻。
+`LogStats` 有 `queued`（含正在写入的批次）、`written`、`refused`（队列满被拒）、`failures` 和 `dropped`。每个数各自读取，彼此不保证同一时刻。
 
 ## 指标
+
+`managame.data.write.rounds` 和 `managame.data.write.round_nanos` 两个计数器分别累计非空写入轮次和耗时（纳秒），
+按 `writer` 区分实体（`entity`）和日志（`log`）。对照两个计数器的增量和积压量，可以判断写入是否跟得上。
 
 `metrics(Metrics)` 把同样的数字通过 common 的 `Metrics` 报给应用的监控，应用把它接到自己的后端，和桥接 `System.Logger` 一样；默认是 `Metrics.noop()`。这些数字缓存、变更集和日志队列本来就在数，后端采集时才去读，所以读、改、写的开销和不接指标时一样。`close()` 会移除这些指标。
 

@@ -1,7 +1,7 @@
 package cn.managame.data.internal;
 
 import cn.managame.data.spi.LogWriter;
-import java.util.List;
+import java.util.Iterator;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -33,7 +33,7 @@ public final class LogQueue {
 
     public int capacity() { return capacity; }
 
-    /** Logs waiting in the queue; those the round in progress took are not among them. */
+    /** Logs waiting for acknowledgement, including the batch being written. */
     public int queued() { return size.get(); }
 
     /** Logs written since GameData was built. */
@@ -71,10 +71,12 @@ public final class LogQueue {
         return log;
     }
 
-    /** Queues logs a round could not write again, behind those queued meanwhile; they may pass the capacity. */
-    void putBack(List<Object> unwritten) {
-        logs.addAll(unwritten);
-        size.addAndGet(unwritten.size());
+    /** The single consumer reads a batch without freeing its capacity until the writer accepts it. */
+    Iterator<Object> iterator() { return logs.iterator(); }
+
+    void removeFirst(int count) {
+        for (int i = 0; i < count; i++) logs.remove();
+        size.addAndGet(-count);
     }
 
     /** Refuses every later log. */

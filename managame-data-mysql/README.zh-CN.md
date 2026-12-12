@@ -107,21 +107,23 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
 
 ## 读实体
 
-每张表的语句在 prepare 时一次建好，之后不会发送别的 SQL：INSERT、upsert、按 id 的 DELETE、按 id / 按组 / 整表的 SELECT，以及一条
-固定 100 个 id 的批量 SELECT，所以连接的语句缓存每张表只占七条。`load` 和 `loadGroup` 各一条 SELECT；`loadAll`（`getAll`
-用它）每 100 个 id 执行一次批量 SELECT，不足 100 个时重复最后一个 id 补齐（重复的 id 只查出一行），用同一个连接；`loadTable`
-（整表常驻的 Repository 用它）一条 SELECT 读整张表。
+每张表的 SQL 在 prepare 时生成。`load` 和 `loadGroup` 各用一条 SELECT。`loadAll` 在同一连接上每次查询至多 100 个 id，
+最后一批用重复的最后一个 id 补齐。`loadTable` 用一条 SELECT 读取整张常驻表。
 
 ## 写实体
 
 - **每批一个事务**，所以失败的批次不会留下任何东西：重写或拆成单行时都不会产生重复。删除后又插入，在同一个事务里先 DELETE
   再 INSERT，一批里所有的删除都在插入之前；managame-data 把同一个组里各行的替换放在同一批，所以在唯一的
   `(player_id, slot)` 下互换槽位的物品不管有多少都能写入。
-- **INSERT 和 UPDATE 都是普通的 JDBC 批处理**，URL 带 `rewriteBatchedStatements=true` 时由驱动合并成一条多行语句。
-- **UPDATE 用 `INSERT ... ON DUPLICATE KEY UPDATE`** 更新非 key 列，这是 MySQL 自己的批量保存方式。表里已没有的行会被重新
-  写入，而不是失败：数据以内存为准。表上除主键外还有别的唯一索引时，一行改成另一行仍在用的唯一值，会更新到那一行上，这是
-  MySQL 文档对这条语句的说明；只有两行在同一轮里互换唯一值时才会发生。
-- **DELETE** 是按 id 删除那一条语句的 JDBC 批处理。
+- **INSERT** 使用 JDBC 批处理。开启 `rewriteBatchedStatements=true` 后，驱动可以把插入合并成多行语句。
+- **UPDATE** 按 id 写入。当 id 唯一且所有唯一索引都包含 id 时，使用批量 `INSERT ... ON DUPLICATE KEY UPDATE`。
+  存在其他唯一键时，在 MySQL 8.0.19 及以上版本，至少 8 行且 id 为 int 或 long 的批次使用
+  [VALUES ROW](https://dev.mysql.com/doc/refman/8.0/en/values.html) 构造数据表，按 id 关联更新，每条语句最多 100 行。
+  其他情况或无法读取索引信息时，使用批量 `UPDATE ... WHERE id = ?`。更新数量不确定时，在同一事务中批量核对 id
+  并补插缺失行。唯一值被其他 id 占用时会报告冲突。
+- **DELETE** 按单个 id 删除，或用每条最多 100 个 id 的 `IN` 语句分批删除。
+- 启动时检查索引。更改索引后要重新构建 Mapper。已有组键索引但缺少组键和 map key 的复合唯一约束时，
+  记录 WARNING，保留应用已有的索引。
 - **哪些失败会重试。** 和所有 mapper 一样的：连接断开或被拒、超时、死锁或锁等待；再加上 MySQL 此刻做不到、和数据本身无关的：
   只读（主库被切走之后就是这样，错误 1290、1792、1836）、磁盘或表满（1021、1114）、内存或资源不足（1037、1038、1041）、
   用户的连接数或资源用尽（1203、1226）、语句被杀（1317）。这样的批次整批留到下一轮。其它失败把批次拆成单行再写一遍：有的行
@@ -135,7 +137,7 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
 
 | URL 参数 | 作用 |
 | --- | --- |
-| `rewriteBatchedStatements=true` | 一批 INSERT 或 UPDATE 合并成一条多行语句发送，而不是每行一条；逐行 UPDATE 的批处理只有三分之一的速度 |
+| `rewriteBatchedStatements=true` | 驱动可以将一批 INSERT 或 upsert 合并成一条多行语句 |
 | `cachePrepStmts=true&prepStmtCacheSqlLimit=1000000` | 驱动缓存每条语句的解析结果，列多的表语句会超过默认的 256 个字符上限：写入线程的 CPU 降了三分之二，分配降了 40% |
 | `prepStmtCacheSize=250` | 给每张表的语句都留出缓存位置 |
 | `useServerPrepStmts=true` | 服务器也缓存语句：每秒行数不变，客户端开销更少，例如 JSON 背包每行从 7.0 µs、7.7 KB 降到 3.0 µs、4.9 KB |

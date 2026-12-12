@@ -7,6 +7,7 @@ import cn.managame.data.spi.EntityField;
 import cn.managame.data.spi.EntityType;
 import cn.managame.data.spi.RetryableFailures;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
@@ -93,13 +94,13 @@ final class Jdbc {
     }
 
     /** Runs {@code sql} once for each row, as one JDBC batch. */
-    static void executeBatch(Connection connection, String sql, List<Object[]> rows) throws SQLException {
+    static int[] executeBatch(Connection connection, String sql, List<Object[]> rows) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             for (Object[] row : rows) {
                 for (int i = 0; i < row.length; i++) statement.setObject(i + 1, row[i]);
                 statement.addBatch();
             }
-            statement.executeBatch();
+            return statement.executeBatch();
         }
     }
 
@@ -184,19 +185,48 @@ final class Jdbc {
         }
     }
 
-    /**
-     * Warns of a grouped type's table without an index that starts with its group columns: every load of a group then
-     * reads the whole table. For a mapper that creates nothing, whose tables the application keeps.
-     */
-    static void warnWithoutGroupIndex(DataSource dataSource, String table, List<MysqlColumn> groupColumns) {
-        if (groupColumns.isEmpty()) return;
+    enum UpdateMode { UPSERT, JOIN, BATCH }
+
+    /** A batch upsert is safe only if every unique constraint identifies the same id. */
+    static UpdateMode checkIndexes(DataSource dataSource, String table, MysqlColumn id, List<MysqlColumn> group, List<MysqlColumn> keys) {
         try (Connection connection = dataSource.getConnection()) {
-            if (!hasIndexOn(connection, table, groupColumns))
-                LOG.log(System.Logger.Level.WARNING, "Table " + table + " has no index that starts with (" + columnList(groupColumns)
-                        + "): every load of a group reads the whole table");
+            Set<String> wanted = new HashSet<>();
+            for (MysqlColumn column : group) wanted.add(column.name.toLowerCase(Locale.ROOT));
+            for (MysqlColumn column : keys) wanted.add(column.name.toLowerCase(Locale.ROOT));
+            String primary = id.name.toLowerCase(Locale.ROOT);
+            Map<String, Set<String>> unique = new HashMap<>();
+            try (ResultSet indexes = connection.getMetaData().getIndexInfo(connection.getCatalog(), connection.getSchema(), table, true, false)) {
+                while (indexes.next()) {
+                    String name = indexes.getString("INDEX_NAME"), column = indexes.getString("COLUMN_NAME");
+                    if (name == null || indexes.getBoolean("NON_UNIQUE")) continue;
+                    unique.computeIfAbsent(name, ignored -> new HashSet<>()).add(column == null ? "" : column.toLowerCase(Locale.ROOT));
+                }
+            }
+            if (!group.isEmpty()) {
+                if (!hasIndexOn(connection, table, group))
+                    LOG.log(System.Logger.Level.WARNING, "Table " + table + " has no index starting with (" + columnList(group) + ")");
+                if (!unique.containsValue(wanted))
+                    LOG.log(System.Logger.Level.WARNING, "Table " + table + " has no unique key on " + wanted);
+            }
+            if (unique.containsValue(Set.of(primary)) && unique.values().stream().allMatch(columns -> columns.contains(primary)))
+                return UpdateMode.UPSERT;
+            Class<?> key = EntityType.boxed(id.field.type());
+            if ((key == Long.class || key == Integer.class) && supportsValues(connection.getMetaData())) return UpdateMode.JOIN;
+            return UpdateMode.BATCH;
         } catch (SQLException e) {
-            LOG.log(System.Logger.Level.DEBUG, () -> "cannot read the indexes of table " + table + ": " + e);
+            LOG.log(System.Logger.Level.WARNING, "Cannot check the indexes of " + table + ", using updates by id", e);
+            return UpdateMode.BATCH;
         }
+    }
+
+    /** MySQL added VALUES ROW as a table constructor in 8.0.19. */
+    private static boolean supportsValues(DatabaseMetaData metadata) throws SQLException {
+        if (!"MySQL".equals(metadata.getDatabaseProductName())) return false;
+        int major = metadata.getDatabaseMajorVersion();
+        if (major != 8) return major > 8;
+        if (metadata.getDatabaseMinorVersion() > 0) return true;
+        String[] version = metadata.getDatabaseProductVersion().split("\\D+");
+        return version.length >= 3 && Integer.parseInt(version[2]) >= 19;
     }
 
     /**

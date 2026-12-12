@@ -213,8 +213,9 @@ Every `flushInterval` (1 second) a round writes what changed since the last one:
 - **Failures.** A failure the mapper or writer calls retryable (`isRetryable`: by default a lost or refused connection,
   a timeout, a deadlock or lock wait, from JDBC, MongoDB or `java.net`) keeps the batch for the next round; after two
   in a row, the round writes nothing more through that mapper or writer, so an outage costs about two timeouts per
-  round. An insert a round could not write is written as `DELETE_INSERT` from then on, since a write that failed may
-  have reached the database, so it never meets its own earlier row.
+  round. If a delete or replacement is waiting for retry, later batches of that type wait too, as they may need
+  keys it has yet to free. Only inserts already attempted are retried as `DELETE_INSERT`, since they may have reached
+  the database. If the retry decision itself throws, the failed batch is kept.
 - **A row's failure or the database's.** Any other failure may be either, and no list of errors tells for sure, so the
   batch is written again one row at a time, the replacements of one group's rows still together. When some rows are
   written, the database works: each that still fails goes
@@ -226,11 +227,12 @@ Every `flushInterval` (1 second) a round writes what changed since the last one:
   `DataException` (`DATA_SAVE_FAILED`) when something failed. It does not wait for logs.
 - **`close()`** refuses further changes, then writes what is waiting, trying again every flush interval for up to
   `shutdownTimeout` (30 seconds) while writes fail. What is still not written goes, one by one, to the
-  `DataErrorHandler`, where the application can keep it elsewhere, and close throws. Close it on shutdown: its threads
+  `DataErrorHandler`, where the application can keep it elsewhere. Close throws `DATA_SAVE_FAILED` if it gave up any
+  entry, including those rejected while splitting batches during close. Close it on shutdown. Its threads
   keep the JVM running until then. It is the last step: stop the business threads that change data and insert logs
   first. A change made while it closes is written or refused, but a log inserted meanwhile may be left unwritten; the
   framework tracks no insert in flight, and the order of shutting down is what keeps it correct.
-- **A crash** loses at most about one flush interval of changes.
+- **A crash** loses changes still in memory. A slow database or an outage can leave more than one interval pending.
 
 The `DataErrorHandler` receives a `DataFailure`: the code (`DATA_SAVE_FAILED`, or `DATA_LOG_SAVE_FAILED` for logs),
 the entity type, the operation, the entity (its id for a delete of one never in memory) or log, and the cause. It is
@@ -239,8 +241,9 @@ loses it, so save it where it can be written again, such as a local file.
 
 ## Logs
 
-A `LogRepository` queues logs, at most `logQueueCapacity` (100,000), and hands them to its `LogWriter` in batches each
-round, in the order they were inserted; with the queue full, as while the destination is down, `insert` returns false
+A `LogRepository` holds at most `logQueueCapacity` logs (100,000), including those being written. Its `LogWriter`
+receives batches in insertion order. A retry keeps its place at the front, and later batches of that type wait for
+the next round. When the queue is full, `insert` returns false
 and hands the log to the `DataErrorHandler`. A log is never read back, so any class will do, records included, and the
 writer decides what it reads. Do not change a log once inserted.
 
@@ -290,10 +293,14 @@ for (EntityStats stats : data.stats().entities())
 | `written`, `failures`, `dropped` | since build: changes written, writes that failed (tried again or not), changes handed to the DataErrorHandler |
 | `cache` | Caffeine's `CacheStats`: hits, misses, loads, failed loads, load time and evictions; `minus` gives what changed between two reads |
 
-`LogStats` has `queued`, `written`, `refused` (by a full queue), `failures` and `dropped`. Each number is read on its
+`LogStats` has `queued` (including the current batch), `written`, `refused` (by a full queue), `failures` and `dropped`. Each number is read on its
 own, so they need not be from the same instant.
 
 ## Metrics
+
+The counters `managame.data.write.rounds` and `managame.data.write.round_nanos` report the number and total
+duration of nonempty rounds by `writer` (`entity` or `log`). Compare their deltas with the backlog to see whether
+writing keeps up.
 
 `metrics(Metrics)` reports the same numbers to the application's monitoring, through common's `Metrics`, which the
 application binds to its backend as it bridges `System.Logger`; `Metrics.noop()` by default. Everything is counted

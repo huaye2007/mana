@@ -56,6 +56,8 @@ public final class ChangeWriter {
     private final List<LogQueue> logQueues;
     private final int batchSize;
     private final DataErrorHandler errorHandler;
+    private final boolean measure;
+    private volatile long rounds, roundNanos;
     /** Writes the types of a round; null with one write thread, when the thread running the round writes them. */
     private final ExecutorService writePool;
     /** Held while a round runs, so rounds never overlap. */
@@ -107,14 +109,19 @@ public final class ChangeWriter {
         int failures;
     }
 
-    public ChangeWriter(List<ChangeSet> changeSets, List<LogQueue> logQueues, int batchSize, int writeThreads, DataErrorHandler errorHandler) {
+    public ChangeWriter(List<ChangeSet> changeSets, List<LogQueue> logQueues, int batchSize, int writeThreads, DataErrorHandler errorHandler, boolean measure) {
         this.changeSets = List.copyOf(changeSets);
         this.logQueues = List.copyOf(logQueues);
         this.batchSize = batchSize;
         this.errorHandler = errorHandler;
+        this.measure = measure;
         writePool = writeThreads > 1
                 ? Executors.newFixedThreadPool(writeThreads, Thread.ofPlatform().name("game-data-write-", 0).factory()) : null;
     }
+
+    public long rounds() { return rounds; }
+
+    public long roundNanos() { return roundNanos; }
 
     /** Writes everything waiting, and returns when done. */
     public Round writeAll() { return writeAll(false, 0); }
@@ -174,7 +181,7 @@ public final class ChangeWriter {
 
     private Round writeAll(boolean hasDeadline, long deadline) {
         synchronized (roundLock) {
-            long start = System.nanoTime();
+            long start = measure || LOG.isLoggable(System.Logger.Level.DEBUG) ? System.nanoTime() : 0;
             Round round = new Round(hasDeadline, deadline);
             List<IntSupplier> writes = new ArrayList<>();
             for (ChangeSet changes : changeSets) if (!changes.isEmpty()) writes.add(() -> writeChanges(changes, round));
@@ -207,9 +214,15 @@ public final class ChangeWriter {
     /** Logs at DEBUG what a round that had something to do did. */
     private Round report(Round round, long start) {
         int written = round.written.get(), unwritten = round.unwritten(), dropped = round.dropped();
-        if (written + unwritten + dropped > 0)
+        if (written + unwritten + dropped > 0 && start != 0) {
+            long elapsed = System.nanoTime() - start;
+            if (measure) {
+                rounds++;
+                roundNanos += elapsed;
+            }
             LOG.log(System.Logger.Level.DEBUG, () -> "Wrote " + written + (changeSets.isEmpty() ? " logs" : " changes") + " in "
-                    + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) + " ms; " + unwritten + " kept for a later round, " + dropped + " dropped");
+                    + TimeUnit.NANOSECONDS.toMillis(elapsed) + " ms; " + unwritten + " kept for a later round, " + dropped + " dropped");
+        }
         return round;
     }
 
@@ -228,16 +241,17 @@ public final class ChangeWriter {
         List<PendingChange> taken = changes.takeAll();
         int finished = 0;
         try {
-            Map<DataOperation, List<PendingChange>> byOperation = new EnumMap<>(DataOperation.class);
-            for (PendingChange change : taken) byOperation.computeIfAbsent(change.operation, key -> new ArrayList<>()).add(change);
+            if (taken.isEmpty()) return 0;
+            Map<DataOperation, List<PendingChange>> byOperation = byOperation(taken);
             for (DataOperation operation : WRITE_ORDER) {
                 List<PendingChange> ofOperation = byOperation.getOrDefault(operation, List.of());
                 // Rows of one group that are replaced may trade map keys, which only one write of them all gets through.
                 BiPredicate<PendingChange, PendingChange> together = operation == DELETE_INSERT ? ChangeWriter::inOneGroup : (one, next) -> false;
                 for (int from = 0, to; from < ofOperation.size(); from = to) {
+                    if (round.shouldStop(mapper)) return taken.size() - finished;
                     to = endOfPart(ofOperation, Math.min(ofOperation.size(), from + batchSize), together);
                     BatchResult<PendingChange> result = writeBatch(round, mapper, mapper::isRetryable,
-                            batch -> mapper.write(changes.type, operation, batch), ofOperation.subList(from, to), together);
+                            batch -> write(changes, operation, batch), ofOperation.subList(from, to), together, false);
                     changes.written.addAndGet(result.written.size());
                     changes.failures.addAndGet(result.failures);
                     finished += result.written.size() + result.givenUp.size();
@@ -248,6 +262,8 @@ public final class ChangeWriter {
                         changes.dropped.incrementAndGet();
                         reportFailure(round, DATA_SAVE_FAILED, changes.type.entityClass(), operation, change.entityOrId(), result.causes.get(i));
                     }
+                    // Later writes may need the unique values these rows have yet to free.
+                    if ((operation == DELETE || operation == DELETE_INSERT) && !result.kept.isEmpty()) return taken.size() - finished;
                 }
             }
         } finally {
@@ -258,29 +274,52 @@ public final class ChangeWriter {
         return taken.size() - finished;
     }
 
-    /**
-     * Writes what was queued when it started, so logs queued meanwhile wait for the next round. Logs kept after a
-     * failure go back to the end of the queue; returns how many.
-     */
+    /** A round of updates alone already has the list it needs, even for a long backlog. */
+    private static Map<DataOperation, List<PendingChange>> byOperation(List<PendingChange> taken) {
+        DataOperation first = taken.getFirst().operation;
+        for (PendingChange change : taken) {
+            if (change.operation == first) continue;
+            Map<DataOperation, List<PendingChange>> groups = new EnumMap<>(DataOperation.class);
+            for (PendingChange row : taken) groups.computeIfAbsent(row.operation, key -> new ArrayList<>()).add(row);
+            return groups;
+        }
+        return Map.of(first, taken);
+    }
+
+    private static void write(ChangeSet changes, DataOperation operation, List<PendingChange> batch) throws Exception {
+        try {
+            changes.mapper.write(changes.type, operation, batch);
+        } catch (Throwable failure) {
+            if (operation == INSERT) for (PendingChange change : batch) change.retryInsert = true;
+            throw failure;
+        }
+    }
+
+    /** Only remove the finished prefix. Retried logs stay ahead of later arrivals and still occupy capacity. */
     private int writeLogs(LogQueue logs, Round round) {
         LogWriter writer = logs.writer;
-        List<Object> unwritten = new ArrayList<>();
         int remaining = logs.size();
-        while (remaining > 0 && !round.shouldStop(writer)) {
-            List<Object> batch = new ArrayList<>(Math.min(batchSize, remaining));
-            for (Object log; batch.size() < batchSize && remaining > 0 && (log = logs.poll()) != null; remaining--) batch.add(log);
-            if (batch.isEmpty()) break;
-            BatchResult<Object> result = writeBatch(round, writer, writer::isRetryable, taken -> writer.write(logs.type, taken), batch, (one, next) -> false);
+        var queued = logs.iterator();
+        // A producer reserves capacity before linking its log. Only linked entries belong to this round.
+        while (remaining > 0 && queued.hasNext()) {
+            if (round.shouldStop(writer)) return remaining;
+            int count = Math.min(batchSize, remaining);
+            List<Object> batch = new ArrayList<>(count);
+            while (batch.size() < count && queued.hasNext()) batch.add(queued.next());
+            BatchResult<Object> result = writeBatch(round, writer, writer::isRetryable, taken -> writer.write(logs.type, taken),
+                    batch, (one, next) -> false, true);
+            int finished = result.written.size() + result.givenUp.size();
+            logs.removeFirst(finished);
+            remaining -= finished;
             logs.written.addAndGet(result.written.size());
             logs.failures.addAndGet(result.failures);
-            unwritten.addAll(result.kept);
             for (int i = 0; i < result.givenUp.size(); i++) {
                 logs.dropped.incrementAndGet();
                 reportFailure(round, DATA_LOG_SAVE_FAILED, logs.type, LOG_INSERT, result.givenUp.get(i), result.causes.get(i));
             }
+            if (!result.kept.isEmpty()) return remaining;
         }
-        logs.putBack(unwritten);
-        return unwritten.size();
+        return 0;
     }
 
     /**
@@ -288,10 +327,11 @@ public final class ChangeWriter {
      * service it writes to. A batch that fails for a reason {@code isRetryable} names is kept whole. Any other failure
      * may be a row's or the database's, so the batch is written again in its smallest parts, one row at a time unless
      * {@code together} keeps rows next to each other in one: when some parts are written the database works, and those
-     * that fail are given up; when none is written, all are kept.
+     * that fail are given up. When none is written, all are kept. For ordered logs a retry ends the split, so the
+     * finished entries always form a prefix of the queue.
      */
     private <T> BatchResult<T> writeBatch(Round round, Object target, Predicate<Throwable> isRetryable, BatchWrite<T> write, List<T> batch,
-                                          BiPredicate<T, T> together) {
+                                          BiPredicate<T, T> together, boolean ordered) {
         BatchResult<T> result = new BatchResult<>();
         if (round.shouldStop(target)) {
             result.kept = batch;
@@ -305,7 +345,7 @@ public final class ChangeWriter {
             return result;
         }
         result.failures++;
-        if (isRetryable.test(failure)) {
+        if (retry(isRetryable, failure)) {
             round.countFailure(target);
             result.kept = batch;
             return result;
@@ -321,8 +361,8 @@ public final class ChangeWriter {
                 to = endOfPart(batch, from + 1, together);
                 List<T> part = batch.subList(from, to);
                 if (round.shouldStop(target)) {
-                    kept.addAll(part);
-                    continue;
+                    kept.addAll(batch.subList(from, batch.size()));
+                    break;
                 }
                 Throwable failureOfPart = failureOf(write, part);
                 if (failureOfPart == null) {
@@ -332,8 +372,12 @@ public final class ChangeWriter {
                     continue;
                 }
                 result.failures++;
-                if (isRetryable.test(failureOfPart)) {
+                if (retry(isRetryable, failureOfPart)) {
                     round.countFailure(target);
+                    if (ordered) {
+                        kept.addAll(batch.subList(from, batch.size()));
+                        break;
+                    }
                     kept.addAll(part);
                 } else {
                     round.resetFailures(target);
@@ -355,6 +399,15 @@ public final class ChangeWriter {
             kept.addAll(failed);
         }
         return result;
+    }
+
+    private static boolean retry(Predicate<Throwable> isRetryable, Throwable failure) {
+        try {
+            return isRetryable.test(failure);
+        } catch (Throwable e) {
+            LOG.log(System.Logger.Level.ERROR, "Cannot classify write failure, keeping the batch", e);
+            return true;
+        }
     }
 
     /** Whether two changes are of rows of one group. */

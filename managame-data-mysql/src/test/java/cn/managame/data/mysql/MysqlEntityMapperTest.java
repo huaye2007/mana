@@ -132,7 +132,7 @@ class MysqlEntityMapperTest {
         for (long id = 1; id <= 120; id++) players.delete(id);
         data.flush();
         assertEquals(List.of(List.of(130L)), database.rows("SELECT COUNT(*) FROM player"));
-        Set<String> batchReads = database.prepared.stream().filter(sql -> sql.contains(" IN (")).collect(Collectors.toSet());
+        Set<String> batchReads = database.prepared.stream().filter(sql -> sql.startsWith("SELECT") && sql.contains(" IN (")).collect(Collectors.toSet());
         assertEquals(1, batchReads.size(), "one batch SELECT whatever the number of ids: " + batchReads);
         assertEquals(1, database.prepared.stream().filter(sql -> sql.startsWith("DELETE")).count(), "one DELETE, batched");
     }
@@ -286,5 +286,27 @@ class MysqlEntityMapperTest {
                 () -> GameData.builder().errorHandler(new ReportedFailures()).repositories(withoutCodec, List.of(MissingColumns.class)).build()).errorCode());
         assertThrows(IllegalArgumentException.class, () -> GameData.builder().errorHandler(new ReportedFailures()).repositories(withoutCodec, List.of(WithoutTables.class)).build());
         assertThrows(IllegalStateException.class, () -> GameData.builder().errorHandler(new ReportedFailures()).repositories(withoutCodec, List.of(WithJsons.class)).build());
+    }
+
+    @Test
+    void anUpdateNeverWritesToAnotherIdWithTheSameUniqueValue() {
+        database.execute("CREATE UNIQUE INDEX uk_name ON player(name)");
+        database.execute("INSERT INTO player VALUES (1, 'ann', 1, 100, NULL)");
+        try (GameData guarded = GameData.builder().repositories(new MysqlEntityMapper(database, new Json()), List.of(Players.class))
+                .errorHandler(reported).flushInterval(Duration.ofMinutes(1)).build()) {
+            Players repo = guarded.repository(Players.class);
+            Player conflict = new Player(3, "ann");
+            conflict.gold = 300;
+            repo.update(conflict);
+            repo.update(new Player(2, "bob"));
+            assertThrows(DataException.class, guarded::flush);
+            assertSame(conflict, reported.all().getFirst().value());
+            assertEquals(List.of(List.of(1L, 100L), List.of(2L, 0L)), database.rows("SELECT id, gold FROM player ORDER BY id"));
+            repo.update(2L, player -> player.level = 4);
+            guarded.flush();
+            repo.update(2L, player -> player.level = 4);
+            guarded.flush();
+            assertEquals(List.of(List.of(4)), database.rows("SELECT level FROM player WHERE id=2"));
+        }
     }
 }

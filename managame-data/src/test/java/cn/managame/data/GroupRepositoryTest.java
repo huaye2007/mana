@@ -12,6 +12,9 @@ import cn.managame.data.Fixtures.Items;
 import cn.managame.data.Fixtures.Quest;
 import cn.managame.data.Fixtures.Quests;
 import cn.managame.data.Fixtures.ReportedFailures;
+import cn.managame.data.spi.Change;
+import cn.managame.data.spi.EntityType;
+import java.net.ConnectException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -214,5 +217,35 @@ class GroupRepositoryTest {
         assertThrows(IllegalArgumentException.class, () -> ((GroupRepository) items).get(GroupKeys.of(100L), 0L));
         assertThrows(IllegalArgumentException.class, () -> MapKeys.of(7));
         assertThrows(IllegalArgumentException.class, () -> MapKeys.of("a:b", 1));
+    }
+
+    @Test
+    void waitsForTheOldSlotToBeFreedBeforeInsertingItsNewItem() {
+        List<DataOperation> operations = new ArrayList<>();
+        MemoryMapper storage = new MemoryMapper() {
+            @Override public void write(EntityType type, DataOperation operation, List<? extends Change> batch)
+                    throws ConnectException, InterruptedException {
+                operations.add(operation);
+                if (operations.size() == 1) throw new ConnectException();
+                super.write(type, operation, batch);
+            }
+        };
+        ReportedFailures failures = new ReportedFailures();
+        try (GameData other = GameData.builder().repositories(storage, List.of(Items.class)).errorHandler(failures)
+                .flushInterval(Duration.ofMinutes(1)).build()) {
+            Items bag = other.repository(Items.class);
+            GroupKeys group = GroupKeys.of(7L);
+            storage.put(Item.class, new Item(1, 7, 1, 100, 1));
+            bag.delete(bag.get(group, 1));
+            bag.insert(new Item(2, 7, 1, 101, 1));
+            bag.insert(new Item(3, 7, 2, 102, 1));
+            assertThrows(DataException.class, other::flush);
+            other.flush();
+            assertEquals(List.of(DataOperation.DELETE, DataOperation.DELETE, DataOperation.INSERT), operations);
+            assertEquals(List.of(), failures.all());
+            bag.evict(group);
+            assertEquals(2, bag.get(group, 1).uid);
+            assertEquals(3, bag.get(group, 2).uid);
+        }
     }
 }

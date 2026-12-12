@@ -30,7 +30,8 @@ public class Player {
   is `_id`, and every other saved field is named after the field in snake case, or by `@Field(name)`. The annotations
   are in `cn.managame.data.mongo.annotation`; the mapper in `cn.managame.data.mongo`.
 - Collections and maps (with String, Integer or Long keys) are arrays and documents of their elements, created again
-  as the class the field is initialized with. byte, short, float and char are saved as int32, double and string.
+  as the class the field is initialized with. byte and short are stored as int32. Reading a fractional or out-of-range
+  value into either field fails. Float and char use double and string.
   Anything else is as the database's codec registry has it, where the application registers its own classes. A long,
   int, boolean, double, String or byte[] that the driver's own codec would write is made into its BSON value at once,
   without the writer and document a codec needs around it; a codec the application registered for such a class is
@@ -45,7 +46,8 @@ MongoDB makes collections and fields by itself; what it does not make is the ind
 While GameData is built, the mapper creates, for a grouped type, a unique index on its `@GroupKey` and `@MapKey` fields,
 unless an index of the collection already starts with the group fields, and logs it at INFO (logger
 `cn.managame.data.mongo`). An application that keeps its indexes itself builds the mapper with `createMissing(false)`:
-nothing is created then, and a collection without an index on its group fields is warned of.
+nothing is created then, and a collection without an index on its group fields is warned of. An ordinary group
+index without the full compound unique constraint also triggers a warning.
 
 ```java
 MongoEntityMapper mapper = MongoEntityMapper.builder(database).createMissing(false).build();
@@ -53,8 +55,8 @@ MongoEntityMapper mapper = MongoEntityMapper.builder(database).createMissing(fal
 
 ## Reading
 
-`load` finds a document by `_id`, `loadGroup` by the group fields, `loadAll`, behind `getAll`, with one `_id $in`
-query, and `loadTable`, for a preloaded repository, reads every document.
+`load` finds a document by `_id`, `loadGroup` by the group fields and `loadAll` with `_id $in` queries of up to
+500 ids each. `loadTable` reads every document of a preloaded collection.
 
 ## Writing
 
@@ -66,6 +68,21 @@ made it:
 | INSERT, DELETE_INSERT | replace the document with this `_id`, creating it when missing |
 | UPDATE | replace the document with this `_id`; fails when fewer documents matched than the batch has |
 | DELETE | `deleteMany` of the batch's ids |
+
+When documents in the same group can trade slots under a unique index, enable transactions on a replica set
+or sharded cluster. Use the client that supplied the database and keep it open until GameData closes.
+
+```java
+MongoEntityMapper mapper = MongoEntityMapper.builder(database).transactions(client).build();
+```
+
+For a grouped `DELETE_INSERT` batch with multiple rows the mapper then encodes the documents, deletes their
+ids and inserts the replacements in a single transaction. Ordinary inserts, updates and deletes keep using
+the same bulk operations. A standalone server cannot support this swap. Without transactions a conflicting
+swap fails at the unique index. The mapper never performs a separate committed delete for it.
+
+The mapper keeps a batch for retry on write concern errors or driver labels for retryable writes, transient
+transaction errors and unknown commit results.
 
 An insert therefore also replaces a document another writer stored with the same `_id`; the application assigns ids
 uniquely. A failed UPDATE batch is written again one document at a time: the others are written, and the missing

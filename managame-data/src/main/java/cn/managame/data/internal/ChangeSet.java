@@ -166,7 +166,7 @@ public final class ChangeSet {
 
     /**
      * Ends the round {@link #takeAll} started. The changes it finished leave; the others wait for the next round, an
-     * insert among them as DELETE_INSERT, since a write that failed may have reached the database. A change that took
+     * attempted insert among them as DELETE_INSERT, since a write that failed may have reached the database. A change that took
      * the place of one being written stays as it is.
      */
     void endRound() {
@@ -241,7 +241,10 @@ public final class ChangeSet {
                 continue;
             }
             change.writing = false;
-            if (change.operation == INSERT) change.operation = DELETE_INSERT;
+            if (change.retryInsert) {
+                change.operation = DELETE_INSERT;
+                change.retryInsert = false;
+            }
         }
         return removed;
     }
