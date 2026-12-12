@@ -50,16 +50,18 @@ final class KeyedRouteExecutor implements RouteExecutor {
 
     /**
      * Counts the task into its key's queue, a queue the sweeper retired meanwhile being replaced by a new one, then
-     * queues it; whoever finds the queue empty starts its drain. Once shut down, a key without a queue is refused.
+     * queues it. Whoever finds the queue empty starts its drain.
      */
     private void add(long routeKey, Runnable task, int maxWaiting, int mostKeys) {
         KeyQueue queue = queues.get(routeKey);
         int pending = RETIRED;
         while (pending == RETIRED) {
+            if (shutdown) throw new GameRuntimeException(ROUTE_EXECUTOR_CLOSED, "the executor is shut down");
             if (queue == null) {
-                if (shutdown) throw new GameRuntimeException(ROUTE_EXECUTOR_CLOSED, "the executor is shut down");
                 if (queues.size() >= mostKeys) throw new GameRuntimeException(ROUTE_EXECUTOR_OVERLOADED, "already " + mostKeys + " route keys");
                 queue = queues.computeIfAbsent(routeKey, key -> new KeyQueue());
+                // Termination may have seen an empty map before this queue was published.
+                if (shutdown && queue.pending.compareAndSet(0, RETIRED)) queues.remove(routeKey, queue);
             }
             pending = queue.countIn(routeKey, maxWaiting);
             if (pending == RETIRED) {
@@ -80,7 +82,11 @@ final class KeyedRouteExecutor implements RouteExecutor {
         do {
             Runnable task;
             while ((task = queue.tasks.poll()) == null) Thread.onSpinWait();   // counted in, queued a moment later
-            task.run();
+            try {
+                task.run();
+            } catch (Throwable failure) {
+                LOG.log(Level.ERROR, "Route task escaped the runtime", failure);
+            }
             if (++ran % YIELD_EVERY == 0) Thread.yield();
             if (queue.pending.get() == 1) queue.idleSince = System.nanoTime();   // going idle unless a task arrives
         } while (queue.pending.decrementAndGet() > 0);

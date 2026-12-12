@@ -115,8 +115,10 @@ runtime 才会拒绝它；先关闭带回结果的一方，再关闭 runtime，�
 **执行器**（`RouteExecutors`，每个 domain 用一个新实例）：
 
 - `virtualThreads()`：每个路由键一个队列，由虚拟线程消费，阻塞的任务只会卡住自己的键。任务加入键的队列不加锁。处理完的队列会留给它的键，繁忙的键不会每个任务都新建、丢弃一次队列；空闲超过空闲时间的队列由清理线程回收，内存只跟最近用到的键相关：`virtualThreads(maxPendingPerKey, idleTimeout, maxKeys)`，默认每个键除正在执行的任务外最多 4096 个等待任务、空闲 60 秒、最多 1 048 576 个键。键超过上限，或者已有 `maxKeys` 个队列（包括空闲的）时来了新键，都以 `ROUTE_EXECUTOR_OVERLOADED` 拒绝。键数上限用来约束按客户端发来的值路由的 domain 能占用多少内存，比如鉴权之前按账号路由的登录。
-- `striped(threads)`：固定数量的平台线程，一个键总在 `hash(key) % threads` 号线程上。不保存键的状态，但一个阻塞的任务会卡住同一线程上的所有键。`striped(threads, maxPendingPerThread)`，默认 65 536。
+- `striped(threads)` 用乘法散列将每个键固定到一个平台线程，低位相同的一批 ID（例如同服在同一毫秒内生成的 ID）也能分散到多个线程。线程编号属于内部实现，版本升级后可能变化。一个阻塞任务会卡住同一线程上的所有键。`striped(threads, maxPendingPerThread)` 默认每线程最多等待 65 536 个任务。
 - 也可以自己实现 `RouteExecutor`：`execute`，加上 `shutdown` 和 `awaitTermination`，用它自己的状态把活做完；如果它会因过载拒绝任务，还要实现 `handOn`，让任务能越过限制把工作交下去；能提供的话再实现 `pending`（关闭时要等它归零）、`maxPending` 和 `routes`，用于[指标](#指标)。
+
+可能阻塞在数据库调用上的任务适合虚拟线程。短小的纯计算任务可以用真实的键分布测一下 striped。两种执行器都会串行处理同一个键。等待上限要考虑域能容忍的延迟，例如前方有 100 个任务，每个执行 1 ms，排队就要 100 ms。用突发流量检查 `tasks.wait_bucket`、`routes.max_pending` 和 `tasks.refused`，还要考虑可以越过上限的接续任务。
 
 **路由键**：每个 domain 的 resolver 为这个 domain 收到的所有消息统一给出路由键：
 
@@ -480,9 +482,10 @@ public FullHttpResponse encodeFailure(int errorCode, String[] args) throws IOExc
 - `execute` 在关闭后抛带 `RUNTIME_CLOSED` 的 `GameRuntimeException`，执行器已满时抛带 `ROUTE_EXECUTOR_OVERLOADED` 的，任务都不会执行；如果是请求，会先以该错误码应答。未注册的 domain 抛 `IllegalArgumentException`。
 - 任务不会执行时，会调用它的 `refused(context)` 来代替 `run`：被拦截器拦下、拦截器在它之前抛了异常，或者 runtime 没有接受它。持有东西的任务（比如 `HttpRoutes` 交给 runtime 的任务持有请求缓冲区）在 `run` 结束时和 `refused` 里都要归还。lambda 不持有东西，两处都不用管。
 - 任务抛出的异常交给错误处理器，默认记录日志（`builder.errorHandler((context, cause) -> ...)`）。
+  错误处理器抛异常或计数器更新失败时，runtime 记录错误并继续处理这条路由的任务。计数器更新失败不影响请求应答。
 - 限流和关闭只针对从外部进来的工作。在游戏任务里调用 `execute` 不会因为过载或关闭被拒绝，已接受的工作能把开始的事做完。任务在 runtime 之外发起的工作经它的 `continuation()` 回来，同样不会因为过载被拒绝：一条路由超出上限的量，最多是正在回来路上的结果数；只有已关闭的 runtime 会以 `RUNTIME_CLOSED` 拒绝它。其它调用方都算入口，它们的任务可能被拒绝；例外是用 `handOn` 交进来的、已经发生且没有第二次机会的事，它同样只会被已关闭的 runtime 拒绝。任务不断给自己交工作时同样会越过所有限制，可以从 `routes.max_pending` 发现。
 - `shutdown()` 拒绝来自外部的任务，并立即返回。已接受的任务继续执行，也可以继续交出工作，所有 domain 都没有工作后执行器才关闭；`awaitTermination(timeout)` 等到这一步，`close()` 两者都做，不能在任务中调用。先关闭各入口（服务器、RPC、定时器等），再关闭 runtime，这样 RPC 回调带回来的工作进来时 runtime 还能接受。
-- runtime 不统计进行中的任务：它等的是各 domain 的 `pending`，即执行器本来就持有的状态。没有工作后，`striped` 用其 ThreadPoolExecutor 自带的关闭，`virtualThreads` 不再新建队列、每个队列排空后就退休。
+- runtime 关闭时等待各 domain 的 `pending` 归零。游戏任务内部交出的工作、continuation 和显式的 `handOn` 直接交给 `RouteExecutor.handOn`。执行器自身关闭后，即使键已经有队列，`execute` 和 `handOn` 也都会拒绝新任务，已接受的任务继续执行完。
 
 ## 游戏时间
 

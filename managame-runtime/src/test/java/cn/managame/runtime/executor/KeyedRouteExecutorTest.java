@@ -176,12 +176,29 @@ class KeyedRouteExecutorTest {
         executor.shutdown();
         GameRuntimeException refused = assertThrows(GameRuntimeException.class, () -> executor.execute(3, () -> {}));
         assertEquals(ROUTE_EXECUTOR_CLOSED, refused.errorCode());
+        assertEquals(ROUTE_EXECUTOR_CLOSED, assertThrows(GameRuntimeException.class, () -> executor.execute(1, () -> {})).errorCode());
+        assertEquals(ROUTE_EXECUTOR_CLOSED, assertThrows(GameRuntimeException.class, () -> executor.handOn(2, () -> {})).errorCode());
         assertFalse(executor.awaitTermination(50, TimeUnit.MILLISECONDS), "key 1 still runs");
         release.countDown();
         assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
         assertEquals(2, ran.get(), "every accepted task ran");
         assertEquals(0, executor.queueCount());
         assertThrows(GameRuntimeException.class, () -> executor.execute(1, () -> {}), "a drained key is refused as well");
+    }
+
+    @Test void anUnexpectedFailureCannotStrandTasksAlreadyQueued() throws Exception {
+        RouteExecutor executor = RouteExecutors.virtualThreads();
+        CountDownLatch release = new CountDownLatch(1), next = new CountDownLatch(1);
+        executor.execute(1, () -> {
+            await(release);
+            throw new AssertionError("escaped task");
+        });
+        executor.execute(1, next::countDown);
+        executor.shutdown();
+        release.countDown();
+        assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        assertEquals(0, next.getCount());
+        assertEquals(0, executor.pending());
     }
 
     private static void await(CountDownLatch latch) {

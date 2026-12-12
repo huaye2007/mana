@@ -63,7 +63,7 @@ public class ExecuteThroughputBenchmark {
         continued = context -> inFlight.release();
         runtime = GameRuntime.builder().domain(PLAYER, executor(executor), RouteKeys.businessId()).metrics(metrics()).build();
         intercepted = GameRuntime.builder().domain(PLAYER, executor(executor), RouteKeys.businessId())
-                .intercept(List.of(new TaskInterceptor() {})).build();
+                .metrics(metrics()).intercept(List.of(new TaskInterceptor() {})).build();
         CountDownLatch taken = new CountDownLatch(PLAYERS);
         for (int id = 0; id < PLAYERS; id++) {
             int player = id;

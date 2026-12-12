@@ -10,7 +10,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 /**
- * A fixed set of platform threads; a route key always runs on thread {@code hash(key) % threads}. No state
+ * A fixed set of platform threads. A route key always runs on the same thread. No state
  * per key, so any number of keys costs nothing, but a task that blocks holds up every key on its thread. Each thread is
  * a ThreadPoolExecutor of one, whose own shutdown and termination finish the work. Its queue has no capacity of its own:
  * {@link #execute} keeps it to the limit by reading its size, so threads racing may pass the limit by a few, and a task
@@ -28,18 +28,26 @@ final class StripedRouteExecutor implements RouteExecutor {
                     new LinkedBlockingQueue<>(), Thread.ofPlatform().name(name + "-" + i).factory());
     }
 
-    private int stripe(long routeKey) { return Math.floorMod(Long.hashCode(routeKey), stripes.length); }
+    private int stripe(long routeKey) {
+        // Fibonacci hashing spreads keys with fixed low bits. Scale the unsigned high half to the thread count.
+        long hash = (routeKey * 0x9e3779b97f4a7c15L) >>> 32;
+        return (int) ((hash * stripes.length) >>> 32);
+    }
 
     @Override public void execute(long routeKey, Runnable task) {
         int stripe = stripe(routeKey);
         if (stripes[stripe].getQueue().size() >= maxPendingPerThread)
             throw new GameRuntimeException(ROUTE_EXECUTOR_OVERLOADED, "thread " + stripe + " of the striped executor is full");
-        handOn(routeKey, task);
+        submit(stripe, task);
     }
 
     @Override public void handOn(long routeKey, Runnable task) {
+        submit(stripe(routeKey), task);
+    }
+
+    private void submit(int stripe, Runnable task) {
         try {
-            stripes[stripe(routeKey)].execute(task);
+            stripes[stripe].execute(task);
         } catch (RejectedExecutionException refused) {
             throw new GameRuntimeException(ROUTE_EXECUTOR_CLOSED, "the striped executor is shut down");
         }

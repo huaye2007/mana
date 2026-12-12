@@ -10,7 +10,7 @@ depends on it, and its benchmarks of one component never join it with another.
 | --- | --- | --- |
 | `cn.managame.benchmark.common` | `MetadataBenchmark`, `IdGeneratorBenchmark`, `MetricsBenchmark` | Building metadata, reading a value, wrapping received bytes, setting one more value; making ids; counting with the no-op metrics against doing nothing, and through `Metrics` over a LongAdder against the LongAdder alone, by one thread and by four (ns/op) |
 | `cn.managame.benchmark.network` | `EchoThroughputBenchmark`, `EchoLatencyBenchmark`, and the same as `…ProcessBenchmark` | Length-framed messages echoed over loopback: per second with many in flight, and the round trip of one |
-| `cn.managame.benchmark.runtime` | `ExecuteThroughputBenchmark`, `DispatchThroughputBenchmark` | Tasks through `GameRuntime.execute`, without and with an interceptor, and those that come back through a `Continuation`, and player requests through the `Dispatcher` to an annotated handler, without and with an interceptor, per second |
+| `cn.managame.benchmark.runtime` | `ExecuteThroughputBenchmark`, `DispatchThroughputBenchmark`, `RouteLoadBenchmark` | Task and request throughput with and without interceptors or metrics, cross-route calls, continuations, bursts on hot and new keys, Snowflake IDs, handoffs to a full route, task and timer latency |
 | `cn.managame.benchmark.rpc` | `CallThroughputBenchmark`, `CallLatencyBenchmark`, `NotifyThroughputBenchmark`, and the same as `…ProcessBenchmark` | Calls answered and notifies handled per second with many in flight, and the round trip of one call |
 | `cn.managame.benchmark.ai` | `ToolInvokeBenchmark`, `SseParserBenchmark`, `AiHttpBenchmark`, `AiHttpProcessBenchmark` | Direct `McpTools` invocation cost (no-arg, params, record DTO, intercepted, metered; ns/op), incremental W3C SSE event parsing, and loopback HTTP throughput of `AiClient.call`, `AiClient.stream` and `McpHttpHandler` (`tools/call`), both in one JVM and across two processes |
 | `cn.managame.benchmark.data` | `RepositoryBenchmark`, `UpdateThroughputBenchmark`, `WriteThroughputBenchmark`, `LogThroughputBenchmark` | What business threads pay with entities in memory (reading a player or a bag, recording a change of a player or of an item of a bag, with the entity in hand or got by its keys in the same call; ns/op), changes recorded per second by four threads at once, changes a round writes per second through a mapper that keeps nothing, and logs per second queued by four threads and written through a writer that keeps nothing: managame-data's own cost, without a database |
@@ -21,6 +21,16 @@ depends on it, and its benchmarks of one component never join it with another.
 The network echo benchmarks put the same load on the transport as the rpc ones, so the difference between them is
 what RPC adds. Each runs twice: with both sides in one benchmark JVM, and, as its `…ProcessBenchmark`, with the
 server in a process of its own; see [Two processes](#two-processes).
+
+For runtime, `RouteLoadBenchmark` uses one producer. `hotKey` and `snowflake` run the same CPU work in bursts of
+1,024 tasks on one key or on distinct IDs from one generator in one tick. Compare both sizes of work
+(`Blackhole.consumeCPU` with 512 and 8,192 tokens). For very short tasks, waking more threads can cost more
+than the parallel work saves. `newKeys` creates fresh contexts and
+keys with a 50 ms idle timeout for virtual queues. `handOnFull` holds a route with one task waiting while submitting
+1,024 handoffs. All four report tasks per second. `roundTrip` measures a single task including the caller waking up,
+and `timerBurst` measures the entire burst of 1,024 immediately due timers including the wheel tick. Both sample
+latency in microseconds. The metered variants of the throughput benchmarks enable counters on the intercepted
+runtime too. Older results for `ExecuteThroughputMeteredBenchmark.executeIntercepted` omitted those counters.
 
 ## Running
 

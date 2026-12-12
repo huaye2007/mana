@@ -115,6 +115,30 @@ class GameRuntimeTest {
         }
     }
 
+    @Test void rethrowingTheOriginalFailureCannotStopTheRoute() throws Exception {
+        IllegalStateException original = new IllegalStateException("boom");
+        List<Throwable> errors = new CopyOnWriteArrayList<>();
+        TaskInterceptor rethrow = new TaskInterceptor() {
+            @Override public void after(Context context, Throwable failure) {
+                if (failure != null) throw (RuntimeException) failure;
+            }
+        };
+        GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads())
+                .intercept(List.of(rethrow)).errorHandler((context, cause) -> {
+                    errors.add(cause);
+                    throw (RuntimeException) cause;
+                }).build();
+        GameContext player = GameContext.of(PLAYER, 1);
+        CountDownLatch next = new CountDownLatch(1);
+        runtime.execute(player, context -> { throw original; });
+        runtime.execute(player, context -> next.countDown());
+        runtime.shutdown();
+        assertTrue(runtime.awaitTermination(Duration.ofSeconds(5)));
+        assertEquals(List.of(original), errors);
+        assertEquals(0, next.getCount());
+        runtime.close();
+    }
+
     @Test void aFullKeyRefusesTasks() throws Exception {
         CountDownLatch release = new CountDownLatch(1), started = new CountDownLatch(1);
         try (GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads(2, Duration.ofSeconds(60))).build()) {

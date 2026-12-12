@@ -42,7 +42,7 @@ public final class RouteExecutors {
     }
 
     /**
-     * {@code threads} platform threads, a key always on thread {@code hash(key) % threads}: no state per key, but
+     * {@code threads} platform threads, a key always on the same thread. No state per key, but
      * a blocking task holds up every key on its thread. A thread with
      * {@link #DEFAULT_MAX_PENDING_PER_THREAD} tasks waiting refuses more.
      */

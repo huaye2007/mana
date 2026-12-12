@@ -133,7 +133,7 @@ public final class Dispatcher {
                 interceptors[i].after(context, method, message, failure);
             } catch (Exception | Error e) {
                 if (thrown == null) thrown = e;
-                else thrown.addSuppressed(e);
+                else if (thrown != e) thrown.addSuppressed(e);
             }
         }
         if (thrown instanceof Error error) throw error;

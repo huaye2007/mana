@@ -64,4 +64,25 @@ class HandOnTest {
         assertEquals(RUNTIME_CLOSED, assertThrows(GameRuntimeException.class, () -> runtime.handOn(PLAYER_7, late)).errorCode());
         assertEquals(List.of("refused"), told);
     }
+
+    @Test void handedOnTasksNeverTryOrdinaryAdmission() throws Exception {
+        List<String> path = new CopyOnWriteArrayList<>();
+        RouteExecutor executor = new RouteExecutor() {
+            final RouteExecutor worker = RouteExecutors.striped(1);
+            @Override public void execute(long key, Runnable work) { path.add("entry"); worker.execute(key, work); }
+            @Override public void handOn(long key, Runnable work) { path.add("handoff"); worker.handOn(key, work); }
+            @Override public void shutdown() { worker.shutdown(); }
+            @Override public long pending() { return worker.pending(); }
+            @Override public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+                return worker.awaitTermination(timeout, unit);
+            }
+        };
+        try (GameRuntime runtime = GameRuntime.builder().domain(PLAYER, executor).build()) {
+            CountDownLatch done = new CountDownLatch(1);
+            runtime.handOn(PLAYER_7, context -> {});
+            runtime.execute(PLAYER_7, context -> runtime.execute(context, next -> done.countDown()));
+            assertTrue(done.await(5, TimeUnit.SECONDS));
+        }
+        assertEquals(List.of("handoff", "entry", "handoff"), path);
+    }
 }
