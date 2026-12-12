@@ -31,7 +31,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * not acknowledged yet, as {@link WorldPeer} says.
  */
 final class RpcFixture implements AutoCloseable {
-    static final int ECHO = 1, NOTE = 2, HANDLED = 3, FLUSH = 4;
+    static final int ECHO = 1, NOTE = 2, HANDLED = 3, FLUSH = 4, HOLD = 5;
     private final int connections;
     private final RpcNode world;
     private final PeerProcess worldProcess;
@@ -50,6 +50,7 @@ final class RpcFixture implements AutoCloseable {
         world = otherProcess ? null : RpcNode.builder().nodeId(1).listen(new InetSocketAddress("127.0.0.1", 0)).metrics(metrics)
                 .handler((rpcPeer, connection, msg) -> {
                     switch (msg) {
+                        case RpcRequest request when request.command() == HOLD -> {} // keep one caller's slot occupied
                         case RpcRequest request -> rpcPeer.reply(connection, RpcResponse.of(request.requestId(), request.body().retain()));
                         case RpcNotify notify -> notified.release();
                         default -> {}

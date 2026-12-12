@@ -211,7 +211,9 @@ client.close();         // 停止重连并关闭当前连接
 - 传入自己的 `Bootstrap` 可以设置选项和线程组。和服务端一样，框架只在副本上补齐没设置的部分：没有线程组时自建 1 个 EventLoop（`close()` 时关闭），channel 类型按线程组选择，默认开启 `TCP_NODELAY`。同一个 bootstrap 可以用来建立多个客户端，例如到同一地址的多条连接。
 - 客户端只为了关闭而保存当前的 channel，连接本身仍由 `ConnectionHandler` 交给业务。
 - `ConnectionInitializer` 的 TLS 和 WebSocket 只实现了服务端一侧。TLS 或 WebSocket 客户端请传入自己的 `ChannelInitializer`（Netty 的客户端 `SslContext`、`WebSocketClientProtocolHandler` 等）。
-- `close()` 不能在客户端自建的 EventLoop 上调用。
+- 每个客户端只选一次 EventLoop，建连和重试都用它。默认轮转调度下，共用线程组的客户端依次选取线程。
+  `close()` 会取消排队的重试，关闭正在建立或已经建立的连接，保留应用传入的线程组。
+  在客户端自建的 EventLoop 上调用 `close()` 会抛出异常，客户端状态保持不变。
 
 ## 线程与资源
 
@@ -251,6 +253,9 @@ client.close();         // 停止重连并关闭当前连接
 测试位于 `src/test/java/cn/managame/network`，使用真实回环连接覆盖回显、生命周期顺序、握手超时、路径 404、错误帧类型、超长消息、TLS 失败、handler 复用与校验、自定义 Connection 映射，并用 `EmbeddedChannel` 验证 `ConnectionInitializer` 可脱离 socket 使用；HTTP 测试用 JDK 自带的 `HttpClient` 和原始 socket 覆盖同步/异步应答、500、413、流水线顺序、前置 handler 自行应答和 HTTPS；客户端测试覆盖服务端晚启动、连接断开后的重连，以及关闭从未连上的客户端。
 
 ## 指标
+
+监听器和 HTTP 指标会隔离后端抛出的运行时异常。每次绑定只记录首次异常，后续事件仍会尝试上报。
+某个指标注册失败只会停用该指标。
 
 给监听器传入 common 的 `Metrics` 和一个名字（作为 `listener` 标签）后，它就会上报指标；`HttpInitializer` 也有同样的设置。不属于某个监听器的 EventLoop 和直接内存，由应用绑定一次，后端采集之前没有任何开销：
 

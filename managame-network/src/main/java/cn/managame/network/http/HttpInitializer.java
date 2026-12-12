@@ -2,6 +2,7 @@ package cn.managame.network.http;
 
 import cn.managame.metrics.Counter;
 import cn.managame.metrics.Metrics;
+import cn.managame.network.internal.GuardedMetrics;
 import cn.managame.network.netty.HandlerChain;
 import cn.managame.network.netty.ListenerMetrics;
 import cn.managame.network.netty.PipelineNames;
@@ -62,10 +63,11 @@ public final class HttpInitializer extends ChannelInitializer<Channel> {
         maxContentLength = b.maxContentLength;
         front = b.front.build();
         application = b.application.build();
-        metrics = ListenerMetrics.of(b.metrics, b.metricsName);
+        Metrics backend = GuardedMetrics.of(b.metrics, System.getLogger("cn.managame.network.http"));
+        metrics = ListenerMetrics.of(backend, b.metricsName);
         Counter[] responses = new Counter[STATUS_CLASSES.length];
         for (int i = 0; i < responses.length; i++)
-            responses[i] = b.metrics.counter("managame.network.http.responses", "listener", b.metricsName, "status", STATUS_CLASSES[i]);
+            responses[i] = backend.counter("managame.network.http.responses", "listener", b.metricsName, "status", STATUS_CLASSES[i]);
         tooLarge = responses[2];
         dispatcher = new HttpDispatchHandler(b.handler, b.contextPath, metrics, responses);
     }

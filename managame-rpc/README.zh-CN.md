@@ -43,6 +43,7 @@ worldPeer.call(RpcRequest.of(RANK_OF, playerId, body), (request, response) -> {
 - 除 `requestId`、`deadline` 和 `code` 外，所有字段都归业务所有，原样传输：`command` 表示请求的内容，`businessType` 和 `businessId` 表示涉及的业务对象，`metadata`（common 的 `Metadata`）携带其他信息，比如追踪 id、调用方身份。节点自己只读 `routeKey`，用来选连接。
 - `requestId` 和 `deadline` 由发起调用的节点分配。`RpcRequest.of(...)` 把它们设为 0，调用时再分配。被调用方用同一个 id 回一个 `RpcResponse`。
 - `deadline` 是持有该请求的进程的 `System.nanoTime()` 值，表示调用方停止等待的时间点。它在线上以"剩余时间"传输，所以两台机器的时钟不必一致；被调用方在执行排过队的请求前，可以用 `request.isExpired()` 检查一下。
+  发送方开始编码时若已超时，会释放请求并跳过发送。超时无法撤回已发出的请求。
 - `RpcResponse.of(requestId, [metadata,] body)` 表示成功（code 为 0）；`RpcResponse.failure(requestId, code[, metadata, body])` 表示失败，code 必须是正数。metadata 和 body 用来说明错误码说不清的内容，比如提示文字里的动态值，格式由业务决定。
 - body 是 Netty 的 `ByteBuf`。三种记录都通过 body 做引用计数，和 Netty 自己的消息一样。
 
@@ -59,7 +60,7 @@ worldPeer.call(RpcRequest.of(RANK_OF, playerId, body), (request, response) -> {
 
 对端的连接数由发起连接的一方决定，每条连接占一个槽；双方都从握手里得知每条连接的槽号。
 
-1. 调用和通知走 `floorMod(routeKey, 连接数)` 那个槽的连接。只要这条连接在，同一个 key 的消息就一直走它，按发送顺序到达对端。比如用玩家 id 作为 key，同一个玩家的消息就有序。
+1. 从 0 到 `连接数 - 1` 的路由键直接指定槽号，其他键通过乘法哈希选槽，让低位固定的 ID 也能分散到多条连接。与原来的取余规则相比，部分键会换槽。对端收到的路由键保持原值。只要这条连接在，同一个键的调用和通知就一直走它，按发送顺序到达对端。
 2. 这条连接断开期间，它的 key 改走后面槽位中第一条可用的连接。只有断开那个槽上的 key 会换连接。这个槽恢复后，它的 key 切回来；切回的那一刻，备用连接上还没到的消息可能被本槽连接上新发的消息超过。
 3. 一条可用的连接都没有时，调用以 `RPC_UNAVAILABLE` 失败，通知返回 `INACTIVE`。
 
@@ -240,7 +241,8 @@ RpcNode.builder()
   ```
 
   对端的这条连接随之写满、变为繁忙：它的通知返回 `NOT_WRITABLE`，调用以 `RPC_OVERLOADED` 失败。只能短暂停顿：任何一方连续三个心跳间隔读不到数据，就会关闭连接。
-- 每个对端同时等待应答的调用最多 `maxPendingCalls` 个（默认 4096），超出的调用以 `RPC_OVERLOADED` 失败，直到有调用结束。每个对端有一张等待表，每个允许的调用占一个引用，默认约 16 KiB。
+- 每个对端同时等待应答的调用最多 `maxPendingCalls` 个（默认 4096），超出的调用以 `RPC_OVERLOADED` 失败，直到有调用结束。等待表预留空槽以减少高负载时的冲突。每个对端默认有 8192 个引用，按每个引用 4 字节计算约 32 KiB。
+- 握手帧需要 24 字节加上编码后的节点元数据。若超过本节点的帧长上限，启动时就会报错。
 - 每个节点只发送和接收不超过自己 `maxFrameLength` 的帧，集群里各节点用同一个值：收到更长的帧就关闭连接。调用或通知超过上限时，先释放消息，再抛 `IllegalArgumentException`；应答超过上限时，改为发出 `RPC_PROTOCOL_ERROR`。
 
 ## 握手与心跳
@@ -258,6 +260,8 @@ RpcNode.builder()
 
 ## 可观测性
 
+注册、更新和关闭指标时，后端抛出的运行时异常不会中断消息传递、回调或关闭流程。节点只记录首次异常。
+
 - `peer.pendingCount()`：发往该对端、还在等待应答的调用数。
 - `peer.connectionCount()`、`peer.isConnected()`、`peer.incarnation()`，以及处理器得知的连接和断开。
 - 每个调用的结果都会和它的请求一起交给回调；业务在自己的回调适配器里按对端和 command 统计延迟、超时和失败，对接自己使用的任何监控系统。
@@ -271,7 +275,7 @@ RpcNode.builder()
 | `managame.rpc.peer.disconnects` | counter | 到它的连接断开的次数：线路是否抖动 |
 | `managame.rpc.peer.restarts` | counter | 它的新实例替换已知实例的次数 |
 | `managame.rpc.peer.write_queue_bytes` | gauge | 排队等待发给它的字节数：长时间大于零，说明它读得太慢 |
-| `managame.rpc.calls.sent` | counter | 发给它的调用数 |
+| `managame.rpc.calls.sent` | counter | 被接受写入的调用数，包括进入写队列后超时的调用。寻找空槽的尝试和被拒绝的调用不计入 |
 | `managame.rpc.calls.pending` | gauge | 对端跟得上吗？等待它应答的调用数 |
 | `managame.rpc.calls.latency_bucket` | counter | 它在 `le` 毫秒内应答的调用数，成功失败都算，带 `le` 标签：`0.5`、`1`、`5`、`10`、`50`、`100`、`500` 或 `+Inf`（计入全部）。超时或在本节点失败的调用不计入 |
 | `managame.rpc.calls.latency_nanos` | counter | 这些调用的总耗时；两次读数的差除以 `le="+Inf"` 的差，就是这段时间的平均耗时 |

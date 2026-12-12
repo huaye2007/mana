@@ -306,6 +306,28 @@ class RpcNodeTest {
         assertEquals(1, peer.connectionCount());
     }
 
+    @Test void keysWithFixedLowBitsUseAllConnectionsAndTravelUnchanged() throws Exception {
+        Map<Long, Connection> routes = new ConcurrentHashMap<>();
+        world = start(node(1, "world").listen(LOOPBACK).handler((peer, connection, msg) -> {
+            if (msg instanceof RpcNotify note) routes.put(note.routeKey(), connection);
+            else if (msg instanceof RpcRequest request) {
+                boolean same = routes.get(request.routeKey()) == connection;
+                peer.reply(connection, RpcResponse.of(request.requestId(), text(same ? "same" : "wrong")));
+            }
+        }));
+        game = start(node(2, "game"));
+        RpcPeer peer = game.createPeer(1, at(world), 4);
+        await(() -> peer.connectionCount() == 4);
+        for (int i = 0; i < 128; i++) {
+            long key = (1L << 52) | (long) i << 10 | 7;
+            assertEquals(WriteStatus.ACCEPTED, peer.notify(RpcNotify.of(NOTE, key, Unpooled.EMPTY_BUFFER)));
+            peer.call(RpcRequest.of(ECHO, key, Unpooled.EMPTY_BUFFER), recorder());
+        }
+        for (int i = 0; i < 128; i++) assertEquals("ok same", next(answers));
+        assertEquals(4, routes.values().stream().distinct().count());
+        for (int i = 0; i < 128; i++) assertTrue(routes.containsKey((1L << 52) | (long) i << 10 | 7));
+    }
+
     @Test void messagesWithOneKeyKeepTheirOrderOverSeveralConnections() throws Exception {
         RpcPeer peer = connect(4);
         int perKey = 2000;
@@ -730,7 +752,7 @@ class RpcNodeTest {
     }
 
     /** Stands in for a backend: adds up counters, and holds what it reads until it is closed. */
-    private static final class Backend implements Metrics {
+    private static class Backend implements Metrics {
         final Map<String, LongAdder> counts = new ConcurrentHashMap<>();
         final Map<String, DoubleSupplier> gauges = new ConcurrentHashMap<>();
 
@@ -829,6 +851,66 @@ class RpcNodeTest {
         assertEquals(0, metrics.answered(1));
     }
 
+    @Test void metricsFailuresCannotInterruptAnswersTimeoutsOrDisconnection() throws Exception {
+        Backend metrics = new Backend() {
+            @Override public Counter counter(String name, String... tags) {
+                if (name.endsWith(".failed") || name.endsWith(".disconnects") || name.contains(".bytes."))
+                    return amount -> { throw new IllegalStateException(name); };
+                return super.counter(name, tags);
+            }
+        };
+        world = start(node(1, "world").listen(LOOPBACK));
+        game = start(node(2, "game").metrics(metrics));
+        RpcPeer peer = game.createPeer(1, at(world));
+        await(peer::isConnected);
+        peer.call(RpcRequest.of(BOOM, text("")), recorder());
+        assertEquals("fail " + RPC_HANDLER_ERROR, next(answers));
+        peer.call(RpcRequest.of(SILENT, text("")), Duration.ofMillis(50), recorder());
+        assertEquals("fail " + RPC_TIMEOUT, next(answers));
+        for (int i = 0; i < 2; i++) peer.call(RpcRequest.of(HOLD, text("")), recorder());
+        next(held);
+        next(held).connection().close();
+        for (int i = 0; i < 2; i++) assertEquals("fail " + RPC_UNAVAILABLE, next(answers));
+        assertEquals(0, peer.pendingCount());
+    }
+
+    @Test void failingMeterRegistrationAndCloseDoNotPreventPeerCleanup() throws Exception {
+        AtomicInteger closed = new AtomicInteger();
+        Backend metrics = new Backend() {
+            @Override public Counter counter(String name, String... tags) { throw new IllegalStateException(name); }
+            @Override public Meter counter(String name, LongSupplier count, String... tags) { throw new IllegalStateException(name); }
+            @Override public Meter gauge(String name, DoubleSupplier value, String... tags) {
+                return () -> {
+                    closed.incrementAndGet();
+                    throw new IllegalStateException(name);
+                };
+            }
+        };
+        world = start(node(1, "world").listen(LOOPBACK));
+        game = start(node(2, "game").metrics(metrics));
+        RpcPeer peer = game.createPeer(1, at(world));
+        await(peer::isConnected);
+        peer.call(RpcRequest.of(ECHO, text("hi")), recorder());
+        assertEquals("ok world got hi from 2", next(answers));
+        game.close();
+        assertTrue(closed.get() >= 5, "both node and peer gauges were closed");
+        await(() -> !world.peer(2).isConnected());
+    }
+
+    @Test void aSlowCallDoesNotInflateTheNumberSent() throws Exception {
+        Backend metrics = new Backend();
+        world = start(node(1, "world").listen(LOOPBACK));
+        game = start(node(2, "game").metrics(metrics).maxPendingCalls(4));
+        RpcPeer peer = game.createPeer(1, at(world));
+        await(peer::isConnected);
+        for (int i = 0; i < 3; i++) peer.call(RpcRequest.of(SILENT, text("")), recorder());
+        for (int i = 0; i < 32; i++) {
+            peer.call(RpcRequest.of(ECHO, text("hi")), recorder());
+            assertEquals("ok world got hi from 2", next(answers));
+        }
+        assertEquals(35, metrics.gauge("managame.rpc.calls.sent", 1));
+    }
+
     @Test void theCalleeCountsAHandlerThatThrows() throws Exception {
         Backend metrics = new Backend();
         world = start(node(1, "world").listen(LOOPBACK).metrics(metrics));
@@ -922,6 +1004,72 @@ class RpcNodeTest {
         release.countDown();
         assertEquals("ok bye", next(answers));
         closing.join();
+    }
+
+    @Test void aCallThatTimesOutInTheWriteQueueNeverReachesTheServer() throws Exception {
+        EventLoopGroup loop = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+        closeables.add(() -> loop.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly());
+        world = start(node(1, "world").listen(LOOPBACK));
+        game = start(node(2, "game").bootstrap(new Bootstrap().group(loop)));
+        RpcPeer peer = game.createPeer(1, at(world));
+        await(peer::isConnected);
+        CountDownLatch release = new CountDownLatch(1);
+        loop.execute(() -> { try { release.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } });
+        ByteBuf body = text("late");
+        try {
+            peer.call(RpcRequest.of(HOLD, body), Duration.ofMillis(50), recorder());
+            assertEquals("fail " + RPC_TIMEOUT, next(answers));
+        } finally {
+            release.countDown();
+        }
+        peer.call(RpcRequest.of(ECHO, text("after")), recorder());
+        assertEquals("ok world got after from 2", next(answers));
+        assertTrue(held.isEmpty());
+        assertEquals(0, body.refCnt());
+        assertTrue(answers.isEmpty());
+    }
+
+    @Test void disconnectCleanupCannotTakeANewInstancesCall() throws Exception {
+        EventLoopGroup boss = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+        EventLoopGroup workers = new MultiThreadIoEventLoopGroup(2, NioIoHandler.newFactory());
+        closeables.add(() -> {
+            boss.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
+            workers.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
+        });
+        world = start(node(1, "world").serverBootstrap(new ServerBootstrap().group(boss, workers)).listen(LOOPBACK));
+        game = start(node(2, "game"));
+        await(game.createPeer(1, at(world))::isConnected);
+        RpcPeer peer = world.peer(2);
+        CountDownLatch release = new CountDownLatch(1);
+        peer.call(RpcRequest.of(HOLD, text("old")), (request, response) -> {
+            answers.add("old " + response.code());
+            try { release.await(10, TimeUnit.SECONDS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        });
+        Held current;
+        RpcNode replacement;
+        try {
+            assertEquals("old", next(held).text());
+            game.close();
+            assertEquals("old " + RPC_UNAVAILABLE, next(answers));
+            replacement = start(node(2, "replacement"));
+            await(replacement.createPeer(1, at(world))::isConnected);
+            peer.call(RpcRequest.of(HOLD, text("new")), recorder());
+            current = next(held);
+            assertEquals("new", current.text());
+        } finally {
+            release.countDown();
+        }
+        for (var worker : workers) worker.submit(() -> {}).sync();
+        replacement.peer(1).reply(current.connection(), RpcResponse.of(current.requestId(), text("new")));
+        assertEquals("ok new", next(answers));
+        assertEquals(0, peer.pendingCount());
+    }
+
+    @Test void aHandshakeMustFitBeforeTheNodeStarts() {
+        Metadata fits = Metadata.builder().put(TRACE, "a".repeat(36)).build();
+        Metadata tooLarge = Metadata.builder().put(TRACE, "a".repeat(37)).build();
+        start(node(1, "world").maxFrameLength(64).metadata(fits));
+        assertThrows(IllegalArgumentException.class, () -> start(node(2, "game").metadata(tooLarge).maxFrameLength(64)));
     }
 
     @Test void aBusyConnectionRefusesCallsAndNotifies() throws Exception {

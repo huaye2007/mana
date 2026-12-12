@@ -1,13 +1,14 @@
 package cn.managame.rpc;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.IntConsumer;
 
 /**
  * The calls to one peer waiting for their answer, keyed by request id, safe from any thread without locks: a table
- * of a power-of-two number of slots, the call with id {@code i} in slot {@code i & mask}. Ids count up from 1 and
+ * with spare slots even near the admission limit. Ids count up from 1 and
  * skip 0 and the ids whose slot is still taken, so an id names one call until it ends. Whoever takes a call out of
  * its slot ends it, so each call ends exactly once.
  */
@@ -15,25 +16,24 @@ final class PendingCalls {
     /** Hears the code of each call that fails on this node, before its callback does. */
     final IntConsumer failed;
     private final AtomicReferenceArray<Call> slots;
-    /** The calls kept at most, and the number of slots less one: slots are the power of two no smaller than that. */
-    private final int limit, mask;
-    /** Ids are its low 32 bits; the whole of it counts the calls that joined, and so never falls. */
-    private final AtomicLong lastId = new AtomicLong();
+    private final int limit, shift;
+    private final AtomicInteger lastId = new AtomicInteger();
     private final AtomicInteger size = new AtomicInteger();
 
     /** At most {@code limit} calls at a time, at least one. */
     PendingCalls(int limit, IntConsumer failed) {
         this.failed = failed;
         this.limit = limit;
-        int capacity = limit == 1 ? 1 : Integer.highestOneBit(limit - 1) << 1;
-        mask = capacity - 1;
-        slots = new AtomicReferenceArray<>(capacity);
+        // At most half full for ordinary limits. Keep the largest supported power of two representable.
+        int bits = Math.min(30, 33 - Integer.numberOfLeadingZeros(limit - 1));
+        shift = 32 - bits;
+        slots = new AtomicReferenceArray<>(1 << bits);
     }
 
     int size() { return size.get(); }
 
-    /** The ids handed out, which are the calls sent, but for the rare id skipped. */
-    long sent() { return lastId.get(); }
+    /** Spread consecutive long-lived calls over the table, so they don't leave a long run of occupied ids. */
+    private int slot(int id) { return (id * 0x9e3779b9) >>> shift; }
 
     /** Gives {@code call} its id and keeps it; false when as many calls as the limit wait already. */
     boolean add(Call call) {
@@ -42,19 +42,14 @@ final class PendingCalls {
             return false;
         }
         do {
-            call.id = nextId();
-        } while (!slots.compareAndSet(call.id & mask, null, call));
+            call.id = lastId.incrementAndGet();
+        } while (call.id == 0 || !slots.compareAndSet(slot(call.id), null, call));
         return true;
-    }
-
-    private int nextId() {
-        int id = (int) lastId.incrementAndGet();
-        return id != 0 ? id : (int) lastId.incrementAndGet();
     }
 
     /** Takes out the call waiting under {@code id}; null when none does, as it ended or the id is unknown. */
     Call remove(int id) {
-        int slot = id & mask;
+        int slot = slot(id);
         Call call = slots.get(slot);
         if (call == null || call.id != id || !slots.compareAndSet(slot, call, null)) return null;
         size.decrementAndGet();
@@ -63,19 +58,27 @@ final class PendingCalls {
 
     /** Takes out {@code call}; false when it ended already. */
     boolean remove(Call call) {
-        if (!slots.compareAndSet(call.id & mask, call, null)) return false;
+        if (!slots.compareAndSet(slot(call.id), call, null)) return false;
         size.decrementAndGet();
         return true;
     }
 
-    /** Takes out every call and fails it with {@code code}, on this thread. */
-    void failAll(int code) {
-        for (int slot = 0; slot <= mask && size.get() > 0; slot++) {
+    /** Take ownership of this batch before invoking any callbacks that can interleave with new calls. */
+    List<Call> drain() {
+        int count = size.get();
+        if (count == 0) return List.of();
+        List<Call> batch = new ArrayList<>(count);
+        for (int slot = 0; slot < slots.length() && size.get() > 0; slot++) {
             Call call = slots.get(slot);
             if (call != null && slots.compareAndSet(slot, call, null)) {
                 size.decrementAndGet();
-                call.fail(code);
+                batch.add(call);
             }
         }
+        return batch;
+    }
+
+    void failAll(int code) {
+        for (Call call : drain()) call.fail(code);
     }
 }

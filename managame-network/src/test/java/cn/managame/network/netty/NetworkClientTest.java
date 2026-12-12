@@ -4,14 +4,22 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import cn.managame.network.connection.Connection;
 import cn.managame.network.netty.TestSupport.RecordingHandler;
 import io.netty.bootstrap.Bootstrap;
+import io.netty.channel.EventLoop;
+import io.netty.channel.EventLoopGroup;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
@@ -90,6 +98,64 @@ class NetworkClientTest {
             assertNotNull(server.connections.poll(5, TimeUnit.SECONDS), "connected again");
             long waited = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closed);
             assertTrue(waited < 200, "20 ms rather than 400; waited " + waited);
+        }
+    }
+
+    @Test void aMissingHandlerIsRejectedBeforeSchedulingTheDial() {
+        assertThrows(IllegalArgumentException.class, () -> NetworkClient.connect(new Bootstrap(), TestSupport.LOCAL));
+    }
+
+    @Test void sharedClientsUseAllTheWorkers() throws Exception {
+        EventLoopGroup group = NetworkTransports.newEventLoopGroup(4, "shared");
+        List<NetworkClient> clients = new ArrayList<>();
+        RecordingHandler handler = new RecordingHandler();
+        Bootstrap bootstrap = new Bootstrap().group(group).handler(ConnectionInitializer.tcp().handler(handler).build());
+        try (NetworkServer server = NetworkServer.start(TestSupport.LOCAL, ConnectionInitializer.tcp().handler(new RecordingHandler()).build())) {
+            for (int i = 0; i < 4; i++) clients.add(NetworkClient.connect(bootstrap, server.localAddress()));
+            Set<EventLoop> workers = new HashSet<>();
+            for (int i = 0; i < 4; i++) {
+                assertEquals("active", handler.next());
+                workers.add(((NettyConnection) handler.connections.remove()).channel().eventLoop());
+            }
+            assertEquals(4, workers.size());
+        } finally {
+            clients.forEach(NetworkClient::close);
+            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
+        }
+    }
+
+    @Test void closingBeforeRegistrationCancelsTheDialOnASharedLoop() throws Exception {
+        EventLoopGroup group = NetworkTransports.newEventLoopGroup(1, "shared");
+        CountDownLatch release = new CountDownLatch(1);
+        RecordingHandler server = new RecordingHandler();
+        try (NetworkServer listener = NetworkServer.start(TestSupport.LOCAL, ConnectionInitializer.tcp().handler(server).build())) {
+            group.execute(() -> {
+                try { release.await(5, TimeUnit.SECONDS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+            });
+            Bootstrap bootstrap = new Bootstrap().group(group).handler(ConnectionInitializer.tcp().handler(new RecordingHandler()).build());
+            NetworkClient client = NetworkClient.connect(bootstrap, listener.localAddress());
+            client.close();
+            release.countDown();
+            group.submit(() -> {}).sync();
+            assertNull(server.poll(300));
+            assertFalse(group.isShuttingDown());
+        } finally {
+            release.countDown();
+            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
+        }
+    }
+
+    @Test void refusedCloseDoesNotStopReconnecting() throws Exception {
+        RecordingHandler handler = new RecordingHandler();
+        try (NetworkServer server = NetworkServer.start(TestSupport.LOCAL, ConnectionInitializer.tcp().handler(new RecordingHandler()).build());
+             NetworkClient client = NetworkClient.connect(server.localAddress(), ConnectionInitializer.tcp().handler(handler).build())) {
+            assertEquals("active", handler.next());
+            NettyConnection connection = (NettyConnection) handler.connections.remove();
+            connection.channel().eventLoop().submit(() -> assertThrows(IllegalStateException.class, client::close)).sync();
+            connection.close();
+            assertEquals("inactive", handler.next());
+            assertEquals("active", handler.next());
         }
     }
 

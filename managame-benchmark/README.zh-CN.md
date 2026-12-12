@@ -10,6 +10,7 @@
 | `cn.managame.benchmark.network` | `EchoThroughputBenchmark`、`EchoLatencyBenchmark`，以及对应的 `…ProcessBenchmark` | 在回环地址上回显带长度前缀的消息：多个消息在途时的每秒吞吐，以及单条消息的往返时间 |
 | `cn.managame.benchmark.runtime` | `ExecuteThroughputBenchmark`、`DispatchThroughputBenchmark`、`RouteLoadBenchmark` | 带和不带拦截器或指标的任务与请求吞吐，跨路由调用、续接、热键、新键、雪花 ID、满队列交接，以及任务和定时器延迟 |
 | `cn.managame.benchmark.rpc` | `CallThroughputBenchmark`、`CallLatencyBenchmark`、`NotifyThroughputBenchmark`，以及对应的 `…ProcessBenchmark` | 多个请求在途时每秒应答的调用数和处理的通知数，以及单个调用的往返时间 |
+| `cn.managame.benchmark.rpc` | `CallPressureBenchmark` | 比较连续键和低 10 位固定的键在四条连接上的吞吐，以及已有 0、3072、4095 个调用等待时 64 字节请求的往返延迟 |
 | `cn.managame.benchmark.ai` | `ToolInvokeBenchmark`、`SseParserBenchmark`、`AiHttpBenchmark`、`AiHttpProcessBenchmark` | 直接调用 `McpTools` 的开销（无参、显式参数、DTO record、带拦截器、带指标；ns/op）、W3C SSE 增量解析开销，以及回环 HTTP 下 `AiClient.call`、`AiClient.stream` 与 `McpHttpHandler`（`tools/call`）在单进程和双进程下的每秒吞吐 |
 | `cn.managame.benchmark.data` | `RepositoryBenchmark`、`UpdateThroughputBenchmark`、`WriteThroughputBenchmark`、`LogThroughputBenchmark` | 实体都在内存里时业务线程的开销（读取玩家或背包，登记玩家或背包里一件物品的修改，实体在手里或在同一次调用里按 key 取出；ns/op），四个线程同时登记修改的每秒次数，经一个什么都不保存的 Mapper 每秒写出的修改数，以及四个线程入队、经一个什么都不保存的 Writer 写出的每秒日志数：不含数据库的 managame-data 自身开销 |
 | `cn.managame.benchmark.mysql` | `SaveThroughputBenchmark` | 经 managame-data-mysql 每秒写入 MySQL 模式的内存 H2 数据库的行数：更新，以及插入加删除 |

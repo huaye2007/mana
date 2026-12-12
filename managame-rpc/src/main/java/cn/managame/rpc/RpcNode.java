@@ -4,6 +4,7 @@ import static cn.managame.FrameworkErrorCodes.HANDLER_NOT_FOUND;
 
 import cn.managame.Metadata;
 import cn.managame.metrics.Metrics;
+import cn.managame.network.internal.GuardedMetrics;
 import cn.managame.network.connection.WriteStatus;
 import cn.managame.network.netty.ConnectionInitializer;
 import cn.managame.network.netty.NetworkClient;
@@ -110,7 +111,7 @@ public final class RpcNode implements AutoCloseable {
         redialMax = b.redialMax;
         maxFrameLength = b.maxFrameLength;
         maxPendingCalls = b.maxPendingCalls;
-        metrics = b.metrics;
+        metrics = GuardedMetrics.of(b.metrics, LOG);
         timer = new HashedWheelTimer(Thread.ofPlatform().name("rpc-timer-" + nodeId).daemon().factory(), TICK_MILLIS, TimeUnit.MILLISECONDS);
         meters = new NodeMetrics(metrics, timer);
         RpcConnectionHandler connections = new RpcConnectionHandler(this, handler, b.authenticator);
@@ -308,7 +309,7 @@ public final class RpcNode implements AutoCloseable {
      */
     void runOnEventLoop(long key, Runnable task) {
         try {
-            dialingLoops[dialingLoops.length == 1 ? 0 : Math.floorMod(key, dialingLoops.length)].execute(task);
+            dialingLoops[RpcPeer.routeSlot(key, dialingLoops.length)].execute(task);
         } catch (RejectedExecutionException stopped) {
             Thread.ofVirtual().name("rpc-late-" + nodeId).start(task);
         }
@@ -444,6 +445,7 @@ public final class RpcNode implements AutoCloseable {
         /**
          * The largest frame this node sends and receives, its 4-byte length included; 8 MiB by default. A frame
          * larger arriving closes the connection, so the nodes of a cluster use the same value.
+         * Startup rejects a limit too small for the handshake (24 bytes plus this node's metadata).
          */
         public Builder maxFrameLength(int bytes) {
             if (bytes < RpcCodec.MIN_FRAME_LENGTH) throw new IllegalArgumentException("maxFrameLength must be at least " + RpcCodec.MIN_FRAME_LENGTH);
@@ -453,7 +455,7 @@ public final class RpcNode implements AutoCloseable {
 
         /**
          * How many calls to one peer may wait for their answer at a time; further calls fail with RPC_OVERLOADED
-         * until some end. 4096 by default. Each peer has a table of a reference per call allowed.
+         * until some end. The default admits 4096 calls and reserves 8192 reference slots per peer.
          */
         public Builder maxPendingCalls(int calls) {
             if (calls < 1 || calls > 1 << 30) throw new IllegalArgumentException("maxPendingCalls must be 1 to 2^30");
@@ -474,6 +476,8 @@ public final class RpcNode implements AutoCloseable {
         /** Listens, when asked to, and returns the running node. A bind failure throws NetworkException. */
         public RpcNode start() {
             if (nodeId == null) throw new IllegalStateException("nodeId is required");
+            if (!RpcCodec.handshakeFits(metadata, maxFrameLength))
+                throw new IllegalArgumentException("The node's handshake exceeds maxFrameLength of " + maxFrameLength + " bytes");
             RpcNode node = new RpcNode(this);
             LOG.log(Level.INFO, () -> "RPC node " + node.nodeId + " started" + (node.server == null ? "" : ", listening on port " + node.server.port()));
             return node;

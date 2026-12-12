@@ -53,7 +53,8 @@ Node 1 can call node 2 back over the connections node 2 dialed: `world.peer(2).n
   both. The callee answers with an `RpcResponse` under the same id.
 - `deadline` is a `System.nanoTime()` value of the process holding the request, when the caller stops waiting.
   It travels as the time left, so the two clocks need not agree; the callee can check `request.isExpired()` before
-  running a queued request.
+  running a queued request. If the deadline has passed when the sender starts encoding, it releases the request
+  without sending it. Timing out cannot recall a request already sent.
 - `RpcResponse.of(requestId, [metadata,] body)` is a success (code 0); `RpcResponse.failure(requestId, code[, metadata,
   body])` a failure, with a positive code. Its metadata and body say what the code alone cannot, such as the values
   its message shows, in the application's format.
@@ -73,9 +74,10 @@ Node 1 can call node 2 back over the connections node 2 dialed: `world.peer(2).n
 A peer has as many connections as the dialing side opens, each in a slot of its own; both sides know every
 connection's slot from its handshake.
 
-1. A call or notify goes on the connection of the slot `floorMod(routeKey, connections)`. As long as it is up,
-   messages with one key take it, so they reach the peer in the order they were sent: with the player id as the
-   key, one player's messages keep their order.
+1. Keys from zero through `connections - 1` select that slot directly. Other keys use multiplicative hashing
+   so that ids with fixed low bits spread across connections. This changes the slot for some keys compared
+   with the former remainder rule. The peer receives the original key. As long as the slot is up, calls and
+   notifies with one key stay on it and arrive in order.
 2. While that connection is down, its keys go on the next slot's connection that is up. Only the keys of the lost
    slot move. When the slot comes back its keys return, and at that moment a message on the stand-in connection
    may still be overtaken by one on the slot's own.
@@ -334,8 +336,9 @@ RpcNode.builder()
   The peer's connection then fills and turns busy: its notifies return `NOT_WRITABLE` and its calls fail with
   `RPC_OVERLOADED`. Pause briefly: a side that reads nothing for three heartbeat intervals closes the connection.
 - At most `maxPendingCalls` calls to one peer wait for their answer at a time (4096 by default); more fail with
-  `RPC_OVERLOADED` until some end. Each peer has a table of waiting calls with a reference for each call allowed,
-  about 16 KiB at the default.
+  `RPC_OVERLOADED` until some end. The table reserves spare slots to keep lookups short under load.
+  By default it holds 8192 references per peer, about 32 KiB with four-byte references.
+- Startup rejects a handshake that would exceed the node's frame limit. Allow 24 bytes plus the encoded metadata.
 - Each node sends and receives frames up to its `maxFrameLength`, and the nodes of a cluster use the same value: a
   larger frame arriving closes the connection. A call or notify larger throws `IllegalArgumentException`, after its
   release; an answer larger goes out as `RPC_PROTOCOL_ERROR` instead.
@@ -370,7 +373,8 @@ heartbeat. The heartbeat itself runs on the connection's EventLoop.
   and failures by peer and command in its own callback adapter, for whatever monitoring it uses.
 - `metrics(Metrics)` reports what goes through the node, what fails and what it holds. By default, `Metrics.noop()`,
   a message pays an empty method per event and no clock is read; with a backend, a call also reads the clock once
-  more when its answer arrives.
+  more when its answer arrives. Runtime exceptions from registering, updating or closing meters do not
+  interrupt delivery, callbacks or shutdown. The node logs the first such failure.
 
 By peer, with the tag `node` for the peer's id:
 
@@ -380,7 +384,7 @@ By peer, with the tag `node` for the peer's id:
 | `managame.rpc.peer.disconnects` | counter | Connections to it that closed: a line that flaps |
 | `managame.rpc.peer.restarts` | counter | New instances of it that replaced the one known |
 | `managame.rpc.peer.write_queue_bytes` | gauge | Bytes queued for its connections: above zero for long, it reads too slowly |
-| `managame.rpc.calls.sent` | counter | Calls made to it |
+| `managame.rpc.calls.sent` | counter | Calls accepted for writing, including any that later time out in the write queue. Slot probes and refusals do not count |
 | `managame.rpc.calls.pending` | gauge | Is the peer keeping up? Calls waiting for its answer |
 | `managame.rpc.calls.latency_bucket` | counter | Calls it answered within `le` milliseconds, success or failure, with the tag `le`: `0.5`, `1`, `5`, `10`, `50`, `100`, `500` or `+Inf`, which counts them all. A call that timed out or failed on this node is not in it |
 | `managame.rpc.calls.latency_nanos` | counter | How long those calls took in all; its difference between two readings, over that of `le="+Inf"`, is their mean |

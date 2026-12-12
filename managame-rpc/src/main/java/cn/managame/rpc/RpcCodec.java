@@ -128,6 +128,10 @@ final class RpcCodec extends ByteToMessageDecoder implements ChannelOutboundHand
     /** Whether {@code frame}, with its length, is no larger than {@code maxFrameLength}. */
     static boolean fits(Object frame, int maxFrameLength) { return size(frame) <= maxFrameLength; }
 
+    static boolean handshakeFits(Metadata metadata, int maxFrameLength) {
+        return LENGTH_FIELD + HANDSHAKE_HEADER + metadata.bytes().length <= maxFrameLength;
+    }
+
     /** The bytes {@code frame} takes on the wire, its length included; -1 for what is no RPC frame. */
     private static long size(Object frame) {
         return switch (frame) {
@@ -238,7 +242,17 @@ final class RpcCodec extends ByteToMessageDecoder implements ChannelOutboundHand
     @Override public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
         try {
             switch (msg) {
-                case Call call -> send(ctx, request(ctx.alloc(), call), call.request.body(), promise);
+                case Call call -> {
+                    long left = call.deadline - System.nanoTime();
+                    if (left <= 0) {
+                        // The timer owns the callback. The queued write still owns the body.
+                        call.release();
+                        promise.trySuccess();
+                        return;
+                    }
+                    int millis = (int) Math.clamp(TimeUnit.NANOSECONDS.toMillis(left), 1, Integer.MAX_VALUE);
+                    send(ctx, request(ctx.alloc(), call, millis), call.request.body(), promise);
+                }
                 case RpcNotify notify -> send(ctx, notify(ctx.alloc(), notify), notify.body(), promise);
                 case RpcResponse answer -> {
                     RpcResponse response = fitted(ctx, answer);
@@ -280,11 +294,11 @@ final class RpcCodec extends ByteToMessageDecoder implements ChannelOutboundHand
         return RpcResponse.failure(answer.requestId(), RPC_PROTOCOL_ERROR);
     }
 
-    private static ByteBuf request(ByteBufAllocator alloc, Call call) {
+    private static ByteBuf request(ByteBufAllocator alloc, Call call, int millis) {
         RpcRequest request = call.request;
         byte[] metadata = request.metadata().bytes();
         return start(alloc, REQUEST, REQUEST_HEADER, metadata, request.body())
-                .writeInt(call.id).writeInt(millisLeft(call.deadline)).writeInt(request.command())
+                .writeInt(call.id).writeInt(millis).writeInt(request.command())
                 .writeLong(request.routeKey()).writeByte(request.businessType()).writeLong(request.businessId())
                 .writeShort(metadata.length).writeBytes(metadata);
     }
@@ -321,13 +335,6 @@ final class RpcCodec extends ByteToMessageDecoder implements ChannelOutboundHand
     private static ByteBuf start(ByteBufAllocator alloc, byte type, int header, byte[] metadata, ByteBuf body) {
         return alloc.buffer(LENGTH_FIELD + header + metadata.length)
                 .writeInt(header + metadata.length + body.readableBytes()).writeByte(type);
-    }
-
-    /** The time a deadline leaves, at least a millisecond; 0 for no deadline. */
-    private static int millisLeft(long deadline) {
-        if (deadline == 0) return 0;
-        long left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
-        return (int) Math.clamp(left, 1, Integer.MAX_VALUE);
     }
 
     /** The deadline on this process's clock for the time left; never 0 for some time left. */

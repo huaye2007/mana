@@ -279,7 +279,9 @@ client.close();         // stops reconnecting and closes the connection
   the `ConnectionHandler`.
 - `ConnectionInitializer` implements only the server side of TLS and WebSocket. For a TLS or WebSocket client,
   pass your own `ChannelInitializer` (Netty's client `SslContext`, `WebSocketClientProtocolHandler` and so on).
-- `close()` must not be called on the client's own EventLoop.
+- A client selects one EventLoop for its connection and retries. Clients sharing a group take turns choosing
+  workers. Closing a client cancels queued retries and closes any connection in progress, leaving a supplied
+  group running. Calling `close()` on a client-owned EventLoop throws before changing the client's state.
 
 ## Threads and resources
 
@@ -336,6 +338,9 @@ without a socket. HTTP tests use the JDK's `HttpClient` and raw sockets for sync
 late, reconnecting after the connection drops, and closing a client that never connected.
 
 ## Metrics
+
+Listener and HTTP metrics isolate runtime exceptions from the backend. The first failure per binding is logged.
+Existing counters are tried again on later events. A failed meter registration disables just that meter.
 
 A listener reports through common's `Metrics` when given one, with a name for its `listener` tag; `HttpInitializer`
 takes the same setting. What belongs to no one listener, EventLoops and direct memory, is bound once by the

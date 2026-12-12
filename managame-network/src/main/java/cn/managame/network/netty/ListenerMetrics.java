@@ -2,6 +2,7 @@ package cn.managame.network.netty;
 
 import cn.managame.metrics.Counter;
 import cn.managame.metrics.Metrics;
+import cn.managame.network.internal.GuardedMetrics;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandler.Sharable;
@@ -40,7 +41,8 @@ public final class ListenerMetrics extends ChannelDuplexHandler {
 
     /** The meters of the listener {@code name}, made once here at build; {@link #NONE} under {@link Metrics#noop()}. */
     public static ListenerMetrics of(Metrics metrics, String name) {
-        return metrics == Metrics.noop() ? NONE : new ListenerMetrics(metrics, name);
+        return metrics == Metrics.noop() ? NONE
+                : new ListenerMetrics(GuardedMetrics.of(metrics, System.getLogger("cn.managame.network")), name);
     }
 
     /** A TLS handshake failed, or a WebSocket one did not finish in time. */
