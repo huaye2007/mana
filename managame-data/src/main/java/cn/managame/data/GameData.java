@@ -89,6 +89,10 @@ public final class GameData implements AutoCloseable {
         for (SingleRepository<?, ?> repository : singles) meters.addAll(repository.report(builder.metrics));
         for (GroupRepository<?, ?> repository : groups) meters.addAll(repository.report(builder.metrics));
         for (LogRepository<?> repository : logs) meters.addAll(repository.report(builder.metrics));
+        if (builder.metrics != Metrics.noop()) {
+            if (!singles.isEmpty() || !groups.isEmpty()) meters.addAll(DataMetrics.writer(builder.metrics, "entity", writer));
+            if (!logs.isEmpty()) meters.addAll(DataMetrics.writer(builder.metrics, "log", logWriter));
+        }
         this.writer = writer;
         this.logWriter = logWriter;
         flushIntervalNanos = builder.flushInterval.toNanos();
@@ -156,8 +160,8 @@ public final class GameData implements AutoCloseable {
 
     /**
      * Refuses further changes and logs, then writes what is waiting, trying again every flush interval for up to
-     * {@code shutdownTimeout} while writes fail; entities and logs at once, on threads of their own, so neither takes
-     * the other's time. What is still not written then goes, one by one, to the DataErrorHandler, and close throws
+     * {@code shutdownTimeout} while writes fail. Entities and logs write at once, on threads of their own, so neither takes
+     * the other's time. Remaining entries go to the DataErrorHandler. If any were given up during close, close throws
      * {@link DataException} ({@code DATA_SAVE_FAILED}). Reads keep working, and {@link #stats()} too; what was reported
      * to the builder's Metrics is removed from it.
      * <p>
@@ -178,21 +182,24 @@ public final class GameData implements AutoCloseable {
         Thread.ofPlatform().name("game-data-log").start(logs);
         int notWritten = finish(writer, deadline);
         boolean interrupted = false;
-        while (!logs.isDone()) {
+        while (true) {
             try {
-                logs.get();
+                notWritten += logs.get();
+                break;
             } catch (InterruptedException e) {
                 interrupted = true;   // the logs stop at the deadline in any case
             } catch (ExecutionException e) {
                 LOG.log(System.Logger.Level.ERROR, "writing logs at close failed", e.getCause());
+                break;
             }
         }
         if (interrupted) Thread.currentThread().interrupt();
-        if (logs.state() == Future.State.SUCCESS) notWritten += logs.resultNow();
         meters.forEach(Meter::close);
+        if (logs.state() == Future.State.FAILED)
+            throw new DataException(DATA_SAVE_FAILED, "writing logs at close failed", logs.exceptionNow());
         if (notWritten > 0)
             throw new DataException(DATA_SAVE_FAILED, notWritten + " changes and logs were not written before close; each went to the DataErrorHandler", null);
-        LOG.log(System.Logger.Level.INFO, "Game data closed; every change and log written");
+        LOG.log(System.Logger.Level.INFO, "Game data closed");
     }
 
     /**
@@ -201,15 +208,18 @@ public final class GameData implements AutoCloseable {
      */
     private int finish(ChangeWriter writer, long deadline) {
         boolean interrupted = false;
+        int notWritten = 0;
         while (!interrupted && !writer.isEmpty() && System.nanoTime() < deadline) {
-            if (writer.writeAllBefore(deadline).unwritten() == 0) continue;
+            ChangeWriter.Round round = writer.writeAllBefore(deadline);
+            notWritten += round.dropped();
+            if (round.unwritten() == 0) continue;
             try {
                 TimeUnit.NANOSECONDS.sleep(Math.min(flushIntervalNanos, deadline - System.nanoTime()));
             } catch (InterruptedException e) {
                 interrupted = true;
             }
         }
-        int notWritten = writer.dropAll(new IllegalStateException("GameData closed before this was written"));
+        notWritten += writer.dropAll(new IllegalStateException("GameData closed before this was written"));
         writer.shutdown();
         if (interrupted) Thread.currentThread().interrupt();
         return notWritten;
@@ -394,9 +404,9 @@ public final class GameData implements AutoCloseable {
             DataErrorHandler oneAtATime = new DataErrorHandler() {
                 @Override public synchronized void onError(DataFailure failure) { handler.onError(failure); }
             };
-            ChangeWriter writer = new ChangeWriter(changeSets, List.of(), batchSize, writeThreads, oneAtATime);
+            ChangeWriter writer = new ChangeWriter(changeSets, List.of(), batchSize, writeThreads, oneAtATime, metrics != Metrics.noop());
             // Logs have a writer of their own, on the log scheduler's thread, so their destination never holds up entities.
-            ChangeWriter logWriter = new ChangeWriter(List.of(), List.copyOf(logRepositories.values()), batchSize, 1, oneAtATime);
+            ChangeWriter logWriter = new ChangeWriter(List.of(), List.copyOf(logRepositories.values()), batchSize, 1, oneAtATime, metrics != Metrics.noop());
             logRepositories.forEach((repository, queue) -> repository.bind(queue, logWriter));
             return new GameData(this, repositories, writer, logWriter);
         }

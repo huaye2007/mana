@@ -118,11 +118,9 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
 
 ## Reading entities
 
-Each table's statements are built once, when it is prepared, and no other SQL is sent: an INSERT, an upsert, a DELETE
-by id, SELECTs by id, by group and of the whole table, and a batch SELECT of a hundred ids, so a connection's statement
-cache holds seven a table. `load` and `loadGroup` are one SELECT each; `loadAll`, behind `getAll`, runs the batch
-SELECT once per hundred ids on one connection, filling the last hundred by repeating an id, whose row comes back once;
-`loadTable`, for a preloaded repository, is one SELECT of the whole table.
+The mapper prepares SQL once per table. `load` and `loadGroup` each use one SELECT. `loadAll` reads up to
+100 ids per SELECT on one connection, repeating the last id to fill the final statement. `loadTable` reads
+a preloaded table with one SELECT.
 
 ## Writing entities
 
@@ -130,13 +128,17 @@ SELECT once per hundred ids on one connection, filling the last hundred by repea
   rows, it cannot leave duplicates. A delete followed by an insert is a DELETE and an INSERT in one transaction, all the
   deletes of the batch before its inserts; managame-data keeps the replacements of one group's rows in one batch, so
   items that trade slots under a unique `(player_id, slot)` are written whatever their number.
-- **INSERTs and UPDATEs are plain JDBC batches**, which the driver folds into one multi-row statement when the URL has
-  `rewriteBatchedStatements=true`.
-- **An UPDATE is `INSERT ... ON DUPLICATE KEY UPDATE`** of the columns that are not keys, MySQL's own way of saving
-  rows in bulk. A row missing from the table is written again rather than failing: memory owns the data. On a table with
-  another unique key, a row taking a unique value another row still holds updates that other row instead, as MySQL
-  documents for this statement; that happens only when two rows swap a unique value within one round.
-- **DELETEs** are a JDBC batch of the DELETE by id.
+- **INSERT** uses a JDBC batch. With `rewriteBatchedStatements=true`, the driver can combine the rows.
+- **UPDATE** writes by id. When the id is unique and every unique index includes it, the mapper batches
+  `INSERT ... ON DUPLICATE KEY UPDATE`. With other unique keys, MySQL 8.0.19 or later can join the table with
+  [VALUES ROW](https://dev.mysql.com/doc/refman/8.0/en/values.html) by id for batches of eight or more integer or
+  long ids. Each statement updates up to 100 rows. For other cases and when the indexes cannot be read, the mapper
+  batches `UPDATE ... WHERE id = ?`. When counts are uncertain, the mapper checks ids in batches and inserts missing
+  rows in the same transaction. A unique value owned by another id causes a conflict.
+- **DELETE** uses one id or a batch of `IN` statements of up to 100 ids each.
+- Indexes are checked at startup. Rebuild the mapper after changing them. If an existing group index supports
+  lookup but the group and map key columns lack a unique constraint, the mapper logs a warning and leaves
+  the application's indexes in place.
 - **What is tried again.** A lost or refused connection, a timeout, a deadlock or lock wait, as with every mapper, and
   what MySQL cannot do now, which says nothing about the rows: read-only, as a primary is once another took over (errors
   1290, 1792, 1836), the disk or a table full (1021, 1114), out of memory or resources (1037, 1038, 1041), the user's
@@ -153,7 +155,7 @@ benchmarks:
 
 | URL option | Why |
 | --- | --- |
-| `rewriteBatchedStatements=true` | a batch of INSERTs or UPDATEs goes as one multi-row statement, not a statement a row; a batch of plain single-row UPDATEs ran at a third of the speed |
+| `rewriteBatchedStatements=true` | the driver can combine batches of INSERTs and upserts into multi-row statements |
 | `cachePrepStmts=true&prepStmtCacheSqlLimit=1000000` | the driver keeps its parse of each statement, which for a wide table is longer than the default limit of 256 characters: the writing thread's CPU fell by two thirds and its allocation by 40% |
 | `prepStmtCacheSize=250` | room for every table's statements |
 | `useServerPrepStmts=true` | the server keeps the statements too: as many rows a second with less client work, such as 3.0 instead of 7.0 µs and 4.9 instead of 7.7 KB a row for bags of JSON |

@@ -178,8 +178,10 @@ interface MongoValueCodec {
                     return text.charAt(0);
                 }
                 if (type == Float.class) return (float) value.asNumber().doubleValue();
-                int number = value.asNumber().intValue();
-                return type == Byte.class ? (Object) (byte) number : (Object) (short) number;
+                int number = value.isInt32() ? value.asInt32().getValue() : value.asNumber().decimal128Value().bigDecimalValue().intValueExact();
+                if (type == Byte.class && number == (byte) number) return (byte) number;
+                if (type == Short.class && number == (short) number) return (short) number;
+                throw new IllegalArgumentException(number + " is out of range for " + type.getSimpleName());
             }
         };
     }

@@ -1,6 +1,7 @@
 package cn.managame.data;
 
 import cn.managame.data.internal.ChangeSet;
+import cn.managame.data.internal.ChangeWriter;
 import cn.managame.data.internal.LogQueue;
 import cn.managame.metrics.Meter;
 import cn.managame.metrics.Metrics;
@@ -15,6 +16,12 @@ import java.util.List;
  */
 final class DataMetrics {
     private DataMetrics() {}
+
+    static List<Meter> writer(Metrics metrics, String kind, ChangeWriter writer) {
+        return List.of(
+                metrics.counter("managame.data.write.rounds", writer::rounds, "writer", kind),
+                metrics.counter("managame.data.write.round_nanos", writer::roundNanos, "writer", kind));
+    }
 
     /** The meters of one entity repository; {@code cache} holds its entities, or its groups. */
     static List<Meter> entity(Metrics metrics, Class<?> entityClass, Cache<?, ?> cache, ChangeSet changes) {

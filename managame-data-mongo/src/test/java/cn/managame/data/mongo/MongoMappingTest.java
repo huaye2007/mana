@@ -2,21 +2,31 @@ package cn.managame.data.mongo;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import cn.managame.data.annotation.Id;
 import cn.managame.data.mongo.annotation.Collection;
 import cn.managame.data.mongo.annotation.Field;
 import cn.managame.data.spi.EntityType;
+import com.mongodb.MongoBulkWriteException;
 import com.mongodb.MongoClientSettings;
+import com.mongodb.MongoException;
+import com.mongodb.ServerAddress;
+import com.mongodb.bulk.BulkWriteResult;
+import com.mongodb.bulk.WriteConcernError;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import org.bson.BsonDocument;
+import org.bson.BsonDouble;
 import org.bson.BsonInt32;
+import org.bson.BsonInt64;
 import org.bson.BsonReader;
 import org.bson.BsonString;
 import org.bson.BsonWriter;
@@ -120,5 +130,29 @@ class MongoMappingTest {
     @Test
     void refusesAClassWithoutCollection() {
         assertThrows(IllegalArgumentException.class, () -> mapper.prepare(EntityType.of(Unnamed.class)));
+    }
+
+    @Test
+    void refusesOutOfRangeAndFractionalIntegers() {
+        EntityType type = EntityType.of(Hero.class);
+        mapper.prepare(type);
+        for (String field : List.of("rank", "tier")) {
+            int max = field.equals("rank") ? Byte.MAX_VALUE : Short.MAX_VALUE;
+            assertThrows(IllegalArgumentException.class, () -> mapper.decode(type, new BsonDocument(field, new BsonInt32(max + 1))));
+            assertThrows(IllegalArgumentException.class, () -> mapper.decode(type, new BsonDocument(field, new BsonInt32(-max - 2))));
+            assertThrows(IllegalArgumentException.class, () -> mapper.decode(type, new BsonDocument(field, new BsonDouble(1.5))));
+            assertThrows(IllegalArgumentException.class, () -> mapper.decode(type, new BsonDocument(field, new BsonInt64(1L << 35))));
+        }
+    }
+
+    @Test
+    void retriesWriteConcernTimeoutsAndLabelledErrorsAsAWhole() {
+        MongoException transientFailure = new MongoException("primary changing");
+        transientFailure.addLabel("RetryableWriteError");
+        assertTrue(mapper.isRetryable(new IllegalStateException(transientFailure)));
+        var timeout = new WriteConcernError(64, "WriteConcernFailed", "timeout", BsonDocument.parse("{wtimeout:true}"));
+        var result = BulkWriteResult.acknowledged(0, 0, 0, 0, List.of(), List.of());
+        assertTrue(mapper.isRetryable(new MongoBulkWriteException(result, List.of(), timeout, new ServerAddress(), Set.of())));
+        assertFalse(mapper.isRetryable(new MongoException(11000, "duplicate key")));
     }
 }

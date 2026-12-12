@@ -111,8 +111,22 @@ class MetricsTest {
     }
 
     @Test
+    void measuresNonemptyEntityAndLogRoundsSeparately() {
+        data.flush();
+        players.insert(new Player(1, "ann"));
+        data.flush();
+        assertEquals(1, backend.read("managame.data.write.rounds", "writer", "entity"));
+        assertTrue(backend.read("managame.data.write.round_nanos", "writer", "entity") > 0);
+        assertEquals(0, backend.read("managame.data.write.rounds", "writer", "log"));
+        data.repository(ItemLogs.class).insert(new ItemLog(1, 1, 1));
+        data.flushLogs();
+        assertEquals(1, backend.read("managame.data.write.rounds", "writer", "log"));
+        assertTrue(backend.read("managame.data.write.round_nanos", "writer", "log") > 0);
+    }
+
+    @Test
     void closeRemovesEveryMeter() {
-        assertEquals(2 * 11 + 5, backend.meters.size(), "eleven by entity type, five by log type");
+        assertEquals(2 * 11 + 5 + 2 * 2, backend.meters.size(), "entity, log and two writers");
         data.close();
         assertEquals(Map.of(), backend.meters);
     }

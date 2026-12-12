@@ -19,6 +19,8 @@ public final class PendingChange implements Change {
     boolean writing;
     /** Set by the thread writing it once it is written or given up, so that the round's end removes it. */
     boolean finished;
+    /** Only an insert actually sent to the mapper can have lost its acknowledgement. */
+    boolean retryInsert;
 
     PendingChange(DataOperation operation, Object id, GroupKeys group, Object mapKey, Object entity) {
         this.operation = operation;

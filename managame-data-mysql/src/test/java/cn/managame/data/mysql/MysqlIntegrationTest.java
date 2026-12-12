@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import cn.managame.data.DataException;
 import cn.managame.data.GameData;
 import cn.managame.data.GroupKeys;
 import cn.managame.data.GroupRepository;
@@ -219,6 +220,52 @@ class MysqlIntegrationTest {
              ResultSet result = statement.executeQuery(sql)) {
             result.next();
             return result.getLong(1);
+        }
+    }
+
+    @Test
+    void neverUpdatesTheOwnerOfAnotherUniqueKey() throws SQLException {
+        MysqlDataSource source = scratchDatabase();
+        execute(source, "CREATE TABLE managame_it_player (id BIGINT PRIMARY KEY, name VARCHAR(16) UNIQUE, level INT NOT NULL, items JSON)");
+        try (GameData data = GameData.builder().errorHandler(new Fixtures.ReportedFailures())
+                .repositories(new MysqlEntityMapper(source, new Fixtures.Json()), List.of(Players.class))
+                .flushInterval(Duration.ofMinutes(1)).build()) {
+            Players players = data.repository(Players.class);
+            players.insert(new Player(1, "ann"));
+            data.flush();
+            Player other = new Player(2, "ann");
+            other.level = 10;
+            players.update(other);
+            for (long id = 3; id < 10; id++) players.update(new Player(id, "p" + id));
+            assertThrows(DataException.class, data::flush);
+            assertEquals(0, count(source, "SELECT level FROM managame_it_player WHERE id = 1"));
+            assertEquals(8, count(source, "SELECT COUNT(*) FROM managame_it_player"));
+        } finally {
+            execute(source, "DROP TABLE IF EXISTS managame_it_player");
+        }
+    }
+
+    @Test
+    void updatesLargeAdjacentIdsAcrossBatchesAndRestoresOnlyMissingRows() throws SQLException {
+        MysqlDataSource source = scratchDatabase();
+        execute(source, "CREATE TABLE managame_it_item (uid BIGINT PRIMARY KEY, player_id BIGINT NOT NULL, slot INT NOT NULL,"
+                + " amount INT NOT NULL, UNIQUE KEY (player_id, slot))");
+        long base = 1L << 58;
+        try (GameData data = GameData.builder().repositories(new MysqlEntityMapper(source), List.of(Items.class))
+                .errorHandler(new Fixtures.ReportedFailures()).flushInterval(Duration.ofMinutes(1)).build()) {
+            Items items = data.repository(Items.class);
+            for (int slot = 0; slot < 205; slot++) items.insert(new Item(base + slot, 7, slot, 0));
+            data.flush();
+            execute(source, "DELETE FROM managame_it_item WHERE slot IN (5, 197)");
+            GroupKeys group = GroupKeys.of(7L);
+            for (int slot = 0; slot < 205; slot++) items.update(group, slot, item -> item.amount = item.slot + 10);
+            data.flush();
+            assertEquals(205, count(source, "SELECT COUNT(*) FROM managame_it_item WHERE amount = slot + 10 AND uid = " + base + " + slot"));
+            for (int slot = 0; slot < 205; slot++) items.update(group, slot, item -> item.amount = item.slot + 10);
+            data.flush();
+            assertEquals(205, count(source, "SELECT COUNT(*) FROM managame_it_item WHERE amount = slot + 10"));
+        } finally {
+            execute(source, "DROP TABLE IF EXISTS managame_it_item");
         }
     }
 }

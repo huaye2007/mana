@@ -3,8 +3,10 @@ package cn.managame.data.mongo;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import cn.managame.data.DataException;
+import cn.managame.data.DataOperation;
 import cn.managame.data.GameData;
 import cn.managame.data.GroupKeys;
 import cn.managame.data.GroupRepository;
@@ -13,6 +15,9 @@ import cn.managame.data.annotation.GroupKey;
 import cn.managame.data.annotation.Id;
 import cn.managame.data.annotation.MapKey;
 import cn.managame.data.mongo.annotation.Collection;
+import cn.managame.data.spi.Change;
+import cn.managame.data.spi.EntityType;
+import com.mongodb.MongoException;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
@@ -67,6 +72,13 @@ class MongoIntegrationTest {
                 for (long id = 10; id <= 20; id++) players.evict(id);
                 assertEquals(List.of(10L, 12L, 14L), List.copyOf(players.getAll(List.of(10L, 12L, 99L, 14L)).keySet()));
                 assertEquals(49, database.getCollection("player").countDocuments());
+                players.evict(7L);
+                players.evict(50L);
+                List<Long> ids = new ArrayList<>();
+                for (long id = 100; id < 1200; id++) ids.add(id);
+                ids.add(7L);
+                ids.add(50L);
+                assertEquals(List.of(7L, 50L), List.copyOf(players.getAll(ids).keySet()));
                 try (GameData preloaded = GameData.builder().errorHandler(failure -> {}).preloadedRepositories(new MongoEntityMapper(database), List.of(Players.class)).build()) {
                     assertEquals(49, preloaded.repository(Players.class).all().size());
                 }
@@ -114,7 +126,8 @@ class MongoIntegrationTest {
                     items.insert(new Item(2, 100, 1));
                     data.flush();
                     items.evict(GroupKeys.of(100L));
-                    assertEquals(2, items.getGroup(GroupKeys.of(100L)).size());
+                    GroupKeys group = GroupKeys.of(100L);
+                    assertEquals(2, items.getGroup(group).size());
                 }
                 List<Document> indexes = database.getCollection("item").listIndexes().into(new ArrayList<>());
                 Document unique = indexes.stream().filter(index -> Boolean.TRUE.equals(index.get("unique"))).findFirst().orElseThrow();
@@ -122,6 +135,46 @@ class MongoIntegrationTest {
 
                 GameData.builder().errorHandler(failure -> {}).repositories(new MongoEntityMapper(database), List.of(Items.class)).build().close();
                 assertEquals(indexes.size(), database.getCollection("item").listIndexes().into(new ArrayList<>()).size(), "made once");
+            } finally {
+                database.drop();
+            }
+        }
+    }
+
+    private record Replacement(Object id, Object entity) implements Change {}
+
+    @Test
+    void tradesSlotsInOneTransactionAndRollsBackAConflict() {
+        try (MongoClient client = MongoClients.create(System.getenv("MANAGAME_DATA_MONGO_URI"))) {
+            Document hello = client.getDatabase("admin").runCommand(new Document("hello", 1));
+            assumeTrue(hello.containsKey("setName") || "isdbgrid".equals(hello.getString("msg")));
+            MongoDatabase database = client.getDatabase("managame_it_" + UUID.randomUUID().toString().replace("-", ""));
+            MongoEntityMapper mapper = MongoEntityMapper.builder(database).transactions(client).build();
+            try (GameData data = GameData.builder().repositories(mapper, List.of(Items.class)).errorHandler(failure -> {})
+                    .batchSize(1).flushInterval(Duration.ofMinutes(1)).shutdownTimeout(Duration.ofMillis(100)).build()) {
+                Items items = data.repository(Items.class);
+                GroupKeys group = GroupKeys.of(100L);
+                items.insert(new Item(1, 100, 0));
+                items.insert(new Item(2, 100, 1));
+                items.insert(new Item(3, 100, 2));
+                data.flush();
+                items.delete(items.get(group, 0));
+                items.delete(items.get(group, 1));
+                items.insert(new Item(1, 100, 1));
+                items.insert(new Item(2, 100, 0));
+                data.flush();
+                items.evict(group);
+                assertEquals(2, items.get(group, 0).uid);
+                assertEquals(1, items.get(group, 1).uid);
+
+                EntityType type = EntityType.of(Item.class);
+                mapper.prepare(type);
+                assertThrows(MongoException.class, () -> mapper.write(type, DataOperation.DELETE_INSERT, List.of(
+                        new Replacement(1L, new Item(1, 100, 0)), new Replacement(2L, new Item(2, 100, 2)))));
+                items.evict(group);
+                assertEquals(2, items.get(group, 0).uid);
+                assertEquals(1, items.get(group, 1).uid);
+                assertEquals(3, items.get(group, 2).uid);
             } finally {
                 database.drop();
             }

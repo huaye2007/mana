@@ -12,9 +12,11 @@ import cn.managame.data.Fixtures.Player;
 import cn.managame.data.Fixtures.Players;
 import cn.managame.data.Fixtures.ReportedFailures;
 import cn.managame.data.spi.LogWriter;
+import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
@@ -154,5 +156,107 @@ class LogRepositoryTest {
         GameData data = start(new LogService(), 10);
         data.close();
         assertThrows(IllegalStateException.class, () -> data.repository(ItemLogs.class).insert(new ItemLog(1, 1, 1)));
+    }
+
+    @Test
+    void aFailedBatchKeepsItsPlaceAndItsCapacity() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+        List<Object> written = new ArrayList<>();
+        LogWriter writer = (type, batch) -> {
+            if (entered.getCount() > 0) {
+                entered.countDown();
+                release.await(5, TimeUnit.SECONDS);
+                throw new SocketTimeoutException();
+            }
+            written.addAll(batch);
+        };
+        try (GameData data = GameData.builder().logRepositories(writer, List.of(ItemLogs.class)).errorHandler(reported)
+                .batchSize(2).logQueueCapacity(4).flushInterval(Duration.ofMinutes(1)).build()) {
+            ItemLogs logs = data.repository(ItemLogs.class);
+            ItemLog a = new ItemLog(1, 1, 1), b = new ItemLog(1, 1, 2), c = new ItemLog(1, 1, 3), d = new ItemLog(1, 1, 4);
+            logs.insert(a);
+            logs.insert(b);
+            logs.insert(c);
+            var flush = CompletableFuture.runAsync(() -> assertThrows(DataException.class, data::flushLogs));
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                assertTrue(logs.insert(d));
+                assertFalse(logs.insert(d));
+            } finally {
+                release.countDown();
+            }
+            flush.get(5, TimeUnit.SECONDS);
+            assertEquals(List.of(), written);
+            assertEquals(4, data.stats().logs().getFirst().queued());
+            data.flushLogs();
+            assertEquals(List.of(a, b, c, d), written);
+        }
+    }
+
+    @Test
+    void aBrokenRetryDecisionKeepsTheBatch() {
+        List<Object> written = new ArrayList<>();
+        LogWriter writer = new LogWriter() {
+            boolean first = true;
+            @Override public void write(Class<?> type, List<Object> logs) {
+                if (first) {
+                    first = false;
+                    throw new IllegalStateException();
+                }
+                written.addAll(logs);
+            }
+            @Override public boolean isRetryable(Throwable failure) { throw new IllegalStateException(); }
+        };
+        try (GameData data = start(writer, 2)) {
+            ItemLogs logs = data.repository(ItemLogs.class);
+            logs.insert(new ItemLog(1, 1, 1));
+            logs.insert(new ItemLog(1, 1, 2));
+            assertThrows(DataException.class, data::flushLogs);
+            assertEquals(2, data.stats().logs().getFirst().queued());
+            data.flushLogs();
+            assertEquals(2, written.size());
+        }
+    }
+
+    @Test
+    void closeReportsRowsGivenUpDuringItsOwnRound() {
+        GameData data = start((type, logs) -> {
+            if (logs.contains(new ItemLog(1, 1, -1))) throw new IllegalArgumentException();
+        }, 2);
+        ItemLogs logs = data.repository(ItemLogs.class);
+        logs.insert(new ItemLog(1, 1, -1));
+        logs.insert(new ItemLog(1, 1, 2));
+        assertThrows(DataException.class, data::close);
+        assertEquals(1, reported.all().size());
+        assertEquals(1, data.stats().logs().getFirst().written());
+    }
+
+    @Test
+    void aTimeoutDuringTheSplitLeavesOnlyTheUnfinishedSuffix() {
+        ItemLog first = new ItemLog(1, 1, 1), second = new ItemLog(1, 1, 2), third = new ItemLog(1, 1, 3);
+        List<Object> written = new ArrayList<>();
+        LogWriter writer = new LogWriter() {
+            boolean recovering;
+            @Override public void write(Class<?> type, List<Object> batch) throws Exception {
+                if (!recovering && batch.size() > 1) throw new IllegalArgumentException();
+                if (!recovering && batch.getFirst() == second) {
+                    recovering = true;
+                    throw new SocketTimeoutException();
+                }
+                written.addAll(batch);
+            }
+        };
+        try (GameData data = start(writer, 3)) {
+            ItemLogs logs = data.repository(ItemLogs.class);
+            logs.insert(first);
+            logs.insert(second);
+            logs.insert(third);
+            assertThrows(DataException.class, data::flushLogs);
+            assertEquals(List.of(first), written);
+            assertEquals(2, data.stats().logs().getFirst().queued());
+            data.flushLogs();
+            assertEquals(List.of(first, second, third), written);
+            assertEquals(List.of(), reported.all());
+        }
     }
 }
