@@ -14,6 +14,7 @@ import java.net.SocketAddress;
 import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -27,7 +28,8 @@ import java.util.concurrent.TimeUnit;
  * NetworkClient client = NetworkClient.connect(new InetSocketAddress("10.0.0.2", 7001), initializer);
  * }</pre>
  *
- * The client keeps its current channel only to close it. {@link #close} stops reconnecting and closes it.
+ * Each client uses one EventLoop for registration and retries. {@link #close} cancels retries and closes
+ * the current channel even if the connection is still being established.
  */
 public final class NetworkClient implements AutoCloseable {
     private static final System.Logger LOG = System.getLogger("cn.managame.network");
@@ -36,18 +38,20 @@ public final class NetworkClient implements AutoCloseable {
     private final Bootstrap bootstrap;
     private final SocketAddress remote;
     private final List<EventLoopGroup> ownedGroups;
-    private final EventLoop retryLoop;
+    private final EventLoop loop;
     private final long minRetryNanos, maxRetryNanos;
-    private volatile long retryNanos;
-    private volatile Channel channel;
+    private long retryNanos;
+    private volatile ChannelFuture attempt;
+    private ScheduledFuture<?> retry;
     private volatile boolean closed;
 
     private NetworkClient(Bootstrap bootstrap, SocketAddress remote, List<EventLoopGroup> ownedGroups,
                           Duration minRetry, Duration maxRetry) {
-        this.bootstrap = bootstrap;
+        // Choose once. Taking a second turn for registration would skip every other worker.
+        loop = bootstrap.config().group().next();
+        this.bootstrap = bootstrap.clone(loop);
         this.remote = remote;
         this.ownedGroups = ownedGroups;
-        retryLoop = bootstrap.config().group().next();
         minRetryNanos = minRetry.toNanos();
         maxRetryNanos = maxRetry.toNanos();
         retryNanos = minRetryNanos;
@@ -72,6 +76,7 @@ public final class NetworkClient implements AutoCloseable {
         if (minRetry.toMillis() < 1 || maxRetry.compareTo(minRetry) < 0)
             throw new IllegalArgumentException("Retry delays must be at least one millisecond, the maximum no less than the minimum");
         BootstrapConfig config = bootstrap.config();
+        if (config.handler() == null) throw new IllegalArgumentException("The bootstrap needs a handler");
         Bootstrap completed = bootstrap.clone();
         List<EventLoopGroup> owned = List.of();
         if (config.group() == null) {
@@ -82,13 +87,16 @@ public final class NetworkClient implements AutoCloseable {
             completed.channelFactory(NetworkTransports.socketChannelFactory(completed.config().group()));
         if (!config.options().containsKey(ChannelOption.TCP_NODELAY)) completed.option(ChannelOption.TCP_NODELAY, true);
         NetworkClient client = new NetworkClient(completed, remote, owned, minRetry, maxRetry);
-        client.connectNow();
+        client.loop.execute(client::connectNow);
         return client;
     }
 
-    private void connectNow() {
+    private synchronized void connectNow() {
         if (closed) return;
-        bootstrap.connect(remote).addListener((ChannelFuture connected) -> {
+        retry = null;
+        attempt = bootstrap.connect(remote);
+        attempt.addListener((ChannelFuture connected) -> {
+            if (closed) return;
             if (!connected.isSuccess()) {
                 LOG.log(Level.DEBUG, () -> "Cannot connect to " + remote + "; trying again in " + TimeUnit.NANOSECONDS.toMillis(retryNanos)
                         + " ms: " + connected.cause());
@@ -96,11 +104,6 @@ public final class NetworkClient implements AutoCloseable {
                 return;
             }
             Channel current = connected.channel();
-            if (closed) {
-                current.close();
-                return;
-            }
-            channel = current;
             long connectedAt = System.nanoTime();
             LOG.log(Level.INFO, () -> "Connected to " + remote);
             current.closeFuture().addListener(gone -> {
@@ -111,29 +114,36 @@ public final class NetworkClient implements AutoCloseable {
         });
     }
 
-    private void retryLater() {
+    private synchronized void retryLater() {
         if (closed) return;
         long delay = retryNanos;
         retryNanos = Math.min(delay * 2, maxRetryNanos);
-        retryLoop.schedule(this::connectNow, delay, TimeUnit.NANOSECONDS);
+        retry = loop.schedule(this::connectNow, delay, TimeUnit.NANOSECONDS);
     }
 
     public boolean isConnected() {
-        Channel current = channel;
-        return current != null && current.isActive();
+        ChannelFuture current = attempt;
+        return current != null && current.isSuccess() && current.channel().isActive();
     }
 
     public SocketAddress remoteAddress() { return remote; }
 
-    /** Stops reconnecting and closes the connection; shuts down the client's own EventLoop. */
+    /** Stops queued attempts and closes even a connecting channel. Never call on the client's own EventLoop. */
     @Override public void close() {
-        closed = true;
         for (EventLoopGroup group : ownedGroups)
             for (EventExecutor executor : group)
                 if (executor.inEventLoop()) throw new IllegalStateException("Cannot close a client on its own EventLoop");
-        Channel current = channel;
+        ChannelFuture current;
+        synchronized (this) {
+            closed = true;
+            if (retry != null) retry.cancel(false);
+            current = attempt;
+        }
         try {
-            if (current != null) current.close().awaitUninterruptibly();
+            if (current != null) {
+                if (!current.isDone()) current.cancel(false);
+                current.channel().close().awaitUninterruptibly();
+            }
         } finally {
             for (EventLoopGroup group : ownedGroups) group.shutdownGracefully(0, 5, TimeUnit.SECONDS).awaitUninterruptibly();
         }

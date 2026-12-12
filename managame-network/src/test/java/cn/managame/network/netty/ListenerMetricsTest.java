@@ -16,11 +16,13 @@ import cn.managame.network.http.HttpInitializer;
 import cn.managame.network.netty.TestSupport.RecordingHandler;
 import cn.managame.network.netty.TestSupport.TestClient;
 import io.netty.bootstrap.ServerBootstrap;
+import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.DefaultFullHttpRequest;
+import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpClientCodec;
 import io.netty.handler.codec.http.HttpMethod;
@@ -46,7 +48,7 @@ class ListenerMetricsTest {
     private static final char[] PASSWORD = "changeit".toCharArray();
 
     /** Stands in for a backend: adds up counters, and holds gauges until they are closed. */
-    private static final class Backend implements Metrics {
+    private static class Backend implements Metrics {
         final Map<String, LongAdder> counts = new ConcurrentHashMap<>();
         final Map<String, DoubleSupplier> gauges = new ConcurrentHashMap<>();
 
@@ -168,6 +170,26 @@ class ListenerMetricsTest {
         FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, method, uri, Unpooled.copiedBuffer(body, UTF_8));
         HttpUtil.setContentLength(request, body.length());
         return request;
+    }
+
+    @Test void failingByteAndResponseCountersDoNotLoseHttpMessages() throws Exception {
+        Backend broken = new Backend() {
+            @Override public Counter counter(String name, String... tags) {
+                return amount -> { throw new IllegalStateException(name); };
+            }
+        };
+        ByteBuf body = Unpooled.copiedBuffer("ok", UTF_8);
+        HttpInitializer http = HttpInitializer.http().metrics(broken, "admin")
+                .handler(exchange -> exchange.respond(new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK, body)))
+                .build();
+        try (NetworkServer server = NetworkServer.start(LOCAL, http);
+             TestClient client = new TestClient(server.port(), p -> p.addLast(new HttpClientCodec(), new HttpObjectAggregator(65536)))) {
+            client.send(request(HttpMethod.GET, "/", ""));
+            assertEquals("http:200", client.next());
+            await(() -> body.refCnt() == 0);
+        } finally {
+            if (body.refCnt() > 0) body.release();
+        }
     }
 
     @Test void httpResponsesAreCountedByStatusClass() throws Exception {

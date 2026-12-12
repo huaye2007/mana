@@ -28,7 +28,8 @@ import java.util.concurrent.TimeUnit;
  * }</pre>
  *
  * <p>A peer has as many connections as the dialing side opens, each in a slot of its own. A call or notify goes on
- * the connection of the slot its route key hashes to, so messages with one key reach the peer in the order they
+ * the connection of the slot its route key hashes to (a key in the slot range selects it directly).
+ * Messages with one key reach the peer in the order they
  * were sent; while that connection is down they go on the next connection up, and when none is up a call fails
  * with RPC_UNAVAILABLE. A peer without connections stays known until it is removed, and the node dialing in again
  * rejoins the same instance.
@@ -85,7 +86,7 @@ public final class RpcPeer {
         this.outbound = outbound;
         pending = new PendingCalls(node.maxPendingCalls(), this::failed);
         instance = new Instance(0, new Connection[slots]);
-        meters = new PeerMetrics(node.metrics(), nodeId, pending::sent, pending::size, this::connectionCount, this::queuedBytes);
+        meters = new PeerMetrics(node.metrics(), nodeId, pending::size, this::connectionCount, this::queuedBytes);
     }
 
     /** The bytes written to the peer's connections and not yet taken by their sockets; read when the backend collects. */
@@ -128,7 +129,9 @@ public final class RpcPeer {
 
     /**
      * Sends {@code request} under a new request id and a deadline {@code timeout} away, on the connection its route
-     * key picks, and hands the outcome to {@code callback}, exactly once and never on the calling thread. Nothing
+     * key picks, and hands the outcome to {@code callback}, exactly once and never on the calling thread.
+     * If the deadline passes before encoding, the request is released without sending it. A timeout cannot
+     * recall a request already sent. Nothing
      * about the network throws: the callback receives the callee's answer, which may be a failure code of the
      * callee's, or one of
      * <ul>
@@ -170,7 +173,10 @@ public final class RpcPeer {
         } catch (IllegalStateException stopped) {} // the node is closing, and fails the call
         // Read after joining: a removal or a close either fails the call or is seen here.
         WriteStatus status = removed || node.isClosed() ? WriteStatus.INACTIVE : connection.write(call);
-        if (status == WriteStatus.ACCEPTED) return;
+        if (status == WriteStatus.ACCEPTED) {
+            meters.sent();
+            return;
+        }
         call.release();
         if (pending.remove(call)) failLater(call, status == WriteStatus.NOT_WRITABLE ? RPC_OVERLOADED : RPC_UNAVAILABLE);
     }
@@ -205,7 +211,7 @@ public final class RpcPeer {
     private Connection connection(long routeKey) {
         Connection[] slots = instance.slots();
         int count = slots.length;
-        int home = count < 2 ? 0 : Math.floorMod(routeKey, count);
+        int home = routeSlot(routeKey, count);
         for (int i = 0; i < count; i++) {
             Connection connection = slots[home + i < count ? home + i : home + i - count];
             if (connection != null && connection.isActive()) return connection;
@@ -215,6 +221,14 @@ public final class RpcPeer {
 
     /** Fails {@code call} with {@code code} on an EventLoop its route key picks: never inside {@link #call}. */
     private void failLater(Call call, int code) { node.runOnEventLoop(call.request.routeKey(), () -> call.fail(code)); }
+
+    /** Preserve explicit slot numbers. Other keys may have constant low bits, as in ids from one server. */
+    static int routeSlot(long key, int count) {
+        if (count < 2) return 0;
+        if (key >= 0 && key < count) return (int) key;
+        long hash = (key * 0x9e3779b97f4a7c15L) >>> 32;
+        return (int) ((hash * count) >>> 32);
+    }
 
     /** The peer {@code connection} belongs to, or null before its handshake. */
     static RpcPeer of(Connection connection) { return connection.get(KEY); }
@@ -313,7 +327,7 @@ public final class RpcPeer {
      * answers may come on it; once none is, every waiting call fails with RPC_UNAVAILABLE.
      */
     void removeConnection(Connection connection) {
-        boolean last = false;
+        List<Call> disconnected = List.of();
         synchronized (this) {
             Instance current = instance;
             Connection[] slots = current.slots();
@@ -323,15 +337,18 @@ public final class RpcPeer {
                 slots = slots.clone();
                 slots[i] = null;
                 instance = new Instance(current.incarnation(), slots);
-                last = connectionCount() == 0;
-                if (last && announced) {
-                    announced = false;
-                    node.fireDisconnected(this);
+                if (connectionCount() == 0) {
+                    // Detach this batch before another EventLoop can publish a new connection.
+                    disconnected = pending.drain();
+                    if (announced) {
+                        announced = false;
+                        node.fireDisconnected(this);
+                    }
                 }
                 break;
             }
         }
-        if (last) pending.failAll(RPC_UNAVAILABLE);
+        for (Call call : disconnected) call.fail(RPC_UNAVAILABLE);
     }
 
     /** Fails the waiting calls with RPC_UNAVAILABLE, then stops dialing and closes every connection. */

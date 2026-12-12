@@ -16,8 +16,8 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.DoubleSupplier;
-import java.util.function.LongSupplier;
 
 /** What one peer reports, tagged {@code node} with its id, its meters made once when the peer is. */
 final class PeerMetrics {
@@ -29,8 +29,9 @@ final class PeerMetrics {
     private final List<Meter> meters = new ArrayList<>();
     /** Null with no backend, so that an answer reads no clock. */
     private final LatencyBuckets latency;
+    private final LongAdder callsSent;
 
-    PeerMetrics(Metrics metrics, int nodeId, LongSupplier callsSent, DoubleSupplier callsPending, DoubleSupplier connections, DoubleSupplier writeQueue) {
+    PeerMetrics(Metrics metrics, int nodeId, DoubleSupplier callsPending, DoubleSupplier connections, DoubleSupplier writeQueue) {
         String id = String.valueOf(nodeId);
         requestsReceived = metrics.counter("managame.rpc.requests.received", "node", id);
         notifiesReceived = metrics.counter("managame.rpc.notifies.received", "node", id);
@@ -46,7 +47,8 @@ final class PeerMetrics {
         failures = Map.copyOf(counters);
         latency = metrics == Metrics.noop() ? null : new LatencyBuckets();
         if (latency != null) meters.addAll(latency.report(metrics, "managame.rpc.calls.latency", "node", id));
-        meters.add(metrics.counter("managame.rpc.calls.sent", callsSent, "node", id));
+        callsSent = metrics == Metrics.noop() ? null : new LongAdder();
+        if (callsSent != null) meters.add(metrics.counter("managame.rpc.calls.sent", callsSent::sum, "node", id));
         meters.add(metrics.gauge("managame.rpc.calls.pending", callsPending, "node", id));
         meters.add(metrics.gauge("managame.rpc.peer.connections", connections, "node", id));
         meters.add(metrics.gauge("managame.rpc.peer.write_queue_bytes", writeQueue, "node", id));
@@ -61,6 +63,8 @@ final class PeerMetrics {
         Counter counter = failures.get(code);
         if (counter != null) counter.increment();
     }
+
+    void sent() { if (callsSent != null) callsSent.increment(); }
 
     void notified(WriteStatus status) {
         (status == WriteStatus.ACCEPTED ? notifiesSent : status == WriteStatus.NOT_WRITABLE ? notifiesBusy : notifiesInactive).increment();

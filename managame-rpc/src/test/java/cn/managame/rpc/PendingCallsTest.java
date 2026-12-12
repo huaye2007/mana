@@ -39,21 +39,40 @@ class PendingCallsTest {
     }
 
     @Test void theLimitHoldsAndIdsSkipTakenSlots() {
-        PendingCalls calls = new PendingCalls(3, code -> {}); // 4 slots
+        PendingCalls calls = new PendingCalls(3, code -> {});
         Call stuck = call(calls);
         calls.add(stuck);
         for (int i = 0; i < 2; i++) assertTrue(calls.add(call(calls)));
         assertFalse(calls.add(call(calls)), "three wait already");
         calls.remove(2);
         calls.remove(3);
-        List<Call> later = new ArrayList<>();
-        for (int i = 0; i < 2; i++) {
+        int last = 3;
+        boolean skipped = false;
+        for (int i = 0; i < 32; i++) {
             Call call = call(calls);
             assertTrue(calls.add(call));
-            later.add(call);
+            assertTrue(call.id > last);
+            if (call.id != last + 1) skipped = true;
+            assertNull(calls.remove(last));
+            assertSame(call, calls.remove(call.id));
+            last = call.id;
         }
-        assertEquals(List.of(4, 6), later.stream().map(call -> call.id).toList(), "id 5 shares its slot with the stuck call 1");
+        assertTrue(skipped, "the waiting call's slot was skipped");
         assertSame(stuck, calls.remove(1));
+    }
+
+    @Test void reusingTheLastPermitDoesNotScanEveryWaitingCall() {
+        PendingCalls calls = new PendingCalls(4096, code -> {});
+        for (int i = 0; i < 4095; i++) assertTrue(calls.add(call(calls)));
+        int last = 0;
+        for (int i = 0; i < 4096; i++) {
+            Call call = call(calls);
+            assertTrue(calls.add(call));
+            assertTrue(calls.remove(call));
+            last = call.id;
+        }
+        assertTrue(last < 4096 * 5, "too many slot probes: " + last);
+        assertEquals(4095, calls.size());
     }
 
     @Test void failAllEndsEveryCallWithTheCode() {
