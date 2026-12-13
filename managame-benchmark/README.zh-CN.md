@@ -171,5 +171,6 @@ mvn -o clean package
 ```
 
 请先安装 managame-common、managame-network、managame-runtime、managame-rpc、managame-ai、managame-data、managame-data-mysql 和
-managame-data-mongo。`mysqlserver` 和 `mongo` 基准会在环境变量指定的服务器里重新建表或建库：请给一个可以丢弃的库。服务器
-和基准在同一台机器上时，机器忙碌度总会超过 Bench 允许保存基线的上限，所以它们的结果要手工对比，或用 `--against`。
+managame-data-mongo。`mysqlserver` 和 `mongo` 基准会在环境变量指定的服务器里重新建表或建库：请给一个可以丢弃的库。
+两项基准都由 Mapper 为分组道具创建默认的 `player_id` 普通索引。服务器和基准在同一台机器上时，机器忙碌度总会超过
+Bench 允许保存基线的上限，所以它们的结果要手工对比，或用 `--against`。

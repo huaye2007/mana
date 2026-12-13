@@ -119,35 +119,63 @@ class MysqlSchemaTest {
     }
 
     @Test
-    void createsAGroupedTypesTableWithAUniqueKeyOnItsGroupAndMapKey() {
+    void indexesOnlyGroupColumnsAndChecksMapKeysInMemory() {
         try (GameData data = build(new MysqlEntityMapper(database), List.of(Pets.class))) {
             Pets pets = data.repository(Pets.class);
             pets.insert(new Pet(1, 100, 0));
             pets.insert(new Pet(2, 100, 1));
             data.flush();
-            pets.evict(GroupKeys.of(100L));
-            assertEquals(2, pets.getGroup(GroupKeys.of(100L)).size());
+            GroupKeys group = GroupKeys.of(100L);
+            pets.update(group, 1, pet -> pet.kind = 4);
+            data.flush();
+            assertTrue(database.prepared.contains("UPDATE `pet` SET `kind` = ? WHERE `uid` = ?"));
+            pets.evict(group);
+            assertEquals(2, pets.getGroup(group).size());
+            assertEquals(4, pets.get(group, 1).kind);
+            assertThrows(IllegalStateException.class, () -> pets.insert(new Pet(3, 100, 0)));
         }
-        assertThrows(IllegalStateException.class, () -> database.execute("INSERT INTO pet (uid, owner_id, slot, kind) VALUES (3, 100, 0, 0)"),
-                "two rows of a group at one map key");
+        assertEquals(List.of(List.of("owner_id", false)), secondaryIndexColumns("pet"));
+        database.execute("INSERT INTO pet (uid, owner_id, slot, kind) VALUES (3, 100, 0, 0)");
     }
 
     @Test
-    void addsTheUniqueKeyToATableWithNoIndexOnItsGroup() {
+    void addsTheGroupIndexEvenWhenStoredMapKeysRepeat() {
         database.execute("CREATE TABLE pet (uid BIGINT PRIMARY KEY, owner_id BIGINT NOT NULL, slot INT NOT NULL, kind INT NOT NULL)");
-        build(new MysqlEntityMapper(database), List.of(Pets.class)).close();
-        database.execute("INSERT INTO pet VALUES (1, 100, 0, 0)");
-        assertThrows(IllegalStateException.class, () -> database.execute("INSERT INTO pet VALUES (2, 100, 0, 0)"));
+        database.execute("INSERT INTO pet VALUES (1, 100, 0, 0), (2, 100, 0, 0)");
+        try (GameData data = build(new MysqlEntityMapper(database), List.of(Pets.class))) {
+            assertEquals(List.of(List.of("owner_id", false)), secondaryIndexColumns("pet"));
+            Pets pets = data.repository(Pets.class);
+            assertEquals(DATA_LOAD_FAILED, assertThrows(DataException.class, () -> pets.getGroup(GroupKeys.of(100L))).errorCode());
+        }
     }
 
     @Test
-    void leavesATableThatHasAnIndexOnItsGroupAsItIs() {
+    void reusesAnExistingUniqueIndexStartingWithTheGroup() {
         database.execute("CREATE TABLE pet (uid BIGINT PRIMARY KEY, owner_id BIGINT NOT NULL, slot INT NOT NULL, kind INT NOT NULL)");
-        database.execute("CREATE INDEX pet_owner ON pet (owner_id)");
+        database.execute("CREATE UNIQUE INDEX pet_owner_slot ON pet (owner_id, slot)");
         build(new MysqlEntityMapper(database), List.of(Pets.class)).close();
-        database.execute("INSERT INTO pet VALUES (1, 100, 0, 0)");
-        database.execute("INSERT INTO pet VALUES (2, 100, 0, 0)");   // the application's index is no unique one, and none was added
-        assertEquals(2, database.rows("SELECT uid FROM pet").size());
+        assertEquals(List.of(List.of("owner_id", true), List.of("slot", true)), secondaryIndexColumns("pet"));
+    }
+
+    @Table(name = "bag")
+    static class Bag {
+        @Id long uid;
+        @GroupKey(order = 2) long ownerId;
+        @GroupKey(order = 1) @Column(name = "zone_id") int zone;
+        @MapKey int slot;
+    }
+
+    static final class Bags extends GroupRepository<Integer, Bag> {}
+
+    @Test
+    void indexesAllGroupColumnsInAnnotationOrder() {
+        build(new MysqlEntityMapper(database), List.of(Bags.class)).close();
+        assertEquals(List.of(List.of("zone_id", false), List.of("owner_id", false)), secondaryIndexColumns("bag"));
+    }
+
+    private List<List<Object>> secondaryIndexColumns(String table) {
+        return database.rows("SELECT column_name, is_unique FROM information_schema.index_columns "
+                + "WHERE table_name = '" + table + "' AND column_name <> 'uid' ORDER BY ordinal_position");
     }
 
     @Test
@@ -159,6 +187,10 @@ class MysqlSchemaTest {
         database.execute("CREATE TABLE hero (id BIGINT PRIMARY KEY, name VARCHAR(32))");
         assertEquals(DATA_LOAD_FAILED, assertThrows(DataException.class, () -> build(checksOnly, List.of(Heroes.class))).errorCode(), "no column");
         assertThrows(IllegalStateException.class, () -> database.rows("SELECT level FROM hero"));
+
+        database.execute("CREATE TABLE pet (uid BIGINT PRIMARY KEY, owner_id BIGINT, slot INT, kind INT)");
+        build(checksOnly, List.of(Pets.class)).close();
+        assertTrue(secondaryIndexColumns("pet").isEmpty());
     }
 
     enum Grade { NOVICE, MASTER }

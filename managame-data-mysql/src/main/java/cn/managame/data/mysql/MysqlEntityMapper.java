@@ -28,17 +28,17 @@ import javax.sql.DataSource;
 /**
  * Keeps entities in one MySQL database, each entity type in its {@link Table}, a column per saved field named after
  * the field in snake case or by {@link Column}. While GameData is built, {@link #prepare} creates what a table lacks:
- * the table itself, the columns of fields added since, and a grouped type's unique key on its group and map key
- * columns; it never drops or changes anything, and a mapper built with {@code createMissing(false)} creates nothing
+ * the table itself, the columns of fields added since, and a non-unique index on the group columns alone.
+ * It never drops or changes anything. A mapper built with {@code createMissing(false)} creates nothing
  * and leaves the tables to the application. A field is kept by the rules, a scalar as a column of its own type and
  * anything else as JSON, unless the application's {@code columnCodecs} gives it a {@link ColumnCodec}. Add
  * {@code rewriteBatchedStatements=true}, {@code cachePrepStmts=true} and {@code prepStmtCacheSqlLimit=1000000} to the
  * JDBC URL (the README has the measurements), and keep the pool larger than GameData's write threads plus the loads
  * that run at once.
  *
- * <p>One transaction per batch. Tables whose unique keys all identify the id use a batched upsert. A table with
- * another unique key uses batched UPDATEs by id, inserting missing rows in the same transaction. A collision with
- * another id therefore fails the write. Rebuild the mapper after changing a table's indexes.
+ * <p>One transaction per batch. Grouped types use batched updates by id to avoid resending immutable keys.
+ * Other types use a batched upsert when every unique key identifies the id. Updates by id insert any missing
+ * rows in the same transaction. Rebuild the mapper after changing a table's indexes.
  */
 public final class MysqlEntityMapper implements EntityMapper {
     /** Fixed widths let the connection cache the SQL for batch reads, updates and deletes. */
@@ -100,7 +100,7 @@ public final class MysqlEntityMapper implements EntityMapper {
 
         /**
          * Whether the mapper creates what its tables lack while GameData is built: a table, the columns of fields added
-         * since, a grouped type's unique key on its group and map key columns. True by default. It never drops or
+         * since, a non-unique index on just the group columns. True by default. It never drops or
          * changes anything. With false the tables are the application's alone: a missing table or column fails the
          * build, and a grouped type's table without an index on its group columns is warned of.
          */
@@ -231,8 +231,7 @@ public final class MysqlEntityMapper implements EntityMapper {
             columns = Jdbc.columns(type, jsonCodec, columnCodecs);
             idColumn = columnOf(type.id());
             List<MysqlColumn> groups = type.groupKeys().stream().map(this::columnOf).toList();
-            List<MysqlColumn> mapKeys = type.mapKeys().stream().map(this::columnOf).toList();
-            mode = MysqlSchema.prepare(dataSource, table, columns, idColumn, groups, mapKeys, createMissing);
+            mode = MysqlSchema.prepare(dataSource, table, columns, idColumn, groups, createMissing);
             Set<EntityField> keys = new HashSet<>(type.groupKeys());
             keys.addAll(type.mapKeys());
             keys.add(type.id());

@@ -1,6 +1,7 @@
 package cn.managame.data.mongo;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -15,6 +16,7 @@ import cn.managame.data.annotation.GroupKey;
 import cn.managame.data.annotation.Id;
 import cn.managame.data.annotation.MapKey;
 import cn.managame.data.mongo.annotation.Collection;
+import cn.managame.data.mongo.annotation.Field;
 import cn.managame.data.spi.Change;
 import cn.managame.data.spi.EntityType;
 import com.mongodb.ConnectionString;
@@ -25,6 +27,7 @@ import com.mongodb.event.CommandStartedEvent;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
+import com.mongodb.client.model.IndexOptions;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -116,7 +119,7 @@ class MongoIntegrationTest {
     static final class Items extends GroupRepository<Integer, Item> {}
 
     @Test
-    void createsTheUniqueIndexOfAGroupedTypesCollection() {
+    void indexesOnlyGroupFieldsAndSwapsSlotsWithoutTransactions() {
         try (MongoClient client = MongoClients.create(System.getenv("MANAGAME_DATA_MONGO_URI"))) {
             MongoDatabase database = client.getDatabase("managame_it_" + UUID.randomUUID().toString().replace("-", ""));
             try {
@@ -130,13 +133,23 @@ class MongoIntegrationTest {
                     items.insert(new Item(1, 100, 0));
                     items.insert(new Item(2, 100, 1));
                     data.flush();
-                    items.evict(GroupKeys.of(100L));
                     GroupKeys group = GroupKeys.of(100L);
-                    assertEquals(2, items.getGroup(group).size());
+                    items.delete(items.get(group, 0));
+                    items.delete(items.get(group, 1));
+                    items.insert(new Item(1, 100, 1));
+                    items.insert(new Item(2, 100, 0));
+                    data.flush();
+                    items.evict(group);
+                    assertEquals(2L, items.get(group, 0).uid);
+                    assertEquals(1L, items.get(group, 1).uid);
+                    assertThrows(IllegalStateException.class, () -> items.insert(new Item(3, 100, 1)));
                 }
                 List<Document> indexes = database.getCollection("item").listIndexes().into(new ArrayList<>());
-                Document unique = indexes.stream().filter(index -> Boolean.TRUE.equals(index.get("unique"))).findFirst().orElseThrow();
-                assertEquals(List.of("player_id", "slot"), List.copyOf(unique.get("key", Document.class).keySet()));
+                assertEquals(2, indexes.size());
+                Document groupIndex = indexes.stream().filter(index -> !"_id_".equals(index.get("name"))).findFirst().orElseThrow();
+                assertEquals(new Document("player_id", 1), groupIndex.get("key"));
+                assertFalse(Boolean.TRUE.equals(groupIndex.get("unique")));
+                database.getCollection("item").insertOne(new Document("_id", 3L).append("player_id", 100L).append("slot", 1));
 
                 GameData.builder().errorHandler(failure -> {}).repositories(new MongoEntityMapper(database), List.of(Items.class)).build().close();
                 assertEquals(indexes.size(), database.getCollection("item").listIndexes().into(new ArrayList<>()).size(), "made once");
@@ -144,6 +157,39 @@ class MongoIntegrationTest {
                 database.drop();
             }
         }
+    }
+
+    @Collection(name = "bag")
+    static class Bag {
+        @Id long uid;
+        @GroupKey(order = 2) long ownerId;
+        @GroupKey(order = 1) @Field(name = "zone_id") int zone;
+        @MapKey int slot;
+    }
+
+    @Test
+    void indexesAllGroupFieldsInOrderWhenAnExistingIndexIsPartial() {
+        try (MongoClient client = MongoClients.create(System.getenv("MANAGAME_DATA_MONGO_URI"))) {
+            MongoDatabase database = client.getDatabase("managame_it_" + UUID.randomUUID().toString().replace("-", ""));
+            try {
+                var bags = database.getCollection("bag");
+                bags.createIndex(new Document("zone_id", 1).append("owner_id", 1),
+                        new IndexOptions().partialFilterExpression(new Document("slot", 1)));
+                new MongoEntityMapper(database).prepare(EntityType.of(Bag.class));
+                List<Document> indexes = bags.listIndexes().into(new ArrayList<>());
+                assertEquals(3, indexes.size());
+                Document groupIndex = indexes.stream().filter(index -> !"_id_".equals(index.get("name"))
+                        && !index.containsKey("partialFilterExpression")).findFirst().orElseThrow();
+                assertEquals(List.of("zone_id", "owner_id"), List.copyOf(groupIndex.get("key", Document.class).keySet()));
+                assertFalse(Boolean.TRUE.equals(groupIndex.get("unique")));
+            } finally {
+                database.drop();
+            }
+        }
+    }
+
+    private static void createUniqueSlotIndex(MongoDatabase database) {
+        database.getCollection("item").createIndex(new Document("player_id", 1).append("slot", 1), new IndexOptions().unique(true));
     }
 
     private record Replacement(Object id, Object entity) implements Change {}
@@ -159,10 +205,12 @@ class MongoIntegrationTest {
                 }).build();
         try (MongoClient client = MongoClients.create(settings)) {
             MongoDatabase db = client.getDatabase("managame_it_" + UUID.randomUUID().toString().replace("-", ""));
+            createUniqueSlotIndex(db);
             var mapper = MongoEntityMapper.builder(db).transactions(client).build();
             List<Object> rejected = new ArrayList<>();
             try (GameData data = GameData.builder().repositories(mapper, List.of(Items.class))
                     .errorHandler(failure -> rejected.add(failure.value())).flushInterval(Duration.ofMinutes(1)).build()) {
+                assertEquals(2, db.getCollection("item").listIndexes().into(new ArrayList<>()).size(), "reuse the existing index");
                 Items items = data.repository(Items.class);
                 items.insert(new Item(1, 100, 1));
                 items.insert(new Item(2, 200, 1));
@@ -201,6 +249,7 @@ class MongoIntegrationTest {
             Document hello = client.getDatabase("admin").runCommand(new Document("hello", 1));
             assumeTrue(hello.containsKey("setName") || "isdbgrid".equals(hello.getString("msg")));
             MongoDatabase database = client.getDatabase("managame_it_" + UUID.randomUUID().toString().replace("-", ""));
+            createUniqueSlotIndex(database);
             MongoEntityMapper mapper = MongoEntityMapper.builder(database).transactions(client).build();
             try (GameData data = GameData.builder().repositories(mapper, List.of(Items.class)).errorHandler(failure -> {})
                     .batchSize(1).flushInterval(Duration.ofMinutes(1)).shutdownTimeout(Duration.ofMillis(100)).build()) {

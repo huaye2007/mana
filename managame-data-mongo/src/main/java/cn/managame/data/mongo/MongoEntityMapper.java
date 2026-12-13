@@ -68,7 +68,7 @@ public final class MongoEntityMapper implements EntityMapper {
     private final boolean createMissing;
     private final ConcurrentHashMap<EntityType, CollectionMapping> collections = new ConcurrentHashMap<>();
 
-    /** Creates the unique index a grouped type's collection lacks; {@link #builder} makes a mapper that creates none. */
+    /** Creates a non-unique index on the group fields if no existing index covers group lookups. */
     public MongoEntityMapper(MongoDatabase database) {
         this(Objects.requireNonNull(database, "database"), database.getCodecRegistry());
     }
@@ -94,9 +94,8 @@ public final class MongoEntityMapper implements EntityMapper {
         private Builder(MongoDatabase database) { this.database = database; }
 
         /**
-         * Whether the mapper creates, while GameData is built, the unique index on its group and map key fields that a
-         * grouped type's collection lacks: every load of a group searches by the group fields. True by default. With
-         * false the indexes are the application's alone, and a collection without one on its group fields is warned of.
+         * Whether to create a non-unique index on just the group fields when no existing index starts with them.
+         * True by default. With false the mapper only warns about a missing group index.
          * MongoDB creates collections and fields by itself.
          */
         public Builder createMissing(boolean create) {
@@ -105,9 +104,9 @@ public final class MongoEntityMapper implements EntityMapper {
         }
 
         /**
-         * Uses transactions for batches replacing multiple rows in the same group, so that they can trade unique
-         * map keys. Pass the client that owns this database and keep it open until GameData closes. Requires a
-         * replica set or sharded cluster. Without it a swap under a unique index fails. Ordinary writes are unchanged.
+         * Uses transactions for batches replacing multiple rows in the same group, to support swaps under an
+         * application-defined unique index. Pass the client that owns this database and keep it open until GameData
+         * closes. Requires a replica set or sharded cluster. The default group index permits swaps without transactions.
          */
         public Builder transactions(MongoClient client) {
             transactions = Objects.requireNonNull(client, "client");
@@ -118,7 +117,7 @@ public final class MongoEntityMapper implements EntityMapper {
     }
 
     /**
-     * Maps {@code type}'s fields to document fields, and for a grouped type creates the unique index its collection
+     * Maps {@code type}'s fields to document fields, and for a grouped type creates the group index its collection
      * lacks, unless told not to. IllegalArgumentException when the class has no {@code @Collection}, two fields of one
      * name, or a field the codec registry cannot save; DataException ({@code DATA_LOAD_FAILED}) when the index cannot be
      * created.
@@ -129,42 +128,29 @@ public final class MongoEntityMapper implements EntityMapper {
         collections.put(type, mapping);
     }
 
-    /**
-     * Creates a unique index on the group and map key fields, unless an index of the collection already starts with the
-     * group fields; a mapper that creates nothing warns instead.
-     */
     private void createGroupIndex(CollectionMapping mapping) {
-        Set<String> groupNames = new HashSet<>();
-        for (MongoField field : mapping.groupFields) groupNames.add(field.name);
         BsonDocument keys = new BsonDocument();
         for (MongoField field : mapping.groupFields) keys.append(field.name, new BsonInt32(1));
-        for (EntityField mapKey : mapping.type.mapKeys()) keys.append(mapping.fieldOf(mapKey).name, new BsonInt32(1));
         try {
-            boolean indexed = false, unique = false;
             for (BsonDocument index : mapping.collection.listIndexes(BsonDocument.class)) {
-                List<String> fields = new ArrayList<>(index.getDocument("key").keySet());
                 if (index.containsKey("partialFilterExpression") || index.containsKey("sparse") && index.getBoolean("sparse").getValue()) continue;
-                if (fields.size() >= groupNames.size() && groupNames.equals(new HashSet<>(fields.subList(0, groupNames.size())))) indexed = true;
-                if (index.containsKey("unique") && index.getBoolean("unique").getValue() && keys.keySet().equals(index.getDocument("key").keySet()))
-                    unique = true;
-            }
-            if (indexed) {
-                if (!unique) LOG.log(System.Logger.Level.WARNING, "Collection " + mapping.name + " has no unique index on " + keys.keySet());
-                return;
+                List<String> fields = new ArrayList<>(index.getDocument("key").keySet());
+                if (fields.size() >= keys.size() && keys.keySet().equals(Set.copyOf(fields.subList(0, keys.size())))) return;
             }
             if (!createMissing) {
-                LOG.log(System.Logger.Level.WARNING, "Collection " + mapping.name + " has no index that starts with " + groupNames
+                LOG.log(System.Logger.Level.WARNING, "Collection " + mapping.name + " has no index that starts with " + keys.keySet()
                         + ": every load of a group reads the whole collection");
                 return;
             }
-            mapping.collection.createIndex(keys, new IndexOptions().unique(true));
-            LOG.log(System.Logger.Level.INFO, "Created the unique index of collection " + mapping.name + " on " + keys.keySet());
+            // A partial index on the same fields may already have MongoDB's default name.
+            mapping.collection.createIndex(keys, new IndexOptions().name("idx_" + mapping.name));
+            LOG.log(System.Logger.Level.INFO, "Created group index for collection " + mapping.name + " on " + keys.keySet());
         } catch (RuntimeException e) {
             if (!createMissing) {   // nothing was to be created: the indexes could not be read, which is no reason to fail
                 LOG.log(System.Logger.Level.DEBUG, () -> "cannot read the indexes of collection " + mapping.name + ": " + e);
                 return;
             }
-            throw new DataException(DATA_LOAD_FAILED, "cannot create the unique index of collection " + mapping.name + " on " + keys.keySet()
+            throw new DataException(DATA_LOAD_FAILED, "cannot create group index for collection " + mapping.name + " on " + keys.keySet()
                     + "; give the account the right to, or build the mapper with createMissing(false)", e);
         }
     }
@@ -334,7 +320,7 @@ public final class MongoEntityMapper implements EntityMapper {
             return entity;
         }
 
-        /** Only a repeated group can trade unique map keys. Also handles batches supplied directly to the mapper. */
+        /** A transaction is only needed for replacements within the same group when the application opts in. */
         boolean replacesOneGroupTwice(List<? extends Change> batch) {
             if (groupFields.isEmpty() || batch.size() < 2) return false;
             Set<Object> groups = new HashSet<>();
