@@ -21,6 +21,7 @@ import cn.managame.data.mysql.Fixtures.Player;
 import cn.managame.data.mysql.Fixtures.Players;
 import cn.managame.data.mysql.Fixtures.ReportedFailures;
 import cn.managame.data.mysql.annotation.Table;
+import cn.managame.data.spi.UnknownWriteResultException;
 import java.sql.BatchUpdateException;
 import java.sql.SQLException;
 import java.sql.SQLTransientConnectionException;
@@ -45,7 +46,6 @@ class MysqlEntityMapperTest {
 
     @AfterEach
     void close() {
-        database.refuseConnections = false;
         try {
             data.close();
         } catch (DataException e) {
@@ -56,6 +56,11 @@ class MysqlEntityMapperTest {
     private List<List<Object>> players() { return database.rows("SELECT id, name, level, gold, items FROM player ORDER BY id"); }
 
     private List<List<Object>> items() { return database.rows("SELECT uid, player_id, slot, config_id, amount FROM item ORDER BY uid"); }
+
+    @Test
+    void readsIndexesOnceForEachTable() {
+        assertEquals(2, database.indexReads.get());
+    }
 
     @Test
     void aFailedRollbackNeverCommitsPartialChangesByRestoringAutoCommit() {
@@ -77,7 +82,7 @@ class MysqlEntityMapperTest {
         assertThrows(DataException.class, data::flush);
         players.update(2L, player -> player.name = "new");
         players.insert(new Player(3, "ok"));
-        assertThrows(DataException.class, data::flush);
+        data.flush();
         assertEquals(List.of("original", "new", "ok"), players().stream().map(row -> row.get(1)).toList());
         assertEquals(1, reported.all().size());
     }
@@ -91,7 +96,8 @@ class MysqlEntityMapperTest {
         players.insert(new Player(3, "ok"));
         assertThrows(DataException.class, data::flush);
         assertEquals(List.of("ann", "new", "ok"), players().stream().map(row -> row.get(1)).toList());
-        assertEquals(1, data.stats().entities().getFirst().waiting());
+        assertEquals(0, data.stats().entities().getFirst().waiting());
+        assertEquals(1, reported.all().size());
         players.update(1L, player -> player.name = "fixed");
         data.flush();
         assertEquals("fixed", players().getFirst().get(1));
@@ -173,7 +179,7 @@ class MysqlEntityMapperTest {
         data.flush();
         assertEquals(List.of(List.of(130L)), database.rows("SELECT COUNT(*) FROM player"));
         Set<String> batchReads = database.prepared.stream().filter(sql -> sql.startsWith("SELECT") && sql.contains(" IN (")).collect(Collectors.toSet());
-        assertEquals(1, batchReads.size(), "one batch SELECT whatever the number of ids: " + batchReads);
+        assertEquals(Set.of(32L, 100L), batchReads.stream().map(sql -> sql.chars().filter(c -> c == '?').count()).collect(Collectors.toSet()));
         assertEquals(1, database.prepared.stream().filter(sql -> sql.startsWith("DELETE")).count(), "one DELETE, batched");
     }
 
@@ -219,44 +225,42 @@ class MysqlEntityMapperTest {
     }
 
     @Test
-    void keepsChangesWhileTheDatabaseRefusesConnections() {
-        players.insert(new Player(1, "ann"));
-        database.refuseConnections = true;
+    void retriesOnlyTheOriginalInsertAfterConnectionFailure() {
+        database.execute("INSERT INTO player VALUES (1, 'original', 1, 0, NULL)");
+        players.insert(new Player(1, "dup"));
+        players.insert(new Player(2, "bob"));
+        database.refuseNextConnection = true;
         assertThrows(DataException.class, data::flush);
-        database.refuseConnections = false;
         data.flush();
-        assertEquals(1, players().size());
-        assertEquals(List.of(), reported.all());
+        assertEquals(List.of("original", "bob"), players().stream().map(row -> row.get(1)).toList());
+        assertEquals(1, reported.all().size());
+        assertEquals(3, data.stats().entities().getFirst().failures());
     }
 
     @Test
-    void keepsChangesWhileTheServerCannotWrite() {
+    void givesUpAfterTwoServerRejectionsWithoutSplitting() {
         players.insert(new Player(1, "ann"));
         players.insert(new Player(2, "bob"));
-        // Read-only after a failover, read-only again, the disk full, the query killed: none says anything about the rows.
-        for (int error : List.of(1290, 1836, 1021, 1317)) {
-            database.serverError = error;
-            assertThrows(DataException.class, data::flush);
-            assertEquals(List.of(), reported.all(), "MySQL error " + error + " is no reason to give a row up");
-        }
+        database.serverError = 1290;
+        assertThrows(DataException.class, data::flush);
+        assertEquals(2, data.stats().entities().getFirst().failures());
+        assertEquals(2, reported.all().size());
         database.serverError = 0;
         data.flush();
-        assertEquals(2, players().size());
-        assertEquals(List.of(), reported.all());
+        assertEquals(List.of(), players());
     }
 
     @Test
-    void keepsEveryRowTheServerRefusesForAReasonTheMapperDoesNotKnow() {
+    void reportsAnUnrecognizedCommitFailureWithoutReplay() {
         players.insert(new Player(1, "ann"));
         players.insert(new Player(2, "bob"));
-        database.serverError = 1142;   // the user's right to write taken away: an error the mapper has no rule for
+        database.serverError = 1142;
         assertThrows(DataException.class, data::flush);
-        assertThrows(DataException.class, data::flush);
-        assertEquals(List.of(), reported.all(), "no row of the batch could be written, so none is given up");
+        assertEquals(1, data.stats().entities().getFirst().failures());
+        assertEquals(2, reported.all().size());
         database.serverError = 0;
         data.flush();
-        assertEquals(2, players().size());
-        assertEquals(List.of(), reported.all());
+        assertEquals(List.of(), players());
     }
 
     @Test
@@ -269,6 +273,7 @@ class MysqlEntityMapperTest {
         assertTrue(mapper.isRetryable(inABatch), "as a batch's next exception");
         assertTrue(mapper.isRetryable(new IllegalStateException(new SQLException("read-only", "HY000", 1290))), "as a cause");
         assertTrue(mapper.isRetryable(new SQLTransientConnectionException("no connection")), "what every mapper tries again");
+        assertFalse(mapper.isRetryable(new UnknownWriteResultException(new SQLTransientConnectionException("lost reply"))));
         assertTrue(mapper.isRetryable(new SQLException("lock wait", "HY000", 1205)));
         var suppressed = new SQLException("batch rejected");
         suppressed.addSuppressed(new SQLException("deadlock", "HY000", 1213));
@@ -279,13 +284,15 @@ class MysqlEntityMapperTest {
     }
 
     @Test
-    void writesAgainAnInsertWhoseCommitWasNotAcknowledged() {
+    void neverReplacesAnInsertWhoseCommitWasNotAcknowledged() {
         players.insert(new Player(1, "ann"));
         database.failAfterNextCommit = true;
         assertThrows(DataException.class, data::flush);
-        data.flush();   // a delete and insert in one transaction, so the stored row is no duplicate
+        data.flush();
         assertEquals(1, players().size());
-        assertEquals(List.of(), reported.all());
+        assertEquals(1, data.stats().entities().getFirst().failures());
+        assertEquals(1, reported.all().size());
+        assertInstanceOf(UnknownWriteResultException.class, reported.all().getFirst().cause());
     }
 
     @Test

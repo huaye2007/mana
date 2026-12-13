@@ -24,7 +24,7 @@
 | --- | --- |
 | `cn.managame.data` | 业务代码使用的：`GameData`、各 Repository、`GroupKeys`、`MapKeys`、`DataException`、`DataFailure`、`DataErrorHandler`、`DataOperation` |
 | `cn.managame.data.annotation` | `@Id`、`@GroupKey`、`@MapKey` |
-| `cn.managame.data.spi` | 数据库或日志去处要实现的：`EntityMapper`、`LogWriter`，以及它们读取的 `EntityType`、`EntityField`、`Change`，还有默认的重试规则 `RetryableFailures`，和用来包住另一个 Mapper 的 `DelegatingEntityMapper` |
+| `cn.managame.data.spi` | 数据库或日志去处要实现的：`EntityMapper`、`LogWriter`，以及它们读取的 `EntityType`、`EntityField`、`Change`，还有 `RetryableFailures`、`UnknownWriteResultException` 和用来包住另一个 Mapper 的 `DelegatingEntityMapper` |
 | `cn.managame.data.internal` | 内部实现；只是为了让其他包能调用才是 public，不是 API，任何版本都可能变 |
 
 ## 快速上手
@@ -186,7 +186,7 @@ GameData data = GameData.builder()
 
 每隔 `flushInterval`（1 秒）一轮，写入自上一轮以来变化的数据：
 
-- **每一行每轮只写一次**，写它的最新状态，不管改了多少次。插入后又更新，写为一次插入；插入后又删除，什么都不写；删除后又
+- **同一行的多次修改在一轮内合并为一个操作**，写入时读取最新状态。插入后又更新，写为一次插入；插入后又删除，什么都不写；删除后又
   插入，写为 `DELETE_INSERT`，即替换。与等待中的修改不能衔接的修改（例如更新一行已删除的数据）会在调用线程上抛异常。
   一行在某一轮正在写它的时候又被修改，下一轮会再写一次。
 - **不同类型并行写入**，每种实体同一时刻只由 `writeThreads`（4）个线程中的一个写入，因此同一行的修改按顺序写入。每种
@@ -195,18 +195,20 @@ GameData data = GameData.builder()
   一起写才写得进去，先删后插。
 - **跨组转移**时，先从原组删除，再创建新对象、复制数据并插入目标组。新对象可沿用原 id，也可以分配新 id。
   各分段按同一轮次边界收集分组实体的插入和删除，目标组的插入不会抢在原组的删除之前。两个业务调用仍各自生效。
-- **可重试的失败**由 Mapper 或 Writer 的 `isRetryable` 判断。整批留到下一轮，同一去处连续两次出现可重试失败，
-  本轮暂停向它写入。删除或替换遇到可重试错误时，该类型剩余的批次也等待。判断本身抛异常时，同样保留整批。
-  遇到可重试错误的插入可能已经提交，下一轮按 `DELETE_INSERT` 重写。明确拒绝的插入仍按插入处理，避免重复主键覆盖原记录。
-- **其他失败**会拆成单行重写，同组替换仍一起写。一行都没写成功时，保留整批并告警，单行独自失败时同样保留。
-  有成功的行时，仍被拒绝的行交给 `DataErrorHandler`，临时失败的行继续等待。删除或替换被拒绝且仍待保存时，
-  后面的独立记录可以继续写入，原 id 的删除未完成时，同 id 的插入先等待。后续批次写入失败可能与尚未释放的唯一键有关，
-  这些失败也留到下轮。仍有失败的记录等待时，`flush()` 会抛异常。
-- **`flush()`** 立刻写入调用之前的所有实体修改，写完才返回；有失败时抛 `DataException`（`DATA_SAVE_FAILED`）。它不等待日志。
-- **`close()`** 拒绝之后的修改，然后写入等待中的修改；写入失败时每个 flush 间隔重试一次，最多持续 `shutdownTimeout`
-  （30 秒）。仍未写入的逐条交给 `DataErrorHandler`，应用可以把它们存到别处。关闭期间只要有数据被放弃，包括拆批时放弃的坏行，close 就会抛出 `DATA_SAVE_FAILED`。关闭进程时要调用它，在那之前
-  它的线程会让 JVM 一直运行。它是关闭的最后一步：先让修改数据、写日志的业务线程全部停下，再关它。关闭期间的修改会被写入或拒绝，
-  但这期间插入的日志可能写不出去；框架不跟踪进行中的插入，正确性靠这个关闭顺序保证。
+  角色名等业务唯一键的释放与复用由应用自行协调。
+- **临时故障**由 Mapper 或 Writer 的 `isRetryable` 判断。立即按原操作重试一次，`INSERT` 仍是 `INSERT`。
+  重试后仍是临时故障时，整批结束尝试。
+- **明确拒绝的批次**拆成单行写入，同一组的替换仍一起写。单行或不可再拆的组被拒绝时直接交给
+  `DataErrorHandler`，其他批次继续保存。
+- **结果未知**且重放可能造成重复或覆盖时，Mapper 或 Writer 抛出 `UnknownWriteResultException`。
+  整批逐条上报，跳过重试和拆批。应用补写前应先核对数据库。
+- **最终失败的记录**每条上报一次并移出待写队列。整批都失败或重试判断本身抛异常时也这样处理。
+  数据库长时间不可用可能丢数据。缓存保持原样，此后业务主动发起的更新或删除会作为该 id 的新操作执行。
+- **`flush()`** 立即写入待保存的实体修改，等待本轮结束。本轮有记录被放弃时抛
+  `DataException`（`DATA_SAVE_FAILED`）。日志单独处理。
+- **`close()`** 拒绝新修改，按相同策略保存待写数据。`shutdownTimeout`（默认 30 秒）到期后停止发起新写入，
+  等待已发出的调用结束，将尚未尝试的记录逐条交给 `DataErrorHandler`。关闭期间有记录被放弃时抛出
+  `DATA_SAVE_FAILED`。关闭前先停业务线程，关闭过程中插入的日志可能无法写入。
 - **崩溃**会丢失尚在内存中等待写入的修改。数据库变慢或发生故障时，积压可能超过一个 flush 间隔。
 
 `DataErrorHandler` 收到一个 `DataFailure`：错误码（`DATA_SAVE_FAILED`，日志是 `DATA_LOG_SAVE_FAILED`）、实体类型、操作、
@@ -215,7 +217,7 @@ GameData data = GameData.builder()
 
 ## 日志
 
-`LogRepository` 的队列最多容纳 `logQueueCapacity` 条日志（默认 100,000 条），包括正在写入的批次。每轮按插入顺序分批交给 `LogWriter`。重试的日志留在队首，同类型的后续批次等到下一轮。队列满时
+`LogRepository` 的队列最多容纳 `logQueueCapacity` 条日志（默认 100,000 条），包括正在写入的批次。每轮按插入顺序分批交给 `LogWriter`。重试期间保留原来的顺序和队列容量，处理完再写后续批次。队列满时
 （例如目的地不可用期间），`insert` 返回 false 并把日志交给 `DataErrorHandler`。日志从不读回，所以可以是任意类，包括 record，
 读取哪些内容由 Writer 决定。日志插入后不要再修改。
 
@@ -224,9 +226,8 @@ GameData data = GameData.builder()
 写入日志，有失败时抛 `DataException`（`DATA_LOG_SAVE_FAILED`）。`close()` 在各自的线程上同时写实体和日志，谁也不占用对方的
 `shutdownTimeout`。
 
-通过 HTTP 上报的 Writer 写成一个 lambda 即可。日志失败时的处理和实体修改一样：Writer 判为可重试的失败，整批留到下一轮；
-其他失败拆成单条再写一遍，只有这批里有日志写成功了，失败的那些才会被丢弃。若希望 503 这类应答直接整批留下、不再逐条重试，
-就为它们抛出自己的异常，并在 `isRetryable` 里识别：
+日志和实体的重试规则相同。HTTP 请求超时且服务端可能已追加日志时，若无法安全重放，应抛出
+`UnknownWriteResultException`。例如，下面的 Writer 识别 HTTP 503 后会立即整批重试一次。
 
 ```java
 class LogService implements LogWriter {
@@ -276,7 +277,7 @@ for (EntityStats stats : data.stats().entities())
 | --- | --- | --- |
 | `managame.data.changes.waiting` | gauge | 等待写入的修改，含正在写的这一轮：一直上涨说明数据库跟不上 |
 | `managame.data.changes.written` | counter | 写入的修改 |
-| `managame.data.changes.write_failures` | counter | 失败的写入，一批或拆开后的一条各算一次，不论是否重试：它在涨而没有修改被放弃，说明数据库连不上，或者某一行一直失败 |
+| `managame.data.changes.write_failures` | counter | 失败的写入次数，包括失败的整批、重试和拆批后的单次写入 |
 | `managame.data.changes.dropped` | counter | 被放弃并交给 `DataErrorHandler` 的修改：处理器不保存就丢了 |
 | `managame.data.cache.entries` | gauge | 内存里的实体数（GroupRepository 为组数），含记住"不存在"的 id |
 | `managame.data.cache.hits`、`managame.data.cache.misses` | counter | 从内存读到的次数，和没读到的次数 |
@@ -305,7 +306,7 @@ key 字段，并能创建新实例。失败后重写同一批必须无害：一�
 实体时，可以把这一行重新写入（MySQL 的 Mapper 是这样），也可以失败（MongoDB 的是这样）。`isRetryable` 的默认规则是
 `RetryableFailures.isRetryable`，检查通用 JDBC 异常、网络异常与超时，包括异常链和被抑制的异常。
 各数据库适配器补充自己的错误码和驱动异常。以前依赖默认规则识别 MySQL 错误码或 MongoDB 异常类名的自定义 Mapper，
-现在需要自行判断，或把判断交给相应的数据库 Mapper。提交结果未知时应判为可重试。
+现在需要自行判断，或把判断交给相应的数据库 Mapper。可通过 `RetryableFailures.isRetryable(failure, predicate)` 在同一次遍历中应用自己的规则。
 无事务时应按 id 幂等写入最终值，累加操作在重放时可能重复生效。
 
 想改变现有 Mapper 对某些调用的处理时，继承 `DelegatingEntityMapper` 把它包起来，而不是重写一个 Mapper：它把每个调用都
@@ -318,11 +319,11 @@ key 字段，并能创建新实例。失败后重写同一批必须无害：一�
 | `repositories(EntityMapper, Collection)` | | 实体 Repository 及保存它们的 Mapper |
 | `preloadedRepositories(EntityMapper, Collection)` | | 整表常驻内存、build 时读入的实体 Repository |
 | `logRepositories(LogWriter, Collection)` | | 日志 Repository 及写它们的 Writer |
-| `flushInterval` | 1 秒 | 多久写一次；崩溃时大约丢失这么多 |
+| `flushInterval` | 1 秒 | 两轮写入的间隔 |
 | `batchSize` | 500 | 每批的修改或日志数 |
 | `writeThreads` | 4 | 同时写入的实体类型数；日志有自己的线程 |
 | `cacheExpire` | 30 分钟 | 未使用的实体或组在内存里保留多久 |
-| `shutdownTimeout` | 30 秒 | close 最多尝试多久 |
+| `shutdownTimeout` | 30 秒 | 关闭时允许发起写入的时间 |
 | `logQueueCapacity` | 100,000 | 每个 LogRepository 最多等待的日志数 |
 | `errorHandler` | 必填 | 接收被放弃的数据，由应用保存 |
 | `metrics` | `Metrics.noop()` | Repository 上报指标的去处，见[指标](#指标) |
@@ -334,7 +335,7 @@ key 字段，并能创建新实例。失败后重写同一批必须无害：一�
 
 业务线程读取、加载不在内存的数据并登记修改；一个名为 `game-data` 的线程发起实体的每一轮并清除过期的条目，`game-data-write-N`
 线程写入一轮里的各种实体，`game-data-log` 线程按自己的轮次写日志。
-登记修改时只锁住一种类型六十四分之一的行，所以业务线程之间很少互相等待；业务线程做的任何事都不会等待写入。
+每种类型按 64 个分段加锁。收集修改期间发生分组插入或删除时，业务线程只为当前组保留本轮的修改，其余组由写线程收集。数据库读写期间不持有分段锁。
 
 ## 日志
 
@@ -342,7 +343,7 @@ key 字段，并能创建新实例。失败后重写同一批必须无害：一�
 
 | Logger | 内容 |
 | --- | --- |
-| `cn.managame.data` | INFO：GameData 启动（Repository 数量、写入间隔与写线程数）、每张整表常驻的表读入的行数与耗时、关闭完成。DEBUG：每个 Repository、每轮有内容的写入（写入数、留待下一轮数、丢弃数、耗时）。WARNING：不是线程安全的实体集合；一行都没写成功、留到下一轮的一批，带它的第一个失败原因。ERROR：写入轮次或 DataErrorHandler 出错。 |
+| `cn.managame.data` | INFO：GameData 启动（Repository 数量、写入间隔与写线程数）、每张整表常驻的表读入的行数与耗时、关闭完成。DEBUG：每个 Repository、每轮有内容的写入（写入数、丢弃数、耗时）。WARNING：不是线程安全的实体集合；当场重试及其原因。ERROR：写入轮次或 DataErrorHandler 出错。 |
 
 ## 构建与测试
 
@@ -361,12 +362,8 @@ mvn -o clean install "-DargLine=-Djdk.net.unixdomain.tmpdir=D:\tmp"
   不在内存留下任何东西；
 - 统计：等待、写入、失败和放弃的修改，缓存的命中、未命中和加载，日志的排队、拒绝和写入；
 - 整表常驻：build 时读入整表、之后读取从不查库，`all()`，修改照常写入，拒绝 `evict`，没有 `loadTable` 的 Mapper 让 build 失败；
-- 通过应用自己的 Writer 写日志：按顺序写入，Writer 判为可重试的失败会保留，被拒的日志丢弃而其他照常写入，一批里一条都
-  写不进去时全部保留，队列满时拒绝，
-  日志目的地卡住再失败也不会拖住实体的写入；
-- 失败：坏行丢弃而其他照常写入，连不上数据库期间保留修改，一批里一行都写不进去时全部保留，单独失败的行留到同批有别的行
-  写成功为止，确认丢失的插入重写而不产生重复，更新已不存在的行被报告，一行正在写入时对它做的修改或删除由下一轮完成，close
-  交出未能写入的数据；
+- 日志写入顺序、重试时的队列容量、队列满时拒绝、日志故障期间实体照常写入。
+- 临时故障立即重试、坏行隔离、提交结果未知、插入过程中的新修改，以及主动刷新和关闭时的失败上报。
 - 包在 Mapper 外面的 Mapper（`DelegatingEntityMapper`）：新角色的 `get`、`getOrCreate`、`getAll` 和组都不读数据库，其他
   角色、不按角色存的类型照常读库，角色不再算新之后重新读库，过早淘汰时未写入的修改不丢，没有覆写的调用原样转下去；
 - 构建时拒绝不合适的类和注册，原样抛出 Mapper 的异常，以集合传入 Repository；

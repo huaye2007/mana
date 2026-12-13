@@ -11,6 +11,7 @@ import cn.managame.data.annotation.Id;
 import cn.managame.data.mongo.annotation.Collection;
 import cn.managame.data.mongo.annotation.Field;
 import cn.managame.data.spi.EntityType;
+import cn.managame.data.spi.UnknownWriteResultException;
 import com.mongodb.MongoBulkWriteException;
 import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoException;
@@ -19,6 +20,8 @@ import com.mongodb.MongoTimeoutException;
 import com.mongodb.ServerAddress;
 import com.mongodb.bulk.BulkWriteResult;
 import com.mongodb.bulk.WriteConcernError;
+import com.mongodb.client.ClientSession;
+import java.lang.reflect.Proxy;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -162,6 +165,26 @@ class MongoMappingTest {
         assertTrue(mapper.isRetryable(new MongoServerUnavailableException("server away")));
         MongoException commit = new MongoException("uncertain commit");
         commit.addLabel(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL);
-        assertTrue(mapper.isRetryable(commit));
+        assertFalse(mapper.isRetryable(commit));
+    }
+
+    @Test
+    void anUnknownCommitIsRetriedOnceOnTheSameSession() {
+        for (int failures : List.of(1, 2)) {
+            int[] commits = {0};
+            ClientSession session = (ClientSession) Proxy.newProxyInstance(ClientSession.class.getClassLoader(),
+                    new Class<?>[] {ClientSession.class}, (proxy, method, args) -> {
+                        assertEquals("commitTransaction", method.getName());
+                        if (++commits[0] <= failures) {
+                            MongoException failure = new MongoException("lost commit reply");
+                            failure.addLabel(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL);
+                            throw failure;
+                        }
+                        return null;
+                    });
+            if (failures == 1) MongoEntityMapper.commit(session);
+            else assertThrows(UnknownWriteResultException.class, () -> MongoEntityMapper.commit(session));
+            assertEquals(2, commits[0]);
+        }
     }
 }

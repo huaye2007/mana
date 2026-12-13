@@ -26,7 +26,7 @@ logs, and the application picks them per repository:
 | --- | --- |
 | `cn.managame.data` | what business code uses: `GameData`, the repositories, `GroupKeys`, `MapKeys`, `DataException`, `DataFailure`, `DataErrorHandler`, `DataOperation` |
 | `cn.managame.data.annotation` | `@Id`, `@GroupKey`, `@MapKey` |
-| `cn.managame.data.spi` | what a database or log destination implements: `EntityMapper`, `LogWriter`, and what they read, `EntityType`, `EntityField`, `Change`, with `RetryableFailures`, the default retry rule, and `DelegatingEntityMapper`, for a mapper around another |
+| `cn.managame.data.spi` | what a database or log destination implements: `EntityMapper`, `LogWriter`, and what they read, `EntityType`, `EntityField`, `Change`, with `RetryableFailures`, `UnknownWriteResultException` and `DelegatingEntityMapper`, for a mapper around another |
 | `cn.managame.data.internal` | the implementation; public only so the other packages can reach it, not API, and it may change in any release |
 
 ## Quick start
@@ -201,7 +201,7 @@ GameData data = GameData.builder()
 
 Every `flushInterval` (1 second) a round writes what changed since the last one:
 
-- **A row is written once per round**, with its latest state, however often it changed. An insert followed by an update
+- **Changes to a row merge into one operation per round**, with its latest state, however often it changed. An insert followed by an update
   is written as one insert, an insert followed by a delete not at all, and a delete followed by an insert as
   `DELETE_INSERT`, a replacement. A change that cannot follow the waiting one, such as an update of a deleted row,
   throws on the calling thread. A row changed while a round is writing it is written again by the next round.
@@ -213,24 +213,23 @@ Every `flushInterval` (1 second) a round writes what changed since the last one:
 - **Moving between groups.** Delete the old entity and insert a new object with the destination group and a copy
   of the data. The copy may keep the id or use a new one. A round takes grouped inserts and deletes at the same
   boundary across segments, so a later insert cannot overtake the source delete. The two calls are still separate.
-- **Retryable failures.** The mapper or writer decides through `isRetryable`. The batch waits for the next round.
-  Two consecutive retryable failures stop writes to that destination for the round. A retryable delete or replacement
-  pauses the rest of its type. If classification fails, the batch waits too. A retryable insert may have committed
-  and is retried as `DELETE_INSERT`. A rejected insert stays an insert, so a duplicate id cannot turn into an overwrite.
-- **Other failures.** Retry the batch one row at a time, keeping a group's replacements together. When no part succeeds,
-  keep all rows and log a warning. A lone failure also waits. When some parts succeed, report rejected rows to
-  `DataErrorHandler` and keep transient failures. An unresolved delete or replacement allows later independent writes
-  to proceed, but an insert with a pending delete of the same id waits. Later conflicts may need a key still held
-  by a failed row, so failures in those later batches also wait. `flush()` throws while any of these changes wait.
-- **`flush()`** writes every entity change made before the call, now, and returns when it is written; it throws
-  `DataException` (`DATA_SAVE_FAILED`) when something failed. It does not wait for logs.
-- **`close()`** refuses further changes, then writes what is waiting, trying again every flush interval for up to
-  `shutdownTimeout` (30 seconds) while writes fail. What is still not written goes, one by one, to the
-  `DataErrorHandler`, where the application can keep it elsewhere. Close throws `DATA_SAVE_FAILED` if it gave up any
-  entry, including those rejected while splitting batches during close. Close it on shutdown. Its threads
-  keep the JVM running until then. It is the last step: stop the business threads that change data and insert logs
-  first. A change made while it closes is written or refused, but a log inserted meanwhile may be left unwritten; the
-  framework tracks no insert in flight, and the order of shutting down is what keeps it correct.
+  The application coordinates release and reuse of business keys such as names independently of these writes.
+- **Transient failures.** When `isRetryable` returns true, the writer immediately retries the same operation once.
+  An `INSERT` stays an `INSERT`. A second transient failure ends the attempt for that batch.
+- **Rejected batches.** Try each row separately, keeping the replacements of one group together. A single row
+  or an indivisible group that is rejected goes straight to `DataErrorHandler`. Other batches continue.
+- **Unknown results.** If a write may already have committed and replay could do harm, the mapper or writer
+  throws `UnknownWriteResultException`. The entire batch goes to the handler without retry or splitting.
+  Check the destination before trying such a write again.
+- **Final failures.** The handler receives each failed entry once, even when no row succeeded or the retry
+  rule itself failed. These entries leave the queue immediately. A long outage can therefore lose data.
+  The cache stays unchanged. A later update or delete is a new operation on that id.
+- **`flush()`** writes pending entity changes and waits for this round. It throws `DataException`
+  (`DATA_SAVE_FAILED`) if this round gave up any changes. Logs are independent.
+- **`close()`** refuses new changes and writes what is waiting under the same retry policy. After
+  `shutdownTimeout` (30 seconds) it starts no further writes. It waits for calls already in progress,
+  reports unattempted entries to `DataErrorHandler` and throws `DATA_SAVE_FAILED` if it gave up any entry
+  during close. Stop the business threads first. Logs inserted during close may be left unwritten.
 - **A crash** loses changes still in memory. A slow database or an outage can leave more than one interval pending.
 
 The `DataErrorHandler` receives a `DataFailure`: the code (`DATA_SAVE_FAILED`, or `DATA_LOG_SAVE_FAILED` for logs),
@@ -241,8 +240,8 @@ loses it, so save it where it can be written again, such as a local file.
 ## Logs
 
 A `LogRepository` holds at most `logQueueCapacity` logs (100,000), including those being written. Its `LogWriter`
-receives batches in insertion order. A retry keeps its place at the front, and later batches of that type wait for
-the next round. When the queue is full, `insert` returns false
+receives batches in insertion order. An immediate retry retains its position and capacity until it completes.
+When the queue is full, `insert` returns false
 and hands the log to the `DataErrorHandler`. A log is never read back, so any class will do, records included, and the
 writer decides what it reads. Do not change a log once inserted.
 
@@ -252,10 +251,9 @@ service timing out, never delays the entities' rounds, and its failures never fa
 logs now and throws `DataException` (`DATA_LOG_SAVE_FAILED`) when some failed. `close()` writes entities and logs at
 once, on threads of their own, so neither takes the other's share of `shutdownTimeout`.
 
-A writer that reports over HTTP is a lambda. Logs fail as changes do: a batch whose failure the writer calls retryable
-waits whole for the next round; any other is written again one log at a time, and its logs are dropped only when some
-of the batch are written. To have answers such as 503 leave the batch whole at once, without that second pass, the
-writer throws its own exception for them and recognizes it:
+Logs follow the same retry rules as entities. For example, a writer can recognize HTTP 503 as a reason to
+retry the whole batch once. If a request times out and the server could already have appended the logs, use
+`UnknownWriteResultException` unless replay is safe.
 
 ```java
 class LogService implements LogWriter {
@@ -312,7 +310,7 @@ By entity repository, with the tag `entity` for the entity class's name:
 | --- | --- | --- |
 | `managame.data.changes.waiting` | gauge | Changes waiting to be written, the round in progress included: one that keeps growing means the database falls behind |
 | `managame.data.changes.written` | counter | Changes written |
-| `managame.data.changes.write_failures` | counter | Writes that failed, a batch or a single change each counting once, tried again or not: rising with nothing dropped, the database cannot be reached or a row keeps failing |
+| `managame.data.changes.write_failures` | counter | Failed write attempts, including a failed batch and each failed retry or individual write |
 | `managame.data.changes.dropped` | counter | Changes given up on and handed to the `DataErrorHandler`: data lost unless the handler keeps it |
 | `managame.data.cache.entries` | gauge | Entities in memory, or groups for a GroupRepository, ids remembered as missing among them |
 | `managame.data.cache.hits`, `managame.data.cache.misses` | counter | Reads answered from memory, and those that were not |
@@ -343,7 +341,8 @@ is missing may write the row again (MySQL's mapper does) or fail (MongoDB's does
 `RetryableFailures.isRetryable`. It checks general JDBC, network and timeout exceptions, including nested and
 suppressed causes. The database adapters recognize their own error codes and driver exceptions. Custom mappers
 that previously relied on the default to recognize MySQL error numbers or MongoDB exception names must now
-classify those errors themselves or delegate to the corresponding mapper. Classify uncertain commits as retryable.
+classify those errors themselves or delegate to the corresponding mapper. Use
+`RetryableFailures.isRetryable(failure, predicate)` to include backend-specific checks in the same traversal.
 Without transactions, use idempotent writes such as setting absolute values by id. Increments can be applied twice.
 
 To change what an existing mapper does for some calls, extend `DelegatingEntityMapper` around it rather than write a
@@ -357,11 +356,11 @@ answers itself, as in [Skipping loads of new data](#skipping-loads-of-new-data).
 | `repositories(EntityMapper, Collection)` | | entity repositories and the mapper that keeps them |
 | `preloadedRepositories(EntityMapper, Collection)` | | entity repositories kept whole in memory, read at build |
 | `logRepositories(LogWriter, Collection)` | | log repositories and the writer that writes them |
-| `flushInterval` | 1 s | how often changes are written; a crash loses about this much |
+| `flushInterval` | 1 s | delay between write rounds |
 | `batchSize` | 500 | changes or logs per batch |
 | `writeThreads` | 4 | entity types written at once; logs have a thread of their own |
 | `cacheExpire` | 30 min | how long an unused entity or group stays in memory |
-| `shutdownTimeout` | 30 s | how long close keeps trying |
+| `shutdownTimeout` | 30 s | time allowed to start writes during close |
 | `logQueueCapacity` | 100,000 | logs one LogRepository holds waiting |
 | `errorHandler` | required | receives what is given up on, to save it |
 | `metrics` | `Metrics.noop()` | where the repositories report, see [Metrics](#metrics) |
@@ -374,9 +373,9 @@ while preparing comes out as it is. A load that fails throws `DataException` (`D
 
 Business threads read, load what is not in memory and record changes; one thread named `game-data` starts the entities'
 rounds and drops expired entries, `game-data-write-N` write the entity types of a round, and `game-data-log` writes the
-logs in rounds of its own. Recording a change takes a lock that covers a
-sixty-fourth of a type's rows, so business threads rarely wait for each other; nothing a business thread does waits for
-a write.
+logs in rounds of its own. Changes use 64 locks per entity type. If a grouped insert or delete arrives
+during collection, the business thread captures only that group's pending changes. The writer scans the
+rest of the segment. No segment lock is held during database I/O.
 
 ## Logging
 
@@ -384,7 +383,7 @@ Through `System.Logger`, so any backend can take it; see the workspace README.
 
 | Logger | Logs |
 | --- | --- |
-| `cn.managame.data` | INFO: GameData started (its repositories, interval and write threads), each table preloaded with its rows and time, and closed. DEBUG: each repository, each write round that had something to do (written, kept for later, dropped, time). WARNING: an entity collection that is not thread-safe; a batch of which nothing could be written, kept for the next round, with its first failure. ERROR: a round or a DataErrorHandler that failed. |
+| `cn.managame.data` | INFO: GameData started (its repositories, interval and write threads), each table preloaded with its rows and time, and closed. DEBUG: each repository, each write round that had something to do (written, dropped, time). WARNING: an entity collection that is not thread-safe; an immediate retry with the cause. ERROR: a round or a DataErrorHandler that failed. |
 
 ## Build and test
 
@@ -407,14 +406,9 @@ acknowledgement or refuse bad rows. They cover:
 - stats: changes waiting, written, failed and dropped, cache hits, misses and loads, logs queued, refused and written;
 - preloaded repositories: the whole table read at build and no read asking the database after, `all()`, changes as
   usual, `evict` refused, a mapper without `loadTable` failing the build;
-- logs through the application's writer: in order, kept when the writer calls a failure retryable, a refused log
-  dropped and the others written, every log of a batch kept when none of it can be written, a full queue refusing logs, a destination that hangs and then fails never holding up
-  the writing of entities;
-- failures: a bad row dropped and the others written, changes kept while the database cannot be reached, every row of a
-  batch kept when none of it can be written, a row that fails alone kept until another of its batch is written, an
-  insert whose acknowledgement was lost written again without a duplicate, an update of a missing row reported, a change
-  or a delete made while its row is being written carried out by the next round, close handing over what it could not
-  write;
+- log order, capacity during retries, refusal of excess logs and independent entity writes during a log outage
+- immediate retries, isolation of rejected rows, uncertain commits, changes made during an insert,
+  and failure reporting during flush and close
 - a mapper around the mapper (`DelegatingEntityMapper`): nothing read for a new role, by `get`, `getOrCreate`, `getAll`
   or a group, the database read for other roles, for types not kept by role and again once the role is no longer new,
   unwritten changes kept through an early evict, everything not overridden handed on;

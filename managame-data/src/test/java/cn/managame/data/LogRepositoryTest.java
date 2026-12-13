@@ -58,17 +58,19 @@ class LogRepositoryTest {
     }
 
     @Test
-    void keepsLogsTheWriterCallsRetryable() {
+    void reportsRetryableLogsOnceAfterTwoAttempts() {
         LogService service = new LogService();
         try (GameData data = start(service, 100)) {
             data.repository(ItemLogs.class).insert(new ItemLog(100, 5001, 1));
             service.busy = true;
             assertThrows(DataException.class, data::flushLogs);
+            assertEquals(2, data.stats().logs().getFirst().failures());
+            assertEquals(0, data.stats().logs().getFirst().queued());
             service.busy = false;
             data.flushLogs();
         }
-        assertEquals(List.of(new ItemLog(100, 5001, 1)), service.received);
-        assertEquals(List.of(), reported.all());
+        assertEquals(List.of(), service.received);
+        assertEquals(1, reported.all().size());
     }
 
     @Test
@@ -124,31 +126,31 @@ class LogRepositoryTest {
             assertEquals(1, database.rows(Player.class).size(), "written while the logs' round waits");
         } finally {
             release.countDown();
-            // The only log of its batch is kept, as nothing tells its failure from the destination's; close hands it over.
-            assertThrows(DataException.class, data::close);
+            data.close();
         }
         assertEquals(DATA_LOG_SAVE_FAILED, reported.all().getFirst().errorCode());
     }
 
     @Test
-    void keepsEveryLogOfABatchOfWhichNoneCanBeWritten() {
+    void reportsEveryLogOfARejectedBatchAndReleasesItsCapacity() {
         LogService service = new LogService();
         boolean[] refusing = {true};
         LogWriter refusesAll = (logType, logs) -> {
             if (refusing[0]) throw new IllegalStateException("the service answers, but takes no logs");
             service.write(logType, logs);
         };
-        try (GameData data = start(refusesAll, 100)) {
+        try (GameData data = start(refusesAll, 2)) {
             ItemLogs logs = data.repository(ItemLogs.class);
             logs.insert(new ItemLog(100, 5001, 1));
             logs.insert(new ItemLog(100, 5001, 2));
             assertThrows(DataException.class, data::flushLogs);
-            assertEquals(List.of(), reported.all(), "no log of the batch was written, so none is given up");
+            assertEquals(2, reported.all().size());
+            assertEquals(3, data.stats().logs().getFirst().failures());
             refusing[0] = false;
+            assertTrue(logs.insert(new ItemLog(100, 5001, 3)));
             data.flushLogs();
         }
-        assertEquals(List.of(new ItemLog(100, 5001, 1), new ItemLog(100, 5001, 2)), service.received);
-        assertEquals(List.of(), reported.all());
+        assertEquals(List.of(new ItemLog(100, 5001, 3)), service.received);
     }
 
     @Test
@@ -177,7 +179,7 @@ class LogRepositoryTest {
             logs.insert(a);
             logs.insert(b);
             logs.insert(c);
-            var flush = CompletableFuture.runAsync(() -> assertThrows(DataException.class, data::flushLogs));
+            var flush = CompletableFuture.runAsync(data::flushLogs);
             try {
                 assertTrue(entered.await(5, TimeUnit.SECONDS));
                 assertTrue(logs.insert(d));
@@ -186,15 +188,15 @@ class LogRepositoryTest {
                 release.countDown();
             }
             flush.get(5, TimeUnit.SECONDS);
-            assertEquals(List.of(), written);
-            assertEquals(4, data.stats().logs().getFirst().queued());
+            assertEquals(List.of(a, b, c), written);
+            assertEquals(1, data.stats().logs().getFirst().queued());
             data.flushLogs();
             assertEquals(List.of(a, b, c, d), written);
         }
     }
 
     @Test
-    void aBrokenRetryDecisionKeepsTheBatch() {
+    void aBrokenRetryDecisionReportsTheBatchWithoutReplayingIt() {
         List<Object> written = new ArrayList<>();
         LogWriter writer = new LogWriter() {
             boolean first = true;
@@ -212,9 +214,10 @@ class LogRepositoryTest {
             logs.insert(new ItemLog(1, 1, 1));
             logs.insert(new ItemLog(1, 1, 2));
             assertThrows(DataException.class, data::flushLogs);
-            assertEquals(2, data.stats().logs().getFirst().queued());
+            assertEquals(0, data.stats().logs().getFirst().queued());
             data.flushLogs();
-            assertEquals(2, written.size());
+            assertEquals(0, written.size());
+            assertEquals(2, reported.all().size());
         }
     }
 
@@ -232,7 +235,7 @@ class LogRepositoryTest {
     }
 
     @Test
-    void aTimeoutDuringTheSplitLeavesOnlyTheUnfinishedSuffix() {
+    void aTimeoutDuringTheSplitRetriesOnlyThatLogAndPreservesOrder() {
         ItemLog first = new ItemLog(1, 1, 1), second = new ItemLog(1, 1, 2), third = new ItemLog(1, 1, 3);
         List<Object> written = new ArrayList<>();
         LogWriter writer = new LogWriter() {
@@ -251,10 +254,9 @@ class LogRepositoryTest {
             logs.insert(first);
             logs.insert(second);
             logs.insert(third);
-            assertThrows(DataException.class, data::flushLogs);
-            assertEquals(List.of(first), written);
-            assertEquals(2, data.stats().logs().getFirst().queued());
             data.flushLogs();
+            assertEquals(2, data.stats().logs().getFirst().failures());
+            assertEquals(0, data.stats().logs().getFirst().queued());
             assertEquals(List.of(first, second, third), written);
             assertEquals(List.of(), reported.all());
         }

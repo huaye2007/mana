@@ -5,13 +5,14 @@ import static cn.managame.FrameworkErrorCodes.DATA_LOAD_FAILED;
 import cn.managame.data.DataException;
 import cn.managame.data.DataOperation;
 import cn.managame.data.GroupKeys;
-import cn.managame.data.internal.WriteFailures;
 import cn.managame.data.mongo.annotation.Collection;
 import cn.managame.data.mongo.annotation.Field;
 import cn.managame.data.spi.Change;
 import cn.managame.data.spi.EntityField;
 import cn.managame.data.spi.EntityMapper;
 import cn.managame.data.spi.EntityType;
+import cn.managame.data.spi.RetryableFailures;
+import cn.managame.data.spi.UnknownWriteResultException;
 import com.mongodb.MongoBulkWriteException;
 import com.mongodb.MongoConnectionPoolClearedException;
 import com.mongodb.MongoException;
@@ -234,15 +235,28 @@ public final class MongoEntityMapper implements EntityMapper {
 
     /** A write concern error can mean the server applied the batch but could not confirm it. */
     @Override public boolean isRetryable(Throwable failure) {
-        return WriteFailures.isRetryable(failure, cause -> cause instanceof MongoSocketException
+        return RetryableFailures.isRetryable(failure, cause -> cause instanceof MongoSocketException
                 || cause instanceof MongoTimeoutException || cause instanceof MongoExecutionTimeoutException
                 || cause instanceof MongoNotPrimaryException || cause instanceof MongoNodeIsRecoveringException
                 || cause instanceof MongoConnectionPoolClearedException || cause instanceof MongoServerUnavailableException
                 || cause instanceof MongoWriteConcernException
                 || cause instanceof MongoBulkWriteException bulk && bulk.getWriteConcernError() != null
                 || cause instanceof MongoException mongo && (mongo.hasErrorLabel("RetryableWriteError")
-                || mongo.hasErrorLabel(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)
-                || mongo.hasErrorLabel(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL)));
+                || mongo.hasErrorLabel(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)));
+    }
+
+    /** Retry an uncertain commit on its original transaction, without replaying its deletes and inserts. */
+    static void commit(ClientSession session) {
+        try {
+            session.commitTransaction();
+        } catch (MongoException e) {
+            if (!e.hasErrorLabel(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL)) throw e;
+            try {
+                session.commitTransaction();
+            } catch (RuntimeException failed) {
+                throw new UnknownWriteResultException(failed);
+            }
+        }
     }
 
     BsonDocument encode(EntityType type, Object entity) { return mappingOf(type).encode(entity); }
@@ -350,7 +364,7 @@ public final class MongoEntityMapper implements EntityMapper {
                 session.startTransaction();
                 collection.deleteMany(session, new BsonDocument("_id", new BsonDocument("$in", ids)));
                 collection.insertMany(session, documents);
-                session.commitTransaction();
+                commit(session);
             }
         }
 

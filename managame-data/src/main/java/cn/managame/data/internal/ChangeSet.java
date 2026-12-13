@@ -24,8 +24,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * {@link #findGroup}, so a load never reads a row older than its last change.
  *
  * <p>A change is not touched while a round writes it. A row changed meanwhile gets another change in its place, one
- * that is right whatever becomes of the write in progress: an insert being written counts as a row the database may
- * have, so the change after it replaces the row (DELETE_INSERT) or deletes it.
+ * that depends on the outcome of an insert in progress. A rejected insert never authorizes a later change
+ * to replace or delete an existing row.
  *
  * <p>Rows are spread over segments by id, or by group for a grouped type, each with its own lock, so business threads
  * adding changes rarely wait for each other. Grouped inserts and deletes share a round boundary across segments:
@@ -58,11 +58,18 @@ public final class ChangeSet {
         /** How many changes the segment holds, those a round is writing included. */
         int size;
         long capturedRound;
-        List<PendingChange> captured;
+        Map<GroupKeys, List<PendingChange>> captured;
         long p1, p2, p3, p4, p5, p6, p7;
 
         void takeGroups(long round, List<PendingChange> taken) {
-            if (size != 0) for (var changes : byGroup.values()) take(changes, taken);
+            if (captured == null) {
+                if (size != 0) for (var changes : byGroup.values()) take(changes, taken);
+            } else {
+                for (var rows : captured.values()) taken.addAll(rows);
+                for (var entry : byGroup.entrySet())
+                    if (!captured.containsKey(entry.getKey())) take(entry.getValue(), taken);
+                captured = null;
+            }
             capturedRound = round;
         }
     }
@@ -106,15 +113,16 @@ public final class ChangeSet {
         Segment segment = segmentOf(grouped ? group : id);
         synchronized (segment) {
             if (closed) throw new IllegalStateException("GameData is closed");
-            if (grouped && operation != UPDATE) {
-                // A move can cross the writer's cursor. If it has not reached us, take this segment for it first.
-                long round = groupRound;
-                if (segment.capturedRound != round) {
-                    segment.captured = new ArrayList<>(segment.size);
-                    segment.takeGroups(round, segment.captured);
+            HashMap<Object, PendingChange> changes = grouped ? segment.byGroup.computeIfAbsent(group, key -> new HashMap<>()) : segment.byId;
+            if (grouped && operation != UPDATE && segment.capturedRound != groupRound) {
+                // Preserve the boundary for this group only. The writer takes the rest of the segment.
+                if (segment.captured == null) segment.captured = new HashMap<>();
+                if (!segment.captured.containsKey(group)) {
+                    List<PendingChange> rows = new ArrayList<>(changes.size());
+                    take(changes, rows);
+                    segment.captured.put(group, rows);
                 }
             }
-            HashMap<Object, PendingChange> changes = grouped ? segment.byGroup.computeIfAbsent(group, key -> new HashMap<>()) : segment.byId;
             PendingChange waiting = changes.get(id);
             if (waiting == null) {
                 changes.put(id, new PendingChange(operation, id, group, mapKey, entity));
@@ -122,10 +130,12 @@ public final class ChangeSet {
                 return;
             }
             if (waiting.writing) {
-                // Its write may reach the database at any moment, so an insert being written counts as a row to replace.
-                DataOperation next = merge(waiting.operation == INSERT ? DELETE_INSERT : waiting.operation, operation);
+                // Resolve the next change as if the insert succeeded. endRound corrects it on rejection.
+                DataOperation next = merge(waiting.operation == INSERT ? UPDATE : waiting.operation, operation);
                 if (next == DELETE && waiting.operation == DELETE) return;
-                changes.put(id, new PendingChange(next, id, group, mapKey, entity != null ? entity : waiting.entity));
+                PendingChange successor = new PendingChange(next, id, group, mapKey, entity != null ? entity : waiting.entity);
+                if (waiting.operation == INSERT) successor.priorInsert = waiting;
+                changes.put(id, successor);
                 return;
             }
             DataOperation next = merge(waiting.operation, operation);
@@ -178,22 +188,13 @@ public final class ChangeSet {
             synchronized (segment) {
                 if (!grouped) {
                     if (segment.size > 0) take(segment.byId, taken);
-                } else if (segment.captured == null) {
-                    segment.takeGroups(round, taken);
-                } else {
-                    taken.addAll(segment.captured);
-                    segment.captured = null;
-                }
+                } else segment.takeGroups(round, taken);
             }
         }
         return taken;
     }
 
-    /**
-     * Ends the round {@link #takeAll} started. The changes it finished leave; the others wait for the next round, an
-     * insert with an uncertain result as DELETE_INSERT, since the database may have applied it. A change that
-     * took the place of one being written stays as it is.
-     */
+    /** Remove finished changes and resolve any changes made during an insert. */
     void endRound() {
         for (Segment segment : segments) {
             synchronized (segment) {
@@ -259,17 +260,17 @@ public final class ChangeSet {
         int removed = 0;
         for (Iterator<PendingChange> taken = changes.values().iterator(); taken.hasNext(); ) {
             PendingChange change = taken.next();
-            if (!change.writing) continue;
+            if (change.priorInsert != null) {
+                if (change.priorInsert.rejected) {
+                    if (change.operation == DELETE) change.finished = true;
+                    else change.operation = INSERT;
+                }
+                change.priorInsert = null;
+            }
             if (change.finished) {
                 taken.remove();
                 removed++;
-                continue;
-            }
-            change.writing = false;
-            if (change.retryInsert) {
-                change.operation = DELETE_INSERT;
-                change.retryInsert = false;
-            }
+            } else change.writing = false;
         }
         return removed;
     }

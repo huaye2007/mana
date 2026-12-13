@@ -83,8 +83,16 @@ public class LoadBenchmark {
     }
 
     @Benchmark @OperationsPerInvocation(BATCH) public Map<Long, Player> getAll(Server server, Ids ids) {
+        return getAll(server, ids, BATCH);
+    }
+
+    @Benchmark @OperationsPerInvocation(8) public Map<Long, Player> getEight(Server server, Ids ids) {
+        return getAll(server, ids, 8);
+    }
+
+    private static Map<Long, Player> getAll(Server server, Ids ids, int count) {
         ids.batch.clear();
-        for (int i = 0; i < BATCH; i++) {
+        for (int i = 0; i < count; i++) {
             long id = ids.player();
             server.players.evict(id);
             ids.batch.add(id);

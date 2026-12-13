@@ -4,6 +4,7 @@ import cn.managame.data.spi.Change;
 import cn.managame.data.spi.EntityField;
 import cn.managame.data.spi.EntityMapper;
 import cn.managame.data.spi.EntityType;
+import cn.managame.data.spi.UnknownWriteResultException;
 import java.net.ConnectException;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -153,7 +154,7 @@ class MemoryMapper implements EntityMapper {
         tables.put(type, rows);
         if (failAfterNextWrite) {
             failAfterNextWrite = false;
-            throw new ConnectException("connection lost before the write was acknowledged");
+            throw new UnknownWriteResultException(new ConnectException("connection lost before the write was acknowledged"));
         }
     }
 

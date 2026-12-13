@@ -264,6 +264,11 @@ class MysqlIntegrationTest {
             for (int slot = 0; slot < 205; slot++) items.update(group, slot, item -> item.amount = item.slot + 10);
             data.flush();
             assertEquals(205, count(source, "SELECT COUNT(*) FROM managame_it_item WHERE amount = slot + 10"));
+            execute(source, "DELETE FROM managame_it_item WHERE slot = 2");
+            for (int slot = 0; slot < 8; slot++) items.update(group, slot, item -> item.amount++);
+            data.flush();
+            assertEquals(8, count(source, "SELECT COUNT(*) FROM managame_it_item WHERE amount = slot + 11"));
+            assertEquals(197, count(source, "SELECT COUNT(*) FROM managame_it_item WHERE amount = slot + 10"));
         } finally {
             execute(source, "DROP TABLE IF EXISTS managame_it_item");
         }

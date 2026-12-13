@@ -1,6 +1,7 @@
 package cn.managame.data.mysql;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import cn.managame.data.DataException;
@@ -9,6 +10,7 @@ import cn.managame.data.mysql.Fixtures.Database;
 import cn.managame.data.mysql.Fixtures.ItemLog;
 import cn.managame.data.mysql.Fixtures.ItemLogs;
 import cn.managame.data.mysql.Fixtures.ReportedFailures;
+import cn.managame.data.spi.UnknownWriteResultException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -64,13 +66,37 @@ class MysqlLogWriterTest {
     }
 
     @Test
-    void keepsLogsWhileTheServerCannotWrite() {
+    void retriesLogsWhenNoConnectionWasAcquired() {
         try (GameData data = start(new MysqlLogWriter(database))) {
             data.repository(ItemLogs.class).insert(new ItemLog(100, 5001, 1, OCT_30));
-            database.serverError = 1290;   // read-only, as after a failover
+            database.refuseNextConnection = true;
+            data.flushLogs();
+            assertEquals(1, data.stats().logs().getFirst().failures());
+        }
+        assertEquals(1, database.rows("SELECT * FROM item_log_20261030").size());
+        assertEquals(List.of(), reported.all());
+    }
+
+    @Test
+    void lostCommitReplyDoesNotDuplicateLogs() {
+        try (GameData data = start(new MysqlLogWriter(database))) {
+            ItemLogs logs = data.repository(ItemLogs.class);
+            logs.insert(new ItemLog(100, 5001, 1, OCT_30));
+            logs.insert(new ItemLog(200, 5001, 2, OCT_30));
+            database.failAfterNextCommit = true;
             assertThrows(DataException.class, data::flushLogs);
-            assertEquals(List.of(), reported.all(), "a server that cannot write now is no reason to give a log up");
-            database.serverError = 0;
+            data.flushLogs();
+        }
+        assertEquals(2, database.rows("SELECT * FROM item_log_20261030").size());
+        assertEquals(2, reported.all().size());
+        assertInstanceOf(UnknownWriteResultException.class, reported.all().getFirst().cause());
+    }
+
+    @Test
+    void aCloseFailureAfterCommitDoesNotReplayLogs() {
+        try (GameData data = start(new MysqlLogWriter(database))) {
+            data.repository(ItemLogs.class).insert(new ItemLog(100, 5001, 1, OCT_30));
+            database.failAfterNextClose = true;
             data.flushLogs();
         }
         assertEquals(1, database.rows("SELECT * FROM item_log_20261030").size());

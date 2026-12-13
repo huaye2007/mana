@@ -76,8 +76,17 @@ public class SaveBenchmark {
         server.data.flush();
     }
 
-    @Benchmark @OperationsPerInvocation(ROWS) public void updateItems() {
-        for (Item item : items) {
+    @Benchmark public void updateOneItem() { updateItems(1); }
+
+    @Benchmark @OperationsPerInvocation(8) public void updateEightItems() { updateItems(8); }
+
+    @Benchmark @OperationsPerInvocation(32) public void updateThirtyTwoItems() { updateItems(32); }
+
+    @Benchmark @OperationsPerInvocation(ROWS) public void updateItems() { updateItems(ROWS); }
+
+    private void updateItems(int count) {
+        for (int i = 0; i < count; i++) {
+            Item item = items[i];
             item.amount++;
             itemRepository.update(item);
         }
