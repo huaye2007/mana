@@ -44,7 +44,7 @@ public class Player {                // 存 MySQL 时加 @Table(name = "player")
 public class Item {
     @Id private long uid;            // 实体的主键
     @GroupKey private long playerId; // 按它加载一组
-    @MapKey private int slot;        // 在组内唯一，组的 Map 以它为 key
+    @MapKey private int slot;        // 组内查找用的内存 Map 键
     private int configId, count;
     Item() {}
 }
@@ -91,6 +91,8 @@ data.close();                                            // 写完剩下的修�
 - **Key。** `@Id`、`@GroupKey`、`@MapKey` 字段是整数类型或 String，由应用分配（没有自增 id，因为插入是之后才写的），且永不
   修改。多个 GroupKey 或 MapKey 字段各需一个不同的 `order`：组 key 按这个顺序写成 `GroupKeys.of(a, b)`，map key 写成
   `MapKeys.of(a, b)`，即各值用 `':'` 连接。
+  `@MapKey` 的组内唯一性只由 `GroupRepository` 在内存中检查。同组插入重复键会抛出 `IllegalStateException`，
+  加载时发现重复键会报 `DATA_LOAD_FAILED`。这个注解不要求数据库建立索引或唯一约束。
 
 ## 读取和修改
 

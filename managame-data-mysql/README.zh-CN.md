@@ -42,8 +42,10 @@ public class Player {
 
 - **表**：没有就建，`@Id` 列作主键。
 - **之后新增字段的列**：逐个 `ALTER TABLE ... ADD COLUMN`。
-- **分组类型的唯一键**：建在 `@GroupKey` 和 `@MapKey` 列上；表上已经有以组键列开头的索引时不建。每次加载一个组都按组键
-  查，而同一个组里有两行相同 map key 的话，这个组根本加载不出来。
+- **分组查询索引**只包含 `@GroupKey` 列，按注解指定的顺序建普通索引。已有索引以全部组键列开头时直接复用。
+
+`@MapKey` 作为每组内存 Map 的键，用于组内查找。Mapper 保存字段值，不为它建索引或检查唯一性。
+旧版本创建的复合唯一索引仍然生效。如需取消该约束，请在迁移表结构时先建普通组键索引，再删除旧唯一索引。
 
 它从不删除或修改任何东西：类型不同的列、已经没有字段对应的列，都保持原样。每建一样东西记一条 INFO。列按字段的类型创建：
 
@@ -101,7 +103,7 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
 
 - **所有字段共用一个函数**，构建 GameData 时对每个实体类型的每个字段问一次。它拿到的是 `EntityField`：字段名、类型，
   以及可以用来读应用自己注解的 Java 字段，按哪一个判断都行。返回 null 表示这个字段按规则存。
-- **`@Id` 和组键、map key 不会问**：按它们查行时，绑定的就是原值。
+- **`@Id`、`@GroupKey` 和 `@MapKey` 字段**始终按原值保存，不使用自定义 codec。
 - **`decode` 返回 null**（列是 NULL）时，字段保留构造器给的值。
 - codec 会被写入线程和加载线程同时调用。`MysqlLogWriter` 只按规则存日志。
 
@@ -116,16 +118,16 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
 - **每批一个事务**。语句被拒绝时先回滚，再拆批重写。提交确认丢失时，数据库可能已提交。
   提交结果未知时逐条上报 `UnknownWriteResultException`，跳过重放和拆批。已确认提交后，关闭连接报错也不会重复写入。
   重试时保留原操作，插入仍按插入执行。替换时在同一事务内先执行所有删除，再插入新行。
-  同一组内互换槽位的物品始终一起写入，以满足 `(player_id, slot)` 唯一约束。
+  同组互换槽位的物品始终一起写入，兼容应用自行创建的 `(player_id, slot)` 唯一约束。
 - **INSERT** 使用 JDBC 批处理。开启 `rewriteBatchedStatements=true` 后，驱动可以把插入合并成多行语句。
-- **UPDATE** 按 id 写入。当 id 唯一且所有唯一索引都包含 id 时，使用批量 `INSERT ... ON DUPLICATE KEY UPDATE`。
-  存在其他唯一键时，在 MySQL 8.0.19 及以上版本，至少 8 行且 id 为 int 或 long 的批次使用
+- **UPDATE** 按 id 写入。分组类型只更新可变列，避免重复传输组键等固定字段。对于非分组类型，当 id 唯一且所有唯一索引都包含 id 时，
+  使用批量 `INSERT ... ON DUPLICATE KEY UPDATE`。分组类型及存在其他唯一键的表在 MySQL 8.0.19 及以上版本，
+  至少 8 行且 id 为 int 或 long 的批次使用
   [VALUES ROW](https://dev.mysql.com/doc/refman/8.0/en/values.html) 构造数据表，按 id 关联更新，每条语句最多 100 行。
   其他情况或无法读取索引信息时，使用批量 `UPDATE ... WHERE id = ?`。更新数量不确定时，在同一事务中批量核对 id
   并补插缺失行。唯一值被其他 id 占用时会报告冲突。
 - **DELETE** 按单个 id 删除，或用每条最多 100 个 id 的 `IN` 语句分批删除。
-- 启动时通常每张表只读取一次索引元数据。更改索引后要重新构建 Mapper。已有组键索引但缺少组键和 map key 的复合唯一约束时，
-  记录 WARNING，保留应用已有的索引。
+- 启动时通常每张表只读取一次索引元数据。更改索引后要重新构建 Mapper。
 - **哪些失败会重试。** 连接断开或被拒、超时、死锁（1213）或锁等待（1205），以及 MySQL 暂时无法写入的情况，包括
   只读（主库被切走之后就是这样，错误 1290、1792、1836）、磁盘或表满（1021、1114）、内存或资源不足（1037、1038、1041）、
   用户的连接数或资源用尽（1203、1226）、语句被杀（1317）。提交前发生这类故障或明确回滚后，原批次立即重试一次。
@@ -174,7 +176,7 @@ public class ItemLog {
 
 ## 日志
 
-`cn.managame.data.mysql`，经 `System.Logger` 输出：INFO 记录实体 Mapper 建的每张表、每一列和每个唯一键，以及每张新建的
+`cn.managame.data.mysql`，经 `System.Logger` 输出：INFO 记录实体 Mapper 建的每张表、每一列和每个组键索引，以及每张新建的
 日志分表。WARNING 记录 JDBC URL 没带 `rewriteBatchedStatements=true`，以及不建表的 Mapper 发现分组类型的表在组键列上没有
 索引。写入轮次与失败由 managame-data 的 `cn.managame.data` 记录。
 
@@ -188,7 +190,7 @@ mvn -o clean install "-DargLine=-Djdk.net.unixdomain.tmpdir=D:\tmp"
 JSON 列的行，JSON 加载成初始化时的集合，整表常驻，超过一条 SELECT 上限的 `getAll`，在一批里更新大量行，分组以及先删后插使唯一的格子
 可以复用，互换唯一槽位的物品不管批次在哪里结束都能写入，坏行丢弃而其他照常写入，
 数据库拒绝连接后立即重试，最终失败逐条上报，提交结果未知时避免重复写入，更新已不存在的行时把它重新写入，构建时拒绝不合适的映射，
-为没有表的实体建表，为之后新增的字段加列、之前存的行读出构造器的值，为分组类型建唯一键、表上已有的组键索引保持原样，
+为没有表的实体建表，为之后新增的字段加列、之前存的行读出构造器的值，只为组键列建普通索引、表上已有的组键索引保持原样，
 被告知不动表的 Mapper 什么都不建，字段按应用的 codec 存，列按注解创建，以及按分区
 时区切分的按天分区日志在一批里写入。提供一个可以丢弃的库时，`MysqlIntegrationTest` 会在真实 MySQL 上运行：
 

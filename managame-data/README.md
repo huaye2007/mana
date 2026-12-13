@@ -46,7 +46,7 @@ public class Player {                // @Table(name = "player") for MySQL, @Coll
 public class Item {
     @Id private long uid;            // the entity's primary key
     @GroupKey private long playerId; // a group is loaded by it
-    @MapKey private int slot;        // unique within its group; the group's map is keyed by it
+    @MapKey private int slot;        // key in the group's in-memory map
     private int configId, count;
     Item() {}
 }
@@ -96,6 +96,9 @@ data.close();                                            // writes what is left
   auto-increment ids, since inserts are written later) and never changed. Several GroupKey or MapKey fields each need a
   distinct `order`: the group key is then `GroupKeys.of(a, b)` in that order, and the map key `MapKeys.of(a, b)`, the
   values joined by `':'`.
+  `GroupRepository` checks `@MapKey` uniqueness in memory. Inserting a duplicate in a group throws
+  `IllegalStateException`. Loading a group with duplicate map keys fails with `DATA_LOAD_FAILED`. The annotation
+  does not request a database index or unique constraint.
 
 ## Reading and changing
 

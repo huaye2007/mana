@@ -133,7 +133,7 @@ final class MysqlServer implements AutoCloseable {
                     + " last_login BIGINT NOT NULL, power BIGINT NOT NULL, guild_id BIGINT NOT NULL)");
             statement.execute("CREATE TABLE managame_bench_bag (player_id BIGINT PRIMARY KEY, items JSON NOT NULL)");
             statement.execute("CREATE TABLE managame_bench_item (uid BIGINT PRIMARY KEY, player_id BIGINT NOT NULL, slot INT NOT NULL,"
-                    + " config_id INT NOT NULL, amount INT NOT NULL, UNIQUE KEY (player_id, slot))");
+                    + " config_id INT NOT NULL, amount INT NOT NULL)");
         }
         data = GameData.builder().errorHandler(failure -> {})
                 .repositories(new MysqlEntityMapper(pool, new Json()), List.of(Players.class, Bags.class, Items.class))

@@ -30,20 +30,20 @@ final class MysqlSchema {
     private MysqlSchema() {}
 
     static UpdateMode prepare(DataSource source, String table, List<MysqlColumn> columns, MysqlColumn id,
-                              List<MysqlColumn> groups, List<MysqlColumn> keys, boolean create) {
+                              List<MysqlColumn> groups, boolean create) {
         try (Connection connection = source.getConnection()) {
             if (create) createMissing(connection, table, columns, id);
             checkColumnsExist(connection, table, columns);
-            List<Index> indexes;
             try {
-                indexes = indexes(connection, table);
-                if (!groups.isEmpty()) indexes = checkGroupIndex(connection, table, indexes, groups, keys, create);
+                List<Index> indexes = indexes(connection, table);
+                if (!groups.isEmpty()) checkGroupIndex(connection, table, indexes, groups, create);
+                else if (canUpsert(id, indexes)) return UpdateMode.UPSERT;
             } catch (SQLException e) {
                 if (create && !groups.isEmpty()) throw e;
                 LOG.log(System.Logger.Level.WARNING, "Cannot check indexes of " + table + ", using updates by id", e);
                 return UpdateMode.BATCH;
             }
-            return updateMode(connection, id, indexes);
+            return updateById(connection, id);
         } catch (SQLException e) {
             throw new DataException(DATA_LOAD_FAILED, "cannot prepare table " + table, e);
         }
@@ -98,35 +98,33 @@ final class MysqlSchema {
 
     enum UpdateMode { UPSERT, JOIN, BATCH }
 
-    private static List<Index> checkGroupIndex(Connection connection, String table, List<Index> indexes,
-                                               List<MysqlColumn> group, List<MysqlColumn> keys, boolean create) throws SQLException {
-        List<MysqlColumn> columns = new ArrayList<>(group);
-        columns.addAll(keys);
-        List<String> names = columns.stream().map(column -> column.name.toLowerCase(Locale.ROOT)).toList();
-        Set<String> prefix = Set.copyOf(names.subList(0, group.size()));
-        if (create && indexes.stream().noneMatch(index -> index.startsWith(prefix))) {
-            String name = "uk_" + table;
-            String sql = "CREATE UNIQUE INDEX " + MysqlColumn.quote(name.substring(0, Math.min(64, name.length())))
-                    + " ON " + MysqlColumn.quote(table) + " (" + columnList(columns) + ")";
+    private static void checkGroupIndex(Connection connection, String table, List<Index> indexes,
+                                        List<MysqlColumn> group, boolean create) throws SQLException {
+        Set<String> prefix = group.stream().map(column -> column.name.toLowerCase(Locale.ROOT)).collect(Collectors.toSet());
+        if (indexes.stream().anyMatch(index -> index.startsWith(prefix))) return;
+        if (create) {
+            String name = "idx_" + table;
+            String sql = "CREATE INDEX " + MysqlColumn.quote(name.substring(0, Math.min(64, name.length())))
+                    + " ON " + MysqlColumn.quote(table) + " (" + columnList(group) + ")";
             if (executeUnlessThere(connection, sql, 1061, "42S11")) {
-                LOG.log(System.Logger.Level.INFO, "Created the unique key of table " + table + " on " + names);
-                indexes.add(new Index(true, names));
-            } else indexes = indexes(connection, table); // Another process may have added an index.
+                LOG.log(System.Logger.Level.INFO, "Created group index on " + table + " (" + columnList(group) + ")");
+                return;
+            }
+            indexes = indexes(connection, table); // Another process may have added an index.
+            if (indexes.stream().anyMatch(index -> index.startsWith(prefix))) return;
         }
-        if (indexes.stream().noneMatch(index -> index.startsWith(prefix)))
-            LOG.log(System.Logger.Level.WARNING, "Table " + table + " has no index starting with " + prefix);
-        Set<String> wanted = Set.copyOf(names);
-        if (indexes.stream().noneMatch(index -> index.unique && Set.copyOf(index.columns).equals(wanted)))
-            LOG.log(System.Logger.Level.WARNING, "Table " + table + " has no unique key on " + wanted);
-        return indexes;
+        LOG.log(System.Logger.Level.WARNING, "Table " + table + " has no index starting with " + prefix);
     }
 
     /** A batch upsert is safe only if every unique constraint identifies the same id. */
-    private static UpdateMode updateMode(Connection connection, MysqlColumn id, List<Index> indexes) {
+    private static boolean canUpsert(MysqlColumn id, List<Index> indexes) {
         String primary = id.name.toLowerCase(Locale.ROOT);
         List<Index> unique = indexes.stream().filter(Index::unique).toList();
-        if (unique.contains(new Index(true, List.of(primary))) && unique.stream().allMatch(index -> index.columns.contains(primary)))
-            return UpdateMode.UPSERT;
+        return unique.contains(new Index(true, List.of(primary))) && unique.stream().allMatch(index -> index.columns.contains(primary));
+    }
+
+    /** Updating by id avoids binding the immutable group columns on every update of a grouped row. */
+    private static UpdateMode updateById(Connection connection, MysqlColumn id) {
         Class<?> key = EntityType.boxed(id.field.type());
         try {
             if ((key == Long.class || key == Integer.class) && supportsValues(connection.getMetaData())) return UpdateMode.JOIN;

@@ -11,12 +11,10 @@ import cn.managame.data.mongo.annotation.Collection;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoClients;
 import com.mongodb.client.MongoDatabase;
-import com.mongodb.client.model.IndexOptions;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import org.bson.Document;
 
 /**
  * A real MongoDB for the mongo benchmarks, given by {@code MANAGAME_DATA_MONGO_URI}. Its database
@@ -96,7 +94,6 @@ final class MongoServer implements AutoCloseable {
         client = MongoClients.create(uri);
         MongoDatabase database = client.getDatabase("managame_bench");
         database.drop();
-        database.getCollection("item").createIndex(new Document("player_id", 1).append("slot", 1), new IndexOptions().unique(true));
         data = GameData.builder().errorHandler(failure -> {})
                 .repositories(new MongoEntityMapper(database), List.of(Players.class, Bags.class, Items.class))
                 .writeThreads(1).flushInterval(Duration.ofHours(1)).cacheExpire(Duration.ofHours(2)).build();

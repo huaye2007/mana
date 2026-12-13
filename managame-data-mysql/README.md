@@ -47,9 +47,12 @@ added to one, needs no SQL written by hand:
 
 - **The table**, when there is none, with the `@Id` column as its primary key.
 - **The columns of fields added since**, each with `ALTER TABLE ... ADD COLUMN`.
-- **A grouped type's unique key** on its `@GroupKey` and `@MapKey` columns, unless an index of the table already starts
-  with the group columns. Every load of a group searches by them, and a group with two rows at one map key could not be
-  loaded at all.
+- **A non-unique index for group loads** on the `@GroupKey` columns alone, in annotation order. An existing index
+  that starts with all group columns already supports these lookups.
+
+`@MapKey` identifies an entry in the group's in-memory map. The mapper stores the field without creating an index
+or enforcing uniqueness for it. A compound unique index created by an earlier version remains in effect. To retire
+that constraint, create a plain group index and remove the old unique index during a schema migration.
 
 It never drops or changes anything: a column of another type, or one no field has any more, stays as it is. Each thing
 created is logged at INFO. A column is created as its field's type:
@@ -112,7 +115,7 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
 - **One function for every field**, asked once for each field of each entity type while GameData is built. It gets
   the `EntityField`: the field's name, its type, and the Java field for an annotation of the application's own, so it
   picks by any of them. Null leaves the field to the rules.
-- **Not asked for the `@Id` or a group or map key**, which are bound as they are where rows are looked for by them.
+- **Key fields** (`@Id`, `@GroupKey`, `@MapKey`) keep their original values without a custom codec.
 - **`decode` returning null**, for a column that is NULL, leaves the field as the constructor made it.
 - A codec is called from write and load threads at once. `MysqlLogWriter` keeps logs by the rules only.
 
@@ -129,18 +132,18 @@ larger batches use up to 100 rows per statement. `loadTable` reads a preloaded t
   Each retry preserves the original operation, including INSERT. If the commit result is unknown, the writer
   reports each entry with `UnknownWriteResultException` without replaying the batch. A connection close failure
   after an acknowledged commit does not repeat the write. In a replacement batch all deletes
-  precede all inserts in one transaction. Items of a group that trade slots under a unique `(player_id, slot)` stay together.
+  precede all inserts in one transaction. Items that trade slots stay together even if the application has
+  a unique index on `(player_id, slot)`.
 - **INSERT** uses a JDBC batch. With `rewriteBatchedStatements=true`, the driver can combine the rows.
-- **UPDATE** writes by id. When the id is unique and every unique index includes it, the mapper batches
-  `INSERT ... ON DUPLICATE KEY UPDATE`. With other unique keys, MySQL 8.0.19 or later can join the table with
+- **UPDATE** writes by id. Grouped types update only mutable columns. For other types the mapper batches
+  `INSERT ... ON DUPLICATE KEY UPDATE` when the id is unique and every unique index includes it.
+  For grouped types and tables with other unique keys, MySQL 8.0.19 or later can join the table with
   [VALUES ROW](https://dev.mysql.com/doc/refman/8.0/en/values.html) by id for batches of eight or more integer or
   long ids. Each statement updates up to 100 rows. For other cases and when the indexes cannot be read, the mapper
   batches `UPDATE ... WHERE id = ?`. When counts are uncertain, the mapper checks ids in batches and inserts missing
   rows in the same transaction. A unique value owned by another id causes a conflict.
 - **DELETE** uses one id or a batch of `IN` statements of up to 100 ids each.
-- The mapper normally reads index metadata once per table at startup. Rebuild the mapper after changing them. If an existing group index supports
-  lookup but the group and map key columns lack a unique constraint, the mapper logs a warning and leaves
-  the application's indexes in place.
+- The mapper normally reads index metadata once per table at startup. Rebuild it after changing the indexes.
 - **What is tried again.** Transient failures include a lost or refused connection, a timeout, a deadlock (1213),
   a lock wait (1205), a read-only server (errors
   1290, 1792, 1836), the disk or a table full (1021, 1114), out of memory or resources (1037, 1038, 1041), the user's
@@ -195,7 +198,7 @@ public class ItemLog {
 
 ## Logging
 
-`cn.managame.data.mysql`, through `System.Logger`: INFO for each table, column and unique key the entity mapper created,
+`cn.managame.data.mysql`, through `System.Logger`: INFO for each table, column and group index the entity mapper created,
 and for each log partition table created. WARNING for a JDBC URL without `rewriteBatchedStatements=true`, and, from a
 mapper told to create nothing, for a grouped type's table without an index on its group columns. Rounds and failures
 are logged by managame-data's `cn.managame.data`.
@@ -215,7 +218,7 @@ batch ends, a bad row dropped and the others written,
 immediate retries after connection failures, final failure reporting, no replay after an uncertain commit,
 an updated row no longer stored written again, mappings refused at build, a table created for an entity
 that has none, the columns of fields added since with the constructor's values in the rows stored before, a grouped
-type's unique key created and an index the table has on its group left as it is, nothing created by a mapper told to
+type's non-unique index created and an index the table has on its group left as it is, nothing created by a mapper told to
 leave the tables alone, a field kept by a codec of the application's, a column created as its annotation says, and
 logs in day partitions cut in the partition zone, in one batch. `MysqlIntegrationTest` runs against a real MySQL when given a database that can be
 thrown away:

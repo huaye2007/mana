@@ -37,10 +37,12 @@ public class Player {
 
 ## 自动建索引
 
-集合和字段 MongoDB 自己会建；它不会建的，是每次加载一个组都要用到的索引。构建 GameData 时，Mapper 会为分组类型在
-`@GroupKey` 和 `@MapKey` 字段上建一个唯一索引（集合上已经有以组键字段开头的索引时不建），并记一条 INFO（logger 是
-`cn.managame.data.mongo`）。自己管理索引的应用，用 `createMissing(false)` 构建 Mapper：这时什么都不建，集合在组键字段上
-没有索引时记一条 WARNING。已有普通组键索引但缺少完整复合唯一约束时也会告警。
+构建 GameData 时，Mapper 只在 `@GroupKey` 字段上按注解指定的顺序建普通索引，用于按组加载。
+如果已有索引以全部组键字段开头，Mapper 会直接复用。部分索引和稀疏索引无法覆盖所有组，不计入判断。
+建索引时 `cn.managame.data.mongo` 记录 INFO。设置 `createMissing(false)` 后，缺少可用索引时只记录 WARNING。
+
+`@MapKey` 作为每组内存 Map 的键，用于组内查找。Mapper 保存字段值，不为它建索引或检查唯一性。
+旧版本创建的复合唯一索引仍然生效。如需取消该约束，请在迁移时先建普通组键索引，再删除旧唯一索引。
 
 ```java
 MongoEntityMapper mapper = MongoEntityMapper.builder(database).createMissing(false).build();
@@ -62,16 +64,16 @@ Repository 用它）读出全部文档。
 | UPDATE | 替换这个 `_id` 的文档；匹配到的文档数少于这批的条数时失败 |
 | DELETE | 按这批的 id `deleteMany` |
 
-如果同组物品需要在唯一索引下互换槽位，请使用副本集或分片集群并启用事务。传入创建该 database 的同一个客户端，
-在 GameData 关闭后再关闭客户端。
+使用默认的组键索引时，同组物品互换槽位无需事务，单机部署也支持。此时只保证单个文档写入的原子性。
+如果应用在组键和槽位上另建了唯一索引，换位可能遇到唯一键冲突。此时可在副本集或分片集群上启用事务。
+传入创建该 database 的同一个客户端，在 GameData 关闭后再关闭客户端。
 
 ```java
 MongoEntityMapper mapper = MongoEntityMapper.builder(database).transactions(client).build();
 ```
 
 启用后，只有 `DELETE_INSERT` 批次中至少两条记录属于同一组时，才在编码后用一个事务删除旧文档并插入新文档。
-每组仅替换一条记录的批次、普通插入、更新和删除都使用批量操作。单机部署不支持这种换位。未启用事务时，换位遇到唯一键冲突会失败，
-Mapper 不会单独提交删除操作。
+每组仅替换一条记录的批次、普通插入、更新和删除都使用批量操作。换位时 Mapper 不会单独提交删除操作。
 
 写确认错误、驱动标记的可重试写入或临时事务错误会触发一次整批重试。
 遇到 `UnknownTransactionCommitResult` 时，只在原会话中重试一次提交。
@@ -89,4 +91,4 @@ mvn -o clean install "-DargLine=-Djdk.net.unixdomain.tmpdir=D:\tmp"
 先安装 managame-common 和 managame-data。测试在不需要服务器的情况下覆盖各种字段的编码和解码、保留初始化时的集合类、存成另一种类型的值按驱动的方式读出、应用为驱动已有 codec 的类注册的
 codec 会被用到，以及拒绝
 没有 `@Collection` 的类。提供地址时（`MANAGAME_DATA_MONGO_URI=mongodb://127.0.0.1:27017`），`MongoIntegrationTest` 会在真实
-MongoDB 上运行，使用自己新建的库并在结束后删除；它还覆盖分组类型的唯一索引只建一次，以及被告知不建的 Mapper 不建索引。
+MongoDB 上运行，使用自己新建的库并在结束后删除；它还覆盖组键索引的创建、无事务换位，以及应用自建唯一索引下的事务换位。

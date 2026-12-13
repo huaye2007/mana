@@ -165,7 +165,7 @@ class MysqlIntegrationTest {
 
     static final class MadeItems extends GroupRepository<Integer, MadeItem> {}
 
-    /** What the mapper creates, on MySQL itself: columns added to a table, a table with its unique key, and nothing twice. */
+    /** What the mapper creates, on MySQL itself: columns added to a table, a table with its group index, and nothing twice. */
     @Test
     void createsWhatTheTablesLack() throws SQLException {
         MysqlDataSource source = scratchDatabase();
@@ -187,10 +187,14 @@ class MysqlIntegrationTest {
                 items.evict(GroupKeys.of(100L));
                 assertEquals(2, items.getGroup(GroupKeys.of(100L)).size());
             }
-            assertThrows(SQLException.class, () -> execute(source, "INSERT INTO managame_it_made_item VALUES (3, 100, 0)"), "the unique key");
+            execute(source, "INSERT INTO managame_it_made_item (uid, player_id, slot) VALUES (3, 100, 0)");
             GameData.builder().errorHandler(new Fixtures.ReportedFailures())
                     .repositories(new MysqlEntityMapper(source, new Fixtures.Json()), List.of(Mades.class, MadeItems.class)).build().close();
-            assertEquals(2L, count(source, "SELECT COUNT(*) FROM managame_it_made_item"), "built again over what is there");
+            assertEquals(3L, count(source, "SELECT COUNT(*) FROM managame_it_made_item"), "built again over what is there");
+            String indexes = "SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE()"
+                    + " AND table_name = 'managame_it_made_item' AND index_name <> 'PRIMARY'";
+            assertEquals(1, count(source, indexes));
+            assertEquals(1, count(source, indexes + " AND column_name = 'player_id' AND non_unique = 1"));
         } finally {
             for (String table : List.of("managame_it_made", "managame_it_made_item")) execute(source, "DROP TABLE IF EXISTS " + table);
         }
@@ -248,8 +252,6 @@ class MysqlIntegrationTest {
     @Test
     void updatesLargeAdjacentIdsAcrossBatchesAndRestoresOnlyMissingRows() throws SQLException {
         MysqlDataSource source = scratchDatabase();
-        execute(source, "CREATE TABLE managame_it_item (uid BIGINT PRIMARY KEY, player_id BIGINT NOT NULL, slot INT NOT NULL,"
-                + " amount INT NOT NULL, UNIQUE KEY (player_id, slot))");
         long base = 1L << 58;
         try (GameData data = GameData.builder().repositories(new MysqlEntityMapper(source), List.of(Items.class))
                 .errorHandler(new Fixtures.ReportedFailures()).flushInterval(Duration.ofMinutes(1)).build()) {

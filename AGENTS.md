@@ -225,9 +225,10 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   copy and entity collections must be thread-safe. The caches are plain Caffeine, `Caffeine.newBuilder()
   .expireAfterAccess(cacheExpire)` with no further tuning or wrapper: it loads a key once however many threads ask.
   What reads return is handed over as is, without unmodifiable wrappers: it is for reading. Game data has only these two
-  shapes plus logs. The entity mappers create what a table lacks while GameData is built, by default: MySQL the table,
-  the columns of fields added since and a grouped type's unique key on its group and map key columns, MongoDB that
-  unique index. They never drop or change anything, and `createMissing(false)` leaves it all to the application. Log
+  shapes plus logs. At build time MySQL creates missing tables and columns by default. Both MySQL and MongoDB
+  create a non-unique index on the `@GroupKey` fields alone unless an existing index starts with all those fields.
+  `@MapKey` is the in-memory lookup key. Only GroupRepository checks for duplicates within a group. The mappers
+  never drop or change existing indexes, and `createMissing(false)` leaves schema management to the application. Log
   tables stay the application's, but for MySQL log partitions created `LIKE` their base table. A MySQL column is the
   type of its field (a field kept as JSON is MEDIUMTEXT), `@Column` naming a type or a DEFAULT for one field, and a NULL
   column leaves the field as the constructor made it. A field is kept otherwise by a `ColumnCodec` that the mapper's

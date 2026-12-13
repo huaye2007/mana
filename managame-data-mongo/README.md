@@ -42,12 +42,14 @@ public class Player {
 
 ## The index created for you
 
-MongoDB makes collections and fields by itself; what it does not make is the index every load of a group searches by.
-While GameData is built, the mapper creates, for a grouped type, a unique index on its `@GroupKey` and `@MapKey` fields,
-unless an index of the collection already starts with the group fields, and logs it at INFO (logger
-`cn.managame.data.mongo`). An application that keeps its indexes itself builds the mapper with `createMissing(false)`:
-nothing is created then, and a collection without an index on its group fields is warned of. An ordinary group
-index without the full compound unique constraint also triggers a warning.
+While GameData is built, the mapper creates a non-unique index on the `@GroupKey` fields alone, in annotation order.
+An existing index starting with all group fields can serve the same lookup. Partial and sparse indexes do not
+cover every group. The mapper logs index creation at INFO under `cn.managame.data.mongo`. With
+`createMissing(false)` it only warns if no suitable index exists.
+
+`@MapKey` identifies an entry in the group's in-memory map. The mapper stores the field without creating an index
+or enforcing uniqueness for it. A compound unique index created by an earlier version remains in effect. To retire
+that constraint, create a plain group index and remove the old unique index during a schema migration.
 
 ```java
 MongoEntityMapper mapper = MongoEntityMapper.builder(database).createMissing(false).build();
@@ -70,17 +72,18 @@ Replacement writes include only mapped fields. An older writer can erase fields 
 | UPDATE | replace the document with this `_id`; fails when fewer documents matched than the batch has |
 | DELETE | `deleteMany` of the batch's ids |
 
-When documents in the same group can trade slots under a unique index, enable transactions on a replica set
-or sharded cluster. Use the client that supplied the database and keep it open until GameData closes.
+With the default group index, items can swap slots without transactions, including on a standalone server.
+These writes are atomic per document. If an application enforces a unique index on the group and slot, a swap
+can conflict. For that case, enable transactions on a replica set or sharded cluster. Use the client that
+supplied the database and keep it open until GameData closes.
 
 ```java
 MongoEntityMapper mapper = MongoEntityMapper.builder(database).transactions(client).build();
 ```
 
-When a `DELETE_INSERT` batch contains at least two rows from the same group, the mapper encodes the documents,
-deletes their ids and inserts the replacements in one transaction. Batches with one replacement per group and
-ordinary inserts, updates and deletes use bulk writes. A standalone server cannot support this swap. Without transactions a conflicting
-swap fails at the unique index. The mapper never performs a separate committed delete for it.
+With this option, a `DELETE_INSERT` batch containing at least two rows from the same group runs in one
+transaction. The mapper encodes the documents first, then deletes their ids and inserts the replacements.
+Batches with one replacement per group and ordinary inserts, updates and deletes use bulk writes.
 
 Write concern errors, retryable writes and transient transaction errors allow one immediate batch retry.
 For `UnknownTransactionCommitResult`, the mapper retries only the commit once on the same session. If that
@@ -100,5 +103,5 @@ Install managame-common and managame-data first. The tests cover encoding and de
 server, initialized collections kept, a value stored as another type read as the driver reads it, a codec the
 application registered for a class the driver has one for being asked, and a class without `@Collection` refused.
 `MongoIntegrationTest` runs against a real MongoDB when given its address
-(`MANAGAME_DATA_MONGO_URI=mongodb://127.0.0.1:27017`), in a database of its own that it drops; it also covers the unique
-index of a grouped type created once, and none created by a mapper told not to.
+(`MANAGAME_DATA_MONGO_URI=mongodb://127.0.0.1:27017`), in a database of its own that it drops; it covers group
+index creation, swaps without transactions and transactions under an application-defined unique index.
