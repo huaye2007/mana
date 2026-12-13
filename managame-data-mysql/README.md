@@ -119,14 +119,16 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
 ## Reading entities
 
 The mapper prepares SQL once per table. `load` and `loadGroup` each use one SELECT. `loadAll` reads up to
-100 ids per SELECT on one connection, repeating the last id to fill the final statement. `loadTable` reads
-a preloaded table with one SELECT.
+100 ids per SELECT on one connection, repeating the last id to fill the final statement. Batch reads, deletes,
+existence checks and joined updates reuse two SQL widths. Batches of up to 32 rows use the shorter statement,
+larger batches use up to 100 rows per statement. `loadTable` reads a preloaded table with one SELECT.
 
 ## Writing entities
 
 - **Each batch runs in one transaction.** A rejected statement rolls back before the writer tries smaller batches.
-  Losing the commit acknowledgement can leave the outcome uncertain. A retryable insert is replayed as a replacement,
-  while a duplicate key rejection alone never turns an insert into a replacement. In a replacement batch all deletes
+  Each retry preserves the original operation, including INSERT. If the commit result is unknown, the writer
+  reports each entry with `UnknownWriteResultException` without replaying the batch. A connection close failure
+  after an acknowledged commit does not repeat the write. In a replacement batch all deletes
   precede all inserts in one transaction. Items of a group that trade slots under a unique `(player_id, slot)` stay together.
 - **INSERT** uses a JDBC batch. With `rewriteBatchedStatements=true`, the driver can combine the rows.
 - **UPDATE** writes by id. When the id is unique and every unique index includes it, the mapper batches
@@ -136,16 +138,16 @@ a preloaded table with one SELECT.
   batches `UPDATE ... WHERE id = ?`. When counts are uncertain, the mapper checks ids in batches and inserts missing
   rows in the same transaction. A unique value owned by another id causes a conflict.
 - **DELETE** uses one id or a batch of `IN` statements of up to 100 ids each.
-- Indexes are checked at startup. Rebuild the mapper after changing them. If an existing group index supports
+- The mapper normally reads index metadata once per table at startup. Rebuild the mapper after changing them. If an existing group index supports
   lookup but the group and map key columns lack a unique constraint, the mapper logs a warning and leaves
   the application's indexes in place.
-- **What is tried again.** A lost or refused connection, a timeout, a deadlock (1213) or lock wait (1205), and
-  what MySQL cannot do now, which says nothing about the rows: read-only, as a primary is once another took over (errors
+- **What is tried again.** Transient failures include a lost or refused connection, a timeout, a deadlock (1213),
+  a lock wait (1205), a read-only server (errors
   1290, 1792, 1836), the disk or a table full (1021, 1114), out of memory or resources (1037, 1038, 1041), the user's
-  connections or resources used up (1203, 1226) and a statement killed (1317). Such a batch waits whole for the next
-  round. Any other failure has the batch written again one row at a time: when some rows are written, those that still
-  fail go to the `DataErrorHandler`; when none is, as when the server answers every write with an error not listed
-  here, all wait for the next round. `MysqlLogWriter` does the same.
+  connections or resources used up (1203, 1226) and a statement killed (1317). Retry the batch once immediately
+  for these failures before commit or a definite rollback. A rejected batch is split into individual writes with
+  each group's replacements kept together. Final failures go to `DataErrorHandler` in the same round.
+  `MysqlLogWriter` uses the same rules, including the protection against duplicate logs after a lost commit reply.
 - Keep the pool larger than GameData's `writeThreads` plus the loads that run at once.
 
 ## Driver settings
@@ -210,9 +212,8 @@ through GameData, covering rows with JSON columns, loading JSON into the initial
 than one SELECT names, updates of many rows
 in one batch, groups and a unique slot reused through deletes first, items that trade unique slots written wherever a
 batch ends, a bad row dropped and the others written,
-changes kept while the database refuses connections, every row kept when the server refuses them all for a reason the
-mapper does not know, an insert whose commit was not acknowledged written again without
-a duplicate, an updated row no longer stored written again, mappings refused at build, a table created for an entity
+immediate retries after connection failures, final failure reporting, no replay after an uncertain commit,
+an updated row no longer stored written again, mappings refused at build, a table created for an entity
 that has none, the columns of fields added since with the constructor's values in the rows stored before, a grouped
 type's unique key created and an index the table has on its group left as it is, nothing created by a mapper told to
 leave the tables alone, a field kept by a codec of the application's, a column created as its annotation says, and

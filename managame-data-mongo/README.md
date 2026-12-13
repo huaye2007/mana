@@ -61,7 +61,7 @@ MongoEntityMapper mapper = MongoEntityMapper.builder(database).createMissing(fal
 ## Writing
 
 An ordered bulk may stop after committing some documents. Each write is idempotent by id, so a data error can
-be isolated by replaying individual writes. An uncertain result leaves the batch for the next round.
+be isolated by replaying individual writes. An idempotent batch can be retried immediately.
 Replacement writes include only mapped fields. An older writer can erase fields introduced by a newer version.
 
 | Operation | Written as |
@@ -82,13 +82,13 @@ deletes their ids and inserts the replacements in one transaction. Batches with 
 ordinary inserts, updates and deletes use bulk writes. A standalone server cannot support this swap. Without transactions a conflicting
 swap fails at the unique index. The mapper never performs a separate committed delete for it.
 
-The mapper keeps a batch for retry on write concern errors or driver labels for retryable writes, transient
-transaction errors and unknown commit results.
+Write concern errors, retryable writes and transient transaction errors allow one immediate batch retry.
+For `UnknownTransactionCommitResult`, the mapper retries only the commit once on the same session. If that
+fails, it reports `UnknownWriteResultException` without replaying the transaction.
 
-An insert therefore also replaces a document another writer stored with the same `_id`; the application assigns ids
-uniquely. A failed UPDATE batch is written again one document at a time: the others are written, and the missing
-document goes to the DataErrorHandler. An update that fails alone in its batch waits for the next round, as managame-data
-gives a row up only when others of its batch are written.
+The application assigns unique ids. Inserting with an existing `_id` replaces that document.
+An UPDATE batch with missing documents is retried one document at a time. Each missing document goes to
+`DataErrorHandler`, even if it was the only document in the batch.
 
 ## Build and test
 

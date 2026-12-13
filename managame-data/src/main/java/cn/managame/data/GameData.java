@@ -48,7 +48,7 @@ import java.util.function.IntSupplier;
  *
  * <p>Every {@code flushInterval} one thread starts a round that writes the entity changes made since the last one,
  * rows changed several times written once, in batches of {@code batchSize}, each entity type on one of
- * {@code writeThreads} threads. A crash loses at most about one interval of changes. Each repository keeps its entities
+ * {@code writeThreads} threads. A crash loses changes still waiting in memory. Each repository keeps its entities
  * or groups in a Caffeine cache, which drops those unused for {@code cacheExpire}; the same thread cleans the caches up
  * every round. Logs are written apart, in rounds of their own on a thread of their own, one log type after another, so
  * a log destination that is slow or cannot be reached never delays or fails the writing of entities.
@@ -70,7 +70,7 @@ public final class GameData implements AutoCloseable {
     /** Write the entities' changes and the logs, each in rounds of its own, on threads of its own. */
     private final ChangeWriter writer, logWriter;
     private final ScheduledThreadPoolExecutor scheduler, logScheduler;
-    private final long flushIntervalNanos, shutdownTimeoutNanos;
+    private final long shutdownTimeoutNanos;
     private volatile boolean closed;
 
     private GameData(Builder builder, Map<Class<?>, Object> repositories, ChangeWriter writer, ChangeWriter logWriter) {
@@ -95,7 +95,7 @@ public final class GameData implements AutoCloseable {
         }
         this.writer = writer;
         this.logWriter = logWriter;
-        flushIntervalNanos = builder.flushInterval.toNanos();
+        long flushIntervalNanos = builder.flushInterval.toNanos();
         shutdownTimeoutNanos = builder.shutdownTimeout.toNanos();
         scheduler = new ScheduledThreadPoolExecutor(1, Thread.ofPlatform().name("game-data").factory());
         scheduler.scheduleWithFixedDelay(this::writeAndCleanUp, flushIntervalNanos, flushIntervalNanos, TimeUnit.NANOSECONDS);
@@ -116,31 +116,25 @@ public final class GameData implements AutoCloseable {
     }
 
     /**
-     * Writes every entity change made before the call, now, waiting for entities only.
-     * Throws {@link DataException} ({@code DATA_SAVE_FAILED}) if any changes waited for a later round or
-     * were given to the DataErrorHandler.
+     * Writes the waiting entity changes now, including one immediate retry for transient failures.
+     * Throws {@link DataException} ({@code DATA_SAVE_FAILED}) if this round gave up any changes.
      */
     public void flush() {
         if (closed) throw new IllegalStateException("GameData is closed");
-        ChangeWriter.Round round = writer.writeAll();
-        int dropped = round.dropped(), unwritten = round.unwritten();
-        if (dropped > 0 || unwritten > 0)
-            throw new DataException(DATA_SAVE_FAILED, "flush left " + unwritten + " changes for the next round after failures and dropped "
-                    + dropped + ", which went to the DataErrorHandler", null);
+        int dropped = writer.writeAll().dropped();
+        if (dropped > 0)
+            throw new DataException(DATA_SAVE_FAILED, "flush handed " + dropped + " changes to the DataErrorHandler", null);
     }
 
     /**
-     * Writes every log inserted before the call, now, on this thread, and returns when they are written. Throws
-     * {@link DataException} ({@code DATA_LOG_SAVE_FAILED}) if any logs waited for a later round or
-     * were given to the DataErrorHandler.
+     * Writes the waiting logs on this thread, including one immediate retry for transient failures.
+     * Throws {@link DataException} ({@code DATA_LOG_SAVE_FAILED}) if this round gave up any logs.
      */
     public void flushLogs() {
         if (closed) throw new IllegalStateException("GameData is closed");
-        ChangeWriter.Round round = logWriter.writeAll();
-        int dropped = round.dropped(), unwritten = round.unwritten();
-        if (dropped > 0 || unwritten > 0)
-            throw new DataException(DATA_LOG_SAVE_FAILED, "flushLogs left " + unwritten + " logs for the next round after failures and dropped "
-                    + dropped + ", which went to the DataErrorHandler", null);
+        int dropped = logWriter.writeAll().dropped();
+        if (dropped > 0)
+            throw new DataException(DATA_LOG_SAVE_FAILED, "flushLogs handed " + dropped + " logs to the DataErrorHandler", null);
     }
 
     /**
@@ -159,8 +153,8 @@ public final class GameData implements AutoCloseable {
     }
 
     /**
-     * Refuses further changes and logs, then writes what is waiting, trying again every flush interval for up to
-     * {@code shutdownTimeout} while writes fail. Entities and logs write at once, on threads of their own, so neither takes
+     * Refuses further changes and logs, then writes what is waiting, starting no new writes after
+     * {@code shutdownTimeout}. Entities and logs write at once, on threads of their own, so neither takes
      * the other's time. Remaining entries go to the DataErrorHandler. If any were given up during close, close throws
      * {@link DataException} ({@code DATA_SAVE_FAILED}). Reads keep working, and {@link #stats()} too; what was reported
      * to the builder's Metrics is removed from it.
@@ -198,31 +192,15 @@ public final class GameData implements AutoCloseable {
         if (logs.state() == Future.State.FAILED)
             throw new DataException(DATA_SAVE_FAILED, "writing logs at close failed", logs.exceptionNow());
         if (notWritten > 0)
-            throw new DataException(DATA_SAVE_FAILED, notWritten + " changes and logs were not written before close; each went to the DataErrorHandler", null);
+            throw new DataException(DATA_SAVE_FAILED, notWritten + " changes and logs went to the DataErrorHandler during close", null);
         LOG.log(System.Logger.Level.INFO, "Game data closed");
     }
 
-    /**
-     * Writes what {@code writer} has waiting, trying again every flush interval until {@code deadline} while writes fail,
-     * then hands what is left to the DataErrorHandler and stops the writer; returns how many it handed over.
-     */
-    private int finish(ChangeWriter writer, long deadline) {
-        boolean interrupted = false;
-        int notWritten = 0;
-        while (!interrupted && !writer.isEmpty() && System.nanoTime() < deadline) {
-            ChangeWriter.Round round = writer.writeAllBefore(deadline);
-            notWritten += round.dropped();
-            if (round.unwritten() == 0) continue;
-            try {
-                TimeUnit.NANOSECONDS.sleep(Math.min(flushIntervalNanos, deadline - System.nanoTime()));
-            } catch (InterruptedException e) {
-                interrupted = true;
-            }
-        }
-        notWritten += writer.dropAll(new IllegalStateException("GameData closed before this was written"));
+    private static int finish(ChangeWriter writer, long deadline) {
+        int dropped = System.nanoTime() - deadline < 0 ? writer.writeAllBefore(deadline).dropped() : 0;
+        dropped += writer.dropAll(new IllegalStateException("GameData closed before this was written"));
         writer.shutdown();
-        if (interrupted) Thread.currentThread().interrupt();
-        return notWritten;
+        return dropped;
     }
 
     /** Runs every flush interval on the scheduler's thread. */
@@ -306,7 +284,7 @@ public final class GameData implements AutoCloseable {
             return this;
         }
 
-        /** How long close keeps trying to write; 30 seconds by default. */
+        /** How long close may start new writes. Defaults to 30 seconds. */
         public Builder shutdownTimeout(Duration timeout) {
             Objects.requireNonNull(timeout, "shutdownTimeout");
             if (timeout.isNegative()) throw new IllegalArgumentException("shutdownTimeout must not be negative");

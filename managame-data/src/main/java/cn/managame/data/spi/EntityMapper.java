@@ -50,23 +50,16 @@ public interface EntityMapper {
     List<Object> loadGroup(EntityType type, GroupKeys key) throws Exception;
 
     /**
-     * Writes one batch of changes with the same operation. An UPDATE of an entity whose row is missing may write the row
-     * again, as MySQL's mapper does, or fail, as MongoDB's does. Writing a batch again after it failed must do no harm,
-     * because a batch that failed is written again, whole in the next round or one row at a time in this one: write a
-     * batch in one transaction, or write every entity idempotently.
+     * Writes one batch of changes with the same operation. An UPDATE of a missing row may recreate it or fail.
+     * Use a transaction or idempotent writes. Throw {@link UnknownWriteResultException} if an unconfirmed write
+     * cannot safely be replayed.
      */
     void write(EntityType type, DataOperation operation, List<? extends Change> batch) throws Exception;
 
     /**
-     * Whether a failure of {@link #write} says the database cannot be written now, so that the batch waits whole for the
-     * next round, and after two such failures in a row nothing more is written here in this round. The default checks
-     * common JDBC, network and timeout exceptions, and concurrent modification while reading a collection.
-     * Recognize the database's own transient errors and uncertain commits here. A retryable INSERT may have
-     * succeeded and will be written as DELETE_INSERT on retry.
-     *
-     * <p>Other failures split the batch into individual rows, keeping a group's replacements together. A rejected
-     * insert stays an insert. If no part succeeds, the batch waits. Otherwise rejected rows go to the
-     * DataErrorHandler unless a pending delete or replacement may still hold their keys.
+     * Whether to retry the same batch and operation once immediately. The default recognizes JDBC, network and
+     * timeout failures and concurrent modification. Rejected batches are tried one row at a time, keeping a
+     * group's replacements together. Final failures go to the DataErrorHandler.
      */
     default boolean isRetryable(Throwable failure) { return RetryableFailures.isRetryable(failure); }
 }

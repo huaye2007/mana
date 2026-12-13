@@ -12,6 +12,7 @@ import cn.managame.data.Fixtures.ReportedFailures;
 import cn.managame.data.spi.Change;
 import cn.managame.data.spi.DelegatingEntityMapper;
 import cn.managame.data.spi.EntityType;
+import cn.managame.data.spi.UnknownWriteResultException;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -60,29 +61,72 @@ class FailureTest {
     }
 
     @Test
-    void keepsChangesWhileTheDatabaseCannotBeReached() {
-        Player player = new Player(1, "ann");
-        players.insert(player);
+    void retriesAConnectionFailureOnceThenReportsTheWholeBatch() {
+        players.insert(new Player(1, "ann"));
+        players.insert(new Player(2, "bob"));
         database.unreachable = true;
         assertThrows(DataException.class, data::flush);
-        player.level = 2;
-        players.update(player);
-        assertThrows(DataException.class, data::flush);
+        assertEquals(2, database.writes.get());
+        assertEquals(2, reported.all().size());
+        assertEquals(0, data.stats().entities().getFirst().waiting());
         database.unreachable = false;
+        players.insert(new Player(3, "cid"));
         data.flush();
-        assertEquals(2, database.rows(Player.class).getFirst().get("level"));
-        assertEquals(List.of(), reported.all());
+        assertEquals(List.of("cid"), names());
     }
 
     @Test
-    void writesAgainAnInsertWhoseAcknowledgementWasLost() {
+    void anUnconfirmedInsertIsNeitherSplitNorReplaced() {
         players.insert(new Player(1, "ann"));
-        database.failAfterNextWrite = true;   // the row is stored, but the write sees the connection fail
+        players.insert(new Player(2, "bob"));
+        database.failAfterNextWrite = true;
         assertThrows(DataException.class, data::flush);
-        assertEquals(1, database.rows(Player.class).size());
-        data.flush();   // written again as DELETE_INSERT, so the stored row is no duplicate
-        assertEquals(List.of("ann"), names());
-        assertEquals(List.of(), reported.all());
+        data.flush();
+        assertEquals(1, database.writes.get());
+        assertEquals(List.of("ann", "bob"), names());
+        assertEquals(2, reported.all().size());
+        assertInstanceOf(UnknownWriteResultException.class, reported.all().getFirst().cause());
+    }
+
+    @Test
+    void changesDuringARejectedInsertCannotReplaceOrDeleteAnExistingRow() throws Exception {
+        database.put(Player.class, new Player(1, "ann"));
+        database.put(Player.class, new Player(2, "bob"));
+        changePlayersDuringFailedInsert();
+        assertEquals(1, data.stats().entities().getFirst().waiting());
+        assertThrows(DataException.class, data::flush);
+        assertEquals(List.of("ann", "bob"), names());
+        assertEquals(List.of(DataOperation.INSERT, DataOperation.INSERT, DataOperation.INSERT),
+                reported.all().stream().map(DataFailure::operation).toList());
+    }
+
+    @Test
+    void changesDuringAnUnconfirmedInsertAreStillWritten() throws Exception {
+        database.failAfterNextWrite = true;
+        changePlayersDuringFailedInsert();
+        assertEquals(2, reported.all().size());
+        assertEquals(2, data.stats().entities().getFirst().waiting());
+        data.flush();
+        assertEquals(List.of("changed"), names());
+    }
+
+    private void changePlayersDuringFailedInsert() throws Exception {
+        Player first = new Player(1, "other");
+        players.insert(first);
+        players.insert(new Player(2, "other"));
+        database.writeGate = new CountDownLatch(1);
+        try (ExecutorService thread = Executors.newSingleThreadExecutor()) {
+            Future<?> flush = thread.submit(() -> assertThrows(DataException.class, data::flush));
+            try {
+                while (database.writes.get() == 0) Thread.onSpinWait();
+                first.name = "changed";
+                players.update(first);
+                players.delete(2L);
+            } finally {
+                database.writeGate.countDown();
+            }
+            flush.get();
+        }
     }
 
     @Test
@@ -125,38 +169,32 @@ class FailureTest {
     }
 
     @Test
-    void keepsEveryRowOfABatchOfWhichNoneCanBeWritten() {
+    void reportsEveryRejectedRowEvenWhenNoneSucceeded() {
         players.insert(new Player(1, "ann"));
         players.insert(new Player(2, "bob"));
-        database.readOnly = true;   // an error no mapper knows: nothing says whether the rows or the database fail
+        database.readOnly = true;
         assertThrows(DataException.class, data::flush);
-        assertThrows(DataException.class, data::flush);
-        assertEquals(List.of(), reported.all(), "no row of the batch was written, so none is given up");
-        assertEquals(2, data.stats().entities().getFirst().waiting());
+        assertEquals(3, database.writes.get());
+        assertEquals(2, reported.all().size());
+        assertEquals(0, data.stats().entities().getFirst().waiting());
         database.readOnly = false;
         data.flush();
-        assertEquals(List.of("ann", "bob"), names());
-        assertEquals(List.of(), reported.all());
+        assertEquals(List.of(), names());
     }
 
     @Test
-    void keepsARowThatFailsAloneUntilAnotherOfItsBatchIsWritten() {
+    void reportsASingleRejectedRowWithoutWaitingForAnotherBatch() {
         database.put(Player.class, new Player(1, "ann"));
-        database.put(Player.class, new Player(2, "bob"));
         database.badRows = entity -> ((Player) entity).name.length() > 8;
         Player longName = players.get(1L);
         longName.name = "a name longer than eight";
         players.update(longName);
         assertThrows(DataException.class, data::flush);
-        assertEquals(List.of(), reported.all(), "alone in its batch, its failure may as well be the database's");
-        assertEquals(1, data.stats().entities().getFirst().waiting());
-
-        players.update(2L, player -> player.level = 2);
-        assertThrows(DataException.class, data::flush);
-        assertEquals(1, reported.all().size(), "the other row was written, so the database works and the row is refused for what it is");
+        assertEquals(1, database.writes.get());
+        assertEquals(1, reported.all().size());
         assertSame(longName, reported.all().getFirst().value());
         assertEquals(0, data.stats().entities().getFirst().waiting());
-        assertEquals(List.of("ann", "bob"), names());
+        assertEquals(List.of("ann"), names());
     }
 
     @Test
@@ -194,6 +232,18 @@ class FailureTest {
         data.flush();
         assertEquals(List.of(), names());
         assertEquals(List.of(), reported.all());
+    }
+
+    @Test
+    void closeRetriesOnceAndReportsTheLastError() {
+        GameData other = GameData.builder().repositories(database, List.of(Players.class)).errorHandler(reported)
+                .flushInterval(Duration.ofHours(1)).build();
+        other.repository(Players.class).insert(new Player(1, "ann"));
+        database.unreachable = true;
+        assertThrows(DataException.class, other::close);
+        assertEquals(2, database.writes.get());
+        assertEquals(1, reported.all().size());
+        assertInstanceOf(java.net.ConnectException.class, reported.all().getFirst().cause());
     }
 
     @Test

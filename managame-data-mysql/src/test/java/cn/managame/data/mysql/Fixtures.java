@@ -20,6 +20,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.lang.reflect.Type;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLRecoverableException;
@@ -149,7 +150,9 @@ final class Fixtures {
      */
     static final class Database implements DataSource {
         private final JdbcDataSource h2;
-        volatile boolean refuseConnections;
+        final AtomicInteger indexReads = new AtomicInteger();
+        volatile boolean refuseNextConnection;
+        volatile boolean failAfterNextClose;
         volatile boolean failAfterNextCommit;
         volatile boolean refuseRollback;
         /** A MySQL error code every write fails with, as a server that cannot write now answers; 0 for none. */
@@ -184,9 +187,29 @@ final class Fixtures {
         }
 
         @Override public Connection getConnection() throws SQLException {
-            if (refuseConnections) throw new SQLTransientConnectionException("the database refuses connections");
+            if (refuseNextConnection) {
+                refuseNextConnection = false;
+                throw new SQLTransientConnectionException("the database refuses connections");
+            }
             Connection connection = h2.getConnection();
             InvocationHandler handler = (proxy, method, arguments) -> {
+                if (method.getName().equals("getMetaData")) {
+                    DatabaseMetaData metadata = connection.getMetaData();
+                    return Proxy.newProxyInstance(DatabaseMetaData.class.getClassLoader(), new Class<?>[] {DatabaseMetaData.class},
+                            (p, m, a) -> {
+                                if (m.getName().equals("getIndexInfo")) indexReads.incrementAndGet();
+                                try {
+                                    return m.invoke(metadata, a);
+                                } catch (InvocationTargetException e) {
+                                    throw e.getCause();
+                                }
+                            });
+                }
+                if (method.getName().equals("close") && failAfterNextClose) {
+                    connection.close();
+                    failAfterNextClose = false;
+                    throw new SQLRecoverableException("lost connection during close");
+                }
                 if (method.getName().equals("rollback") && refuseRollback) throw new SQLException("rollback refused");
                 if (method.getName().equals("commit") && failAfterNextCommit) {
                     failAfterNextCommit = false;

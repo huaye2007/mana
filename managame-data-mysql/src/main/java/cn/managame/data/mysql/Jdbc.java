@@ -1,11 +1,13 @@
 package cn.managame.data.mysql;
 
-import cn.managame.data.internal.WriteFailures;
 import cn.managame.data.spi.EntityField;
 import cn.managame.data.spi.EntityType;
+import cn.managame.data.spi.RetryableFailures;
+import cn.managame.data.spi.UnknownWriteResultException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.sql.SQLTransactionRollbackException;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -29,7 +31,7 @@ final class Jdbc {
 
     /** Includes lock wait (1205) and deadlock (1213) even when the driver gives no SQL state. */
     static boolean isRetryable(Throwable failure) {
-        return WriteFailures.isRetryable(failure, cause ->
+        return RetryableFailures.isRetryable(failure, cause ->
                 cause instanceof SQLException sql && SERVER_CANNOT_NOW.contains(sql.getErrorCode()));
     }
 
@@ -39,12 +41,14 @@ final class Jdbc {
 
     /** Runs {@code work} in one transaction, rolled back when it fails. */
     static void inTransaction(DataSource dataSource, SqlWork work) throws SQLException {
+        boolean committed = false;
         try (Connection connection = dataSource.getConnection()) {
             boolean autoCommit = connection.getAutoCommit();
             if (autoCommit) connection.setAutoCommit(false);
             try {
                 work.run(connection);
-                connection.commit();
+                commit(connection);
+                committed = true;
             } catch (SQLException | RuntimeException | Error e) {
                 try {
                     connection.rollback();
@@ -61,6 +65,20 @@ final class Jdbc {
                     // The connection is broken; the pool discards it, and the failure that matters is already thrown.
                 }
             }
+        } catch (SQLException e) {
+            if (!committed) throw e;
+            LOG.log(System.Logger.Level.WARNING, "Cannot close connection after successful commit", e);
+        }
+    }
+
+    /** Only retry a failed commit when the server confirmed a rejection or rollback. */
+    private static void commit(Connection connection) throws SQLException {
+        try {
+            connection.commit();
+        } catch (SQLException e) {
+            if (e instanceof SQLTransactionRollbackException || "40001".equals(e.getSQLState())
+                    || SERVER_CANNOT_NOW.contains(e.getErrorCode())) throw e;
+            throw new UnknownWriteResultException(e);
         }
     }
 

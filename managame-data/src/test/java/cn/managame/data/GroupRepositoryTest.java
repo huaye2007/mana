@@ -45,7 +45,7 @@ class GroupRepositoryTest {
     }
 
     @Test
-    void aRejectedDeleteHoldsItsIdAndConflictsWhileIndependentRowsProceed() {
+    void aRejectedDeleteAndConflictingInsertsAreReportedWithoutBlockingOtherRows() {
         List<Object> attempted = new ArrayList<>();
         MemoryMapper storage = new MemoryMapper() {
             boolean rejectDelete = true;
@@ -69,14 +69,12 @@ class GroupRepositoryTest {
             bag.insert(new Item(2, 7, 1, 101, 1)); // same slot
             bag.insert(new Item(3, 9, 1, 102, 1)); // independent
             assertThrows(DataException.class, other::flush);
-            assertFalse(attempted.contains(1L), "an upsert here could be erased by the late delete");
+            assertTrue(attempted.contains(1L));
             assertEquals(List.of(1L, 3L), storage.rows(Item.class).stream().map(row -> row.get("uid")).toList());
-            assertEquals(3, other.stats().entities().getFirst().waiting());
+            assertEquals(0, other.stats().entities().getFirst().waiting());
             other.flush();
-            assertEquals(List.of(), failures.all());
-            assertEquals(3, storage.rows(Item.class).size());
-            bag.evict(GroupKeys.of(8L));
-            assertEquals(1L, bag.get(GroupKeys.of(8L), 1).uid);
+            assertEquals(3, failures.all().size());
+            assertEquals(2, storage.rows(Item.class).size());
         }
     }
 
@@ -191,6 +189,8 @@ class GroupRepositoryTest {
         database.put(Item.class, new Item(4, 1, 1, 5002, 4));
         Item first = items.get(from, 0), second = items.get(from, 1);
         items.insert(new Item(2, 2, 0, 5001, 1)); // something else starts the round
+        items.insert(new Item(7, 85, 0, 5001, 1)); // same segment as 21, different group
+        items.insert(new Item(8, 21, 3, 5001, 1));
         // Hold the writer between the source and destination segments (32 and 52).
         var changes = GroupRepository.class.getDeclaredField("changes");
         changes.setAccessible(true);
@@ -209,6 +209,8 @@ class GroupRepositoryTest {
             items.insert(new Item(5, 21, 1, second.configId, second.amount));
         }
         flush.get(5, TimeUnit.SECONDS);
+        assertEquals(Set.of(1L, 2L, 4L, 7L, 8L), database.rows(Item.class).stream()
+                .map(row -> row.get("uid")).collect(java.util.stream.Collectors.toSet()));
         data.flush();
         items.evict(from);
         items.evict(to);
@@ -311,7 +313,6 @@ class GroupRepositoryTest {
             bag.delete(bag.get(group, 1));
             bag.insert(new Item(2, 7, 1, 101, 1));
             bag.insert(new Item(3, 7, 2, 102, 1));
-            assertThrows(DataException.class, other::flush);
             other.flush();
             assertEquals(List.of(DataOperation.DELETE, DataOperation.DELETE, DataOperation.INSERT), operations);
             assertEquals(List.of(), failures.all());

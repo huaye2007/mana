@@ -61,11 +61,13 @@ class StatsTest {
         database.unreachable = true;
         players.update(1L, player -> player.level = 3);
         assertThrows(DataException.class, data::flush);
-        assertEquals(1, players().waiting(), "kept for the next round");
-        assertEquals(3, players().failures());
+        assertEquals(0, players().waiting());
+        assertEquals(4, players().failures(), "both attempts counted");
+        assertEquals(2, players().dropped());
         assertEquals(3, players().written());
 
         database.unreachable = false;
+        players.update(1L, player -> player.level = 4);
         data.flush();
         assertEquals(0, players().waiting());
         assertEquals(4, players().written());

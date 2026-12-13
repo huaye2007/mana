@@ -203,16 +203,18 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   as a collection with the `EntityMapper` or `LogWriter` that keeps them (`repositories(mapper, types)`,
   `logRepositories(writer, types)`). managame-data knows no database: MySQL and MongoDB are projects of their own
   (`MysqlEntityMapper` with `@Table`, `MongoEntityMapper` with `@Collection`, `MysqlLogWriter`), and where logs go,
-  such as a service over HTTP, is the application's `LogWriter`; each mapper and writer decides what is retryable,
-  which leaves a batch whole for the next round. No list of errors decides what is dropped: a batch that fails otherwise
-  is written again one row at a time, and a row is given up only when others of its batch are written, since that
-  shows the database works; when none is, all are kept. A change set keeps one change per row and never merges a
-  failed write back: a change stays until it is written, and a row changed while it is written gets a new change.
+  such as a service over HTTP, is the application's `LogWriter`. Each mapper and writer classifies transient failures.
+  Retry the original operation immediately once. Split rejected batches into individual writes and send final
+  failures to `DataErrorHandler`, even if no row succeeded. Do not queue failures for later rounds.
+  A change set keeps one change per row. A row changed during a write gets a new change.
   The replacements (`DELETE_INSERT`) of one group's rows are never split, between batches or when a batch is written
   in parts: rows that trade map keys under a unique key only go through together, deletes before inserts.
   To move a row between groups, delete the original and copy its data into a new object for the destination.
   Grouped inserts and deletes share a round boundary across segments, including when the copy retains the same id.
-  Treat a retryable insert as possibly applied without acknowledgement. A rejected insert stays an insert.
+  When a business thread crosses that boundary, it takes only the affected group's changes for the writer.
+  Retry an INSERT as INSERT. If a write may have committed and cannot be safely replayed, throw
+  `UnknownWriteResultException` so the batch goes to the error handler without replay or splitting.
+  Applications coordinate the release and reuse of business keys outside the asynchronous writer.
   Backends handle vendor-specific retry rules and write each batch transactionally or each row idempotently.
   Repositories have no hooks, and the builder no settings, for what only some applications need. Every read of the
   database, by either kind of repository, goes through the `EntityMapper` with its `EntityType`, so an application
@@ -241,7 +243,7 @@ These come from the maintainer. Follow them, and ask when a change would bend on
 - data's packages split by who uses them: `cn.managame.data` for business code (GameData, repositories, keys,
   failures), `annotation` for the entity annotations (`mysql.annotation`, `mongo.annotation` in the backend projects),
   `spi` for what a backend implements and reads (`EntityMapper`, `LogWriter`, `EntityType`, `EntityField`, read-only
-  `Change`, `RetryableFailures`, `DelegatingEntityMapper`), and `internal` for the implementation: public only to be
+  `Change`, `RetryableFailures`, `UnknownWriteResultException`, `DelegatingEntityMapper`), and `internal` for the implementation: public only to be
   reachable across packages, marked not API, with no `module-info.java`. A helper used by one package stays
   package-private there.
 - ai names and decisions: `managame-ai` depends only on `common` and `network` and knows nothing of `GameRuntime`; one

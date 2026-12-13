@@ -42,7 +42,7 @@ import javax.sql.DataSource;
  */
 public final class MysqlEntityMapper implements EntityMapper {
     /** Fixed widths let the connection cache the SQL for batch reads, updates and deletes. */
-    private static final int IDS_PER_STATEMENT = 100;
+    private static final int SMALL_BATCH = 32, LARGE_BATCH = 100;
     // A short batch is cheaper as individual updates than padding a full VALUES table.
     private static final int MIN_JOIN_ROWS = 8;
     private final DataSource dataSource;
@@ -148,15 +148,16 @@ public final class MysqlEntityMapper implements EntityMapper {
         }
     }
 
-    /** The batch SELECT once per hundred ids, on one connection; a repeated id finds its row once. */
+    /** Batch SELECTs on one connection, repeating the final id to fill the statement. */
     @Override public List<Object> loadAll(EntityType type, Collection<?> ids) throws SQLException {
         TableMapping mapping = mappingOf(type);
         List<?> idList = List.copyOf(ids);
         List<Object> entities = new ArrayList<>(idList.size());
         if (idList.isEmpty()) return entities;
-        try (Connection connection = dataSource.getConnection(); PreparedStatement statement = connection.prepareStatement(mapping.selectByIds)) {
-            for (int from = 0; from < idList.size(); from += IDS_PER_STATEMENT) {
-                for (int i = 0; i < IDS_PER_STATEMENT; i++) statement.setObject(i + 1, idList.get(Math.min(from + i, idList.size() - 1)));
+        BatchSql sql = mapping.sqlFor(idList.size());
+        try (Connection connection = dataSource.getConnection(); PreparedStatement statement = connection.prepareStatement(sql.select)) {
+            for (int from = 0; from < idList.size(); from += sql.width) {
+                for (int i = 0; i < sql.width; i++) statement.setObject(i + 1, idList.get(Math.min(from + i, idList.size() - 1)));
                 try (ResultSet resultSet = statement.executeQuery()) {
                     while (resultSet.next()) entities.add(mapping.readEntity(resultSet));
                 }
@@ -202,12 +203,7 @@ public final class MysqlEntityMapper implements EntityMapper {
         }
     }
 
-    /**
-     * What every mapper tries again, a lost or refused connection, a timeout, a deadlock or lock wait, and what MySQL
-     * cannot do now, which says nothing about the rows: read-only, as a primary is once another took over, the disk or a
-     * table full, out of memory or resources, the user's connections used up, a statement killed. Those wait for the
-     * next round, where a failure of the data splits the batch and gives up the rows that still fail.
-     */
+    /** Includes MySQL's transient server errors. An uncertain commit is reported without replay. */
     @Override public boolean isRetryable(Throwable failure) { return Jdbc.isRetryable(failure); }
 
     private TableMapping mappingOf(EntityType type) {
@@ -216,11 +212,13 @@ public final class MysqlEntityMapper implements EntityMapper {
         return mapping;
     }
 
+    private record BatchSql(int width, String select, String delete, String existingIds, String join) {}
+
     /** One entity type's table: its columns and statements. */
     private final class TableMapping {
         final EntityType type;
-        final String table, selectFrom, selectById, selectByIds, selectByGroup, insert, delete;
-        final String update, join, deleteByIds, existingIds;
+        final String table, selectFrom, selectById, selectByGroup, insert, delete, update;
+        final BatchSql small, large;
         final MysqlSchema.UpdateMode mode;
         final List<MysqlColumn> columns, updateColumns;
         final MysqlColumn idColumn;
@@ -241,9 +239,6 @@ public final class MysqlEntityMapper implements EntityMapper {
             List<MysqlColumn> updated = columns.stream().filter(column -> !keys.contains(column.field)).toList();
             selectFrom = "SELECT " + Jdbc.columnList(columns) + " FROM " + MysqlColumn.quote(table);
             selectById = selectFrom + " WHERE " + idColumn.quotedName() + " = ?";
-            String byIds = " WHERE " + idColumn.quotedName() + " IN (" + String.join(", ", Collections.nCopies(IDS_PER_STATEMENT, "?")) + ")";
-            selectByIds = selectFrom + byIds;
-            deleteByIds = "DELETE FROM " + MysqlColumn.quote(table) + byIds;
             delete = "DELETE FROM " + MysqlColumn.quote(table) + " WHERE " + idColumn.quotedName() + " = ?";
             selectByGroup = groups.isEmpty() ? null : selectFrom + " WHERE "
                     + groups.stream().map(column -> column.quotedName() + " = ?").collect(Collectors.joining(" AND "));
@@ -252,16 +247,25 @@ public final class MysqlEntityMapper implements EntityMapper {
                 updateColumns = columns;
                 update = updated.isEmpty() ? null : insert + " ON DUPLICATE KEY UPDATE "
                         + updated.stream().map(column -> column.quotedName() + " = VALUES(" + column.quotedName() + ")").collect(Collectors.joining(", "));
-                join = existingIds = null;
             } else {
                 updateColumns = new ArrayList<>(updated);
                 updateColumns.add(idColumn);
                 update = "UPDATE " + MysqlColumn.quote(table) + " SET "
                         + updated.stream().map(column -> column.quotedName() + " = ?").collect(Collectors.joining(", "))
                         + " WHERE " + idColumn.quotedName() + " = ?";
-                join = mode == MysqlSchema.UpdateMode.JOIN ? joinSql() : null;
-                existingIds = "SELECT " + idColumn.quotedName() + " FROM " + MysqlColumn.quote(table) + byIds;
             }
+            small = batchSql(SMALL_BATCH);
+            large = batchSql(LARGE_BATCH);
+        }
+
+        BatchSql sqlFor(int count) { return count <= SMALL_BATCH ? small : large; }
+
+        private BatchSql batchSql(int width) {
+            String byIds = " WHERE " + idColumn.quotedName() + " IN (" + String.join(", ", Collections.nCopies(width, "?")) + ")";
+            String from = " FROM " + MysqlColumn.quote(table) + byIds;
+            String existing = mode == MysqlSchema.UpdateMode.UPSERT ? null : "SELECT " + idColumn.quotedName() + from;
+            String join = mode == MysqlSchema.UpdateMode.JOIN && update != null ? joinSql(width) : null;
+            return new BatchSql(width, selectFrom + byIds, "DELETE" + from, existing, join);
         }
 
         Object readEntity(ResultSet resultSet) throws SQLException {
@@ -277,24 +281,25 @@ public final class MysqlEntityMapper implements EntityMapper {
         }
 
         /** Match integral ids exactly even with server-side parameters and ids beyond double precision. */
-        String joinSql() {
+        String joinSql(int width) {
             int id = updateColumns.size() - 1;
             String row = "ROW(" + "?,".repeat(id) + "CAST(? AS SIGNED))";
             List<String> assignments = new ArrayList<>(id);
             for (int i = 0; i < id; i++) assignments.add("t." + updateColumns.get(i).quotedName() + " = v.column_" + i);
             return "UPDATE " + MysqlColumn.quote(table) + " t JOIN (VALUES "
-                    + String.join(",", Collections.nCopies(IDS_PER_STATEMENT, row)) + ") v ON t." + idColumn.quotedName()
+                    + String.join(",", Collections.nCopies(width, row)) + ") v ON t." + idColumn.quotedName()
                     + " = v.column_" + id + " SET " + String.join(", ", assignments);
         }
 
-        /** One UPDATE per hundred ids. Padding with nulls adds no matches on the primary key. */
+        /** One UPDATE per statement. Padding with nulls adds no matches on the primary key. */
         void updateJoined(Connection connection, List<Object[]> rows, List<? extends Change> batch) throws SQLException {
-            try (PreparedStatement statement = connection.prepareStatement(join)) {
-                for (int from = 0; from < rows.size(); from += IDS_PER_STATEMENT) {
-                    int end = Math.min(from + IDS_PER_STATEMENT, rows.size()), parameter = 1;
+            BatchSql sql = sqlFor(rows.size());
+            try (PreparedStatement statement = connection.prepareStatement(sql.join)) {
+                for (int from = 0; from < rows.size(); from += sql.width) {
+                    int end = Math.min(from + sql.width, rows.size()), parameter = 1;
                     for (int i = from; i < end; i++)
                         for (Object value : rows.get(i)) statement.setObject(parameter++, value);
-                    while (parameter <= IDS_PER_STATEMENT * updateColumns.size()) statement.setObject(parameter++, null);
+                    while (parameter <= sql.width * updateColumns.size()) statement.setObject(parameter++, null);
                     if (statement.executeUpdate() < end - from)
                         insertMissing(connection, new ArrayList<>(batch.subList(from, end)));
                 }
@@ -307,7 +312,7 @@ public final class MysqlEntityMapper implements EntityMapper {
                 Jdbc.executeBatch(connection, update, rows);
                 return;
             }
-            if (join != null && rows.size() >= MIN_JOIN_ROWS) {
+            if (mode == MysqlSchema.UpdateMode.JOIN && rows.size() >= MIN_JOIN_ROWS) {
                 updateJoined(connection, rows, batch);
                 return;
             }
@@ -324,9 +329,10 @@ public final class MysqlEntityMapper implements EntityMapper {
 
         private void insertMissing(Connection connection, List<Change> uncertain) throws SQLException {
             Set<Object> existing = new HashSet<>();
-            try (PreparedStatement check = connection.prepareStatement(existingIds)) {
-                for (int from = 0; from < uncertain.size(); from += IDS_PER_STATEMENT) {
-                    bindIds(check, uncertain, from, IDS_PER_STATEMENT);
+            BatchSql sql = sqlFor(uncertain.size());
+            try (PreparedStatement check = connection.prepareStatement(sql.existingIds)) {
+                for (int from = 0; from < uncertain.size(); from += sql.width) {
+                    bindIds(check, uncertain, from, sql.width);
                     try (ResultSet result = check.executeQuery()) {
                         while (result.next()) existing.add(idColumn.decode(result, 1));
                     }
@@ -338,8 +344,9 @@ public final class MysqlEntityMapper implements EntityMapper {
 
         /** Reuse one IN statement for a batch, including the deletes before a group's replacements. */
         void delete(Connection connection, List<? extends Change> batch) throws SQLException {
-            int width = batch.size() == 1 ? 1 : IDS_PER_STATEMENT;
-            try (PreparedStatement statement = connection.prepareStatement(width == 1 ? delete : deleteByIds)) {
+            BatchSql sql = sqlFor(batch.size());
+            int width = batch.size() == 1 ? 1 : sql.width;
+            try (PreparedStatement statement = connection.prepareStatement(width == 1 ? delete : sql.delete)) {
                 for (int from = 0; from < batch.size(); from += width) {
                     bindIds(statement, batch, from, width);
                     statement.addBatch();
