@@ -14,6 +14,7 @@ import cn.managame.data.SingleRepository;
 import cn.managame.data.annotation.GroupKey;
 import cn.managame.data.annotation.Id;
 import cn.managame.data.annotation.MapKey;
+import cn.managame.data.mysql.annotation.Column;
 import cn.managame.data.mysql.annotation.PartitionKey;
 import cn.managame.data.mysql.annotation.PartitionType;
 import cn.managame.data.mysql.annotation.Table;
@@ -91,6 +92,93 @@ class MysqlIntegrationTest {
     static final class Items extends GroupRepository<Integer, Item> {}
 
     static final class Logs extends LogRepository<Log> {}
+
+    @Table(name = "managame_it_string")
+    static class NamedItem {
+        @Id @Column(type = "VARCHAR(48)") String uid;
+        @GroupKey String owner;
+        @MapKey int slot;
+        @Column(type = "VARCHAR(4)") String label;
+
+        NamedItem() {}
+
+        NamedItem(String uid, String owner, int slot, String label) {
+            this.uid = uid;
+            this.owner = owner;
+            this.slot = slot;
+            this.label = label;
+        }
+    }
+
+    static final class NamedItems extends GroupRepository<Integer, NamedItem> {}
+
+    private static GameData namedItems(MysqlEntityMapper mapper, Fixtures.ReportedFailures failures) {
+        return GameData.builder().repositories(mapper, List.of(NamedItems.class)).errorHandler(failures)
+                .batchSize(2).flushInterval(Duration.ofMinutes(1)).build();
+    }
+
+    @Test
+    void isolatesStringKeysAndRejectsOnlyTheInvalidReplacement() throws SQLException {
+        MysqlDataSource source = scratchDatabase();
+        Fixtures.ReportedFailures failures = new Fixtures.ReportedFailures();
+        List<String> names = List.of("Alice", "alice", "Álice", "Alice ");
+        try (GameData data = namedItems(new MysqlEntityMapper(source), failures)) {
+            NamedItems items = data.repository(NamedItems.class);
+            for (String owner : names) items.insert(new NamedItem(owner, owner, 1, "ok"));
+            for (int slot = 1; slot <= 6; slot++) items.insert(new NamedItem("b" + slot, "Bob", slot, "old"));
+            data.flush();
+            for (String owner : names) {
+                GroupKeys group = GroupKeys.of(owner);
+                items.evict(group);
+                assertEquals(owner, items.get(group, 1).uid);
+            }
+            items.update(GroupKeys.of("alice"), 1, item -> item.label = "new");
+            data.flush();
+            assertEquals(1, count(source, "SELECT COUNT(*) FROM managame_it_string WHERE label = 'new' AND uid = 'alice'"));
+            assertEquals(3, count(source, "SELECT COUNT(*) FROM managame_it_string WHERE label = 'ok'"));
+
+            GroupKeys bob = GroupKeys.of("Bob");
+            for (int slot = 1; slot <= 6; slot++) {
+                items.delete(items.get(bob, slot));
+                items.insert(new NamedItem("b" + slot, "Bob", slot, slot == 4 ? "too-long" : "new"));
+            }
+            assertThrows(DataException.class, data::flush);
+            assertEquals(1, failures.all().size());
+            assertEquals("b4", ((NamedItem) failures.all().getFirst().value()).uid);
+            items.evict(bob);
+            for (int slot = 1; slot <= 6; slot++) assertEquals(slot == 4 ? "old" : "new", items.get(bob, slot).label);
+        } finally {
+            execute(source, "DROP TABLE IF EXISTS managame_it_string");
+        }
+    }
+
+    @Test
+    void refusesMissingIdsAndInexactStringKeysOnExistingTables() throws SQLException {
+        MysqlDataSource source = scratchDatabase();
+        try {
+            execute(source, "CREATE TABLE managame_it_string (owner VARCHAR(48) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci,"
+                    + " slot INT, label VARCHAR(4), PRIMARY KEY(owner, slot))");
+            execute(source, "INSERT INTO managame_it_string VALUES ('Alice',1,'a'), ('Bob',1,'b')");
+            Fixtures.ReportedFailures failures = new Fixtures.ReportedFailures();
+            assertThrows(DataException.class, () -> namedItems(new MysqlEntityMapper(source), failures));
+            assertEquals(0, count(source, "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE()"
+                    + " AND table_name = 'managame_it_string' AND column_name = 'uid'"));
+            execute(source, "ALTER TABLE managame_it_string ADD uid VARCHAR(48) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin");
+            execute(source, "UPDATE managame_it_string SET uid = owner");
+            execute(source, "ALTER TABLE managame_it_string ADD UNIQUE KEY uid_only (uid)");
+            MysqlEntityMapper checks = MysqlEntityMapper.builder(source).createMissing(false).build();
+            assertThrows(DataException.class, () -> namedItems(checks, failures));
+            execute(source, "ALTER TABLE managame_it_string MODIFY owner VARCHAR(48) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL");
+            namedItems(checks, failures).close();
+            execute(source, "ALTER TABLE managame_it_string DROP INDEX uid_only, ADD UNIQUE KEY uid_prefix (uid(1))");
+            assertThrows(DataException.class, () -> namedItems(checks, failures));
+            execute(source, "ALTER TABLE managame_it_string ADD UNIQUE KEY uid_only (uid)");
+            execute(source, "ALTER TABLE managame_it_string MODIFY uid VARCHAR(48) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin");
+            assertThrows(DataException.class, () -> namedItems(checks, failures));
+        } finally {
+            execute(source, "DROP TABLE IF EXISTS managame_it_string");
+        }
+    }
 
     @Test
     void writesToMysql() throws SQLException {

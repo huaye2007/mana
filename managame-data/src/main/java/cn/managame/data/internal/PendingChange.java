@@ -1,7 +1,6 @@
 package cn.managame.data.internal;
 
 import cn.managame.data.DataOperation;
-import cn.managame.data.GroupKeys;
 import cn.managame.data.spi.Change;
 
 /**
@@ -11,7 +10,6 @@ import cn.managame.data.spi.Change;
  */
 public final class PendingChange implements Change {
     final Object id;
-    final GroupKeys group;
     Object mapKey;
     DataOperation operation;
     Object entity;
@@ -24,10 +22,9 @@ public final class PendingChange implements Change {
     /** An insert still being written when this change replaced it. Cleared at the end of that round. */
     PendingChange priorInsert;
 
-    PendingChange(DataOperation operation, Object id, GroupKeys group, Object mapKey, Object entity) {
+    PendingChange(DataOperation operation, Object id, Object mapKey, Object entity) {
         this.operation = operation;
         this.id = id;
-        this.group = group;
         this.mapKey = mapKey;
         this.entity = entity;
     }
@@ -44,5 +41,5 @@ public final class PendingChange implements Change {
     /** What a failure report names: the entity, or its id when there is none. */
     Object entityOrId() { return entity != null ? entity : id; }
 
-    PendingChange copy() { return new PendingChange(operation, id, group, mapKey, entity); }
+    PendingChange copy() { return new PendingChange(operation, id, mapKey, entity); }
 }

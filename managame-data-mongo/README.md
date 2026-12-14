@@ -73,9 +73,9 @@ Replacement writes include only mapped fields. An older writer can erase fields 
 | DELETE | `deleteMany` of the batch's ids |
 
 With the default group index, items can swap slots without transactions, including on a standalone server.
-These writes are atomic per document. If an application enforces a unique index on the group and slot, a swap
-can conflict. For that case, enable transactions on a replica set or sharded cluster. Use the client that
-supplied the database and keep it open until GameData closes.
+Replacements respect `batchSize` and are retried individually on a definite rejection. These writes are
+atomic per document. On a replica set or sharded cluster, you can enable transactions for replacement
+batches. Use the client that supplied the database and keep it open until GameData closes.
 
 ```java
 MongoEntityMapper mapper = MongoEntityMapper.builder(database).transactions(client).build();
@@ -83,6 +83,8 @@ MongoEntityMapper mapper = MongoEntityMapper.builder(database).transactions(clie
 
 With this option, a `DELETE_INSERT` batch containing at least two rows from the same group runs in one
 transaction. The mapper encodes the documents first, then deletes their ids and inserts the replacements.
+Transactions never span batches. A unique index on group and slot can reject a swap split across batches
+or retried one row at a time.
 Batches with one replacement per group and ordinary inserts, updates and deletes use bulk writes.
 
 Write concern errors, retryable writes and transient transaction errors allow one immediate batch retry.

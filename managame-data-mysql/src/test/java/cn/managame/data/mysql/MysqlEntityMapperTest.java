@@ -58,6 +58,24 @@ class MysqlEntityMapperTest {
     private List<List<Object>> items() { return database.rows("SELECT uid, player_id, slot, config_id, amount FROM item ORDER BY uid"); }
 
     @Test
+    void anApplicationUniqueIndexDoesNotExpandTheBatchOrLoseTheOriginalRows() {
+        database.execute("CREATE UNIQUE INDEX uk_slot ON item(player_id, slot)");
+        database.execute("INSERT INTO item VALUES (1, 100, 0, 5001, 1), (2, 100, 1, 5002, 1)");
+        try (GameData one = GameData.builder().repositories(new MysqlEntityMapper(database), List.of(Items.class))
+                .errorHandler(reported).flushInterval(Duration.ofMinutes(1)).batchSize(1).build()) {
+            Items bag = one.repository(Items.class);
+            GroupKeys key = GroupKeys.of(100L);
+            bag.delete(bag.get(key, 0));
+            bag.delete(bag.get(key, 1));
+            bag.insert(new Item(1, 100, 1, 5001, 1));
+            bag.insert(new Item(2, 100, 0, 5002, 1));
+            assertThrows(DataException.class, one::flush);
+            assertEquals(2, reported.all().size());
+            assertEquals(List.of(List.of(1L, 0), List.of(2L, 1)), database.rows("SELECT uid, slot FROM item ORDER BY uid"));
+        }
+    }
+
+    @Test
     void readsIndexesOnceForEachTable() {
         assertEquals(2, database.indexReads.get());
     }
@@ -185,6 +203,7 @@ class MysqlEntityMapperTest {
 
     @Test
     void loadsGroupsAndDeletesBeforeInsertsSoAUniqueSlotCanBeReused() {
+        database.execute("CREATE UNIQUE INDEX uk_slot ON item(player_id, slot)");
         database.execute("INSERT INTO item VALUES (1, 100, 0, 5001, 1), (2, 100, 1, 5002, 3), (3, 200, 0, 5001, 9)");
         assertEquals(2, items.getGroup(GroupKeys.of(100L)).size());
         items.delete(items.get(GroupKeys.of(100L), 0));
@@ -194,7 +213,7 @@ class MysqlEntityMapperTest {
     }
 
     @Test
-    void writesItemsThatTradeSlotsWhereverABatchEnds() {
+    void tradesSlotsAcrossBatchesWithOnlyAGroupIndex() {
         database.execute("INSERT INTO item VALUES (1, 100, 0, 5001, 1), (2, 100, 1, 5002, 1), (3, 100, 2, 5003, 1)");
         try (GameData twoABatch = GameData.builder().repositories(new MysqlEntityMapper(database, new Json()), List.of(Items.class))
                 .errorHandler(reported).flushInterval(Duration.ofMinutes(1)).batchSize(2).build()) {
@@ -206,7 +225,7 @@ class MysqlEntityMapperTest {
             second.slot = 2;
             third.slot = 0;
             for (Item item : List.of(first, second, third)) bags.insert(item);
-            twoABatch.flush();   // unique (player_id, slot): none can take its slot before the others have left theirs
+            twoABatch.flush();
         }
         assertEquals(List.of(List.of(1L, 1), List.of(2L, 2), List.of(3L, 0)), database.rows("SELECT uid, slot FROM item ORDER BY uid"));
         assertEquals(List.of(), reported.all());

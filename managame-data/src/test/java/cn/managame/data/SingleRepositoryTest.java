@@ -155,13 +155,15 @@ class SingleRepositoryTest {
         players.delete(5L);
         players.evict(5L);
 
-        Map<Long, Player> found = players.getAll(List.of(3L, 1L, 4L, 5L, 2L, 6L));
+        Map<Long, Player> found = players.getAll(List.of(3L, 1L, 4L, 5L, 3L, 2L, 6L, 6L));
         assertEquals(List.of(3L, 1L, 4L, 2L), List.copyOf(found.keySet()), "in the order asked, without the ids that do not exist");
         assertSame(inMemory, found.get(1L));
         assertSame(unwritten, found.get(4L));
         assertEquals("p3", found.get(3L).name);
         assertEquals(1, database.bulkLoads.get());
-        assertEquals(Set.of(3L, 2L, 6L), Set.copyOf(database.lastBulkIds), "ids in memory or with changes waiting are not read");
+        assertEquals(List.of(3L, 2L, 6L), database.lastBulkIds, "only the first occurrence of each missing id");
+        assertEquals(List.of(2L, 3L), List.copyOf(players.getAll(List.of(6L, 2L, 3L, 2L, 5L)).keySet()));
+        assertEquals(1, database.bulkLoads.get(), "including cached absences");
 
         assertSame(found.get(3L), players.get(3L));
         assertNull(players.get(6L));

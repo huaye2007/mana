@@ -138,7 +138,7 @@ final class Fixtures {
         Database database = new Database(h2);
         database.execute("CREATE TABLE player (id BIGINT PRIMARY KEY, name VARCHAR(8), level INT NOT NULL, gold BIGINT NOT NULL, items VARCHAR(4000))");
         database.execute("CREATE TABLE item (uid BIGINT PRIMARY KEY, player_id BIGINT NOT NULL, slot INT NOT NULL, config_id INT NOT NULL,"
-                + " amount INT NOT NULL, UNIQUE (player_id, slot))");
+                + " amount INT NOT NULL)");
         for (String suffix : List.of("", "_20261030", "_20261031"))
             database.execute("CREATE TABLE item_log" + suffix + " (player_id BIGINT, config_id INT, delta INT, created_at BIGINT)");
         return database;

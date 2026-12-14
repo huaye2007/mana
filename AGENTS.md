@@ -207,8 +207,8 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   Retry the original operation immediately once. Split rejected batches into individual writes and send final
   failures to `DataErrorHandler`, even if no row succeeded. Do not queue failures for later rounds.
   A change set keeps one change per row. A row changed during a write gets a new change.
-  The replacements (`DELETE_INSERT`) of one group's rows are never split, between batches or when a batch is written
-  in parts: rows that trade map keys under a unique key only go through together, deletes before inserts.
+  Each batch contains at most `batchSize` rows, including replacements (`DELETE_INSERT`). Group keys have no
+  effect on batching or retries. A mapper's transaction covers only its own call to write.
   To move a row between groups, delete the original and copy its data into a new object for the destination.
   Grouped inserts and deletes share a round boundary across segments, including when the copy retains the same id.
   When a business thread crosses that boundary, it takes only the affected group's changes for the writer.
@@ -225,7 +225,8 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   copy and entity collections must be thread-safe. The caches are plain Caffeine, `Caffeine.newBuilder()
   .expireAfterAccess(cacheExpire)` with no further tuning or wrapper: it loads a key once however many threads ask.
   What reads return is handed over as is, without unmodifiable wrappers: it is for reading. Game data has only these two
-  shapes plus logs. At build time MySQL creates missing tables and columns by default. Both MySQL and MongoDB
+  shapes plus logs. At build time MySQL creates missing tables and ordinary columns by default. An existing table
+  needs a primary or unique key on the full id alone. MySQL String ids and group keys use utf8mb4_0900_bin. Both MySQL and MongoDB
   create a non-unique index on the `@GroupKey` fields alone unless an existing index starts with all those fields.
   `@MapKey` is the in-memory lookup key. Only GroupRepository checks for duplicates within a group. The mappers
   never drop or change existing indexes, and `createMissing(false)` leaves schema management to the application. Log

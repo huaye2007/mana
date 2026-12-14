@@ -266,7 +266,7 @@ public final class GameData implements AutoCloseable {
             return this;
         }
 
-        /** Changes or logs written per batch; 500 by default. */
+        /** Maximum changes or logs per batch, 500 by default. */
         public Builder batchSize(int size) {
             batchSize = positive(size, "batchSize");
             return this;
@@ -370,11 +370,11 @@ public final class GameData implements AutoCloseable {
                 if (single) {
                     SingleRepository<?, ?> byId = (SingleRepository<?, ?>) repository;
                     byId.bind(changes, keys, cacheExpire, preload);
-                    if (preload) preload(byId::preload, () -> byId.all().size(), entityClass);
+                    if (preload) preload(byId::preload, entityClass);
                 } else {
                     GroupRepository<?, ?> inGroups = (GroupRepository<?, ?>) repository;
                     inGroups.bind(changes, keys, cacheExpire, preload);
-                    if (preload) preload(inGroups::preload, () -> inGroups.all().values().stream().mapToInt(Map::size).sum(), entityClass);
+                    if (preload) preload(inGroups::preload, entityClass);
                 }
             }
             // One failure at a time, whether the entities' writer, the logs' or a business thread reports it.
@@ -389,10 +389,10 @@ public final class GameData implements AutoCloseable {
             return new GameData(this, repositories, writer, logWriter);
         }
 
-        private static void preload(Runnable load, IntSupplier count, Class<?> entityClass) {
+        private static void preload(IntSupplier load, Class<?> entityClass) {
             long start = System.nanoTime();
-            load.run();
-            LOG.log(System.Logger.Level.INFO, () -> "Preloaded " + count.getAsInt() + " " + entityClass.getSimpleName() + " in "
+            int rows = load.getAsInt();
+            LOG.log(System.Logger.Level.INFO, () -> "Preloaded " + rows + " " + entityClass.getSimpleName() + " in "
                     + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) + " ms");
         }
 

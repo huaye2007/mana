@@ -125,7 +125,7 @@ public final class ChangeSet {
             }
             PendingChange waiting = changes.get(id);
             if (waiting == null) {
-                changes.put(id, new PendingChange(operation, id, group, mapKey, entity));
+                changes.put(id, new PendingChange(operation, id, mapKey, entity));
                 segment.size++;
                 return;
             }
@@ -133,7 +133,7 @@ public final class ChangeSet {
                 // Resolve the next change as if the insert succeeded. endRound corrects it on rejection.
                 DataOperation next = merge(waiting.operation == INSERT ? UPDATE : waiting.operation, operation);
                 if (next == DELETE && waiting.operation == DELETE) return;
-                PendingChange successor = new PendingChange(next, id, group, mapKey, entity != null ? entity : waiting.entity);
+                PendingChange successor = new PendingChange(next, id, mapKey, entity != null ? entity : waiting.entity);
                 if (waiting.operation == INSERT) successor.priorInsert = waiting;
                 changes.put(id, successor);
                 return;

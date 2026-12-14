@@ -64,8 +64,18 @@ public abstract class GroupRepository<K, E> {
     }
 
     /** Reads the whole table into memory; GameData calls it while building a preloaded repository. */
-    final void preload() {
-        rowsByGroup(loadTable()).forEach((groupKey, rows) -> groups.put(groupKey, groupOf(groupKey, rows, Map.of())));
+    final int preload() {
+        List<Object> rows = loadTable();
+        for (Object row : rows) {
+            GroupKeys key = keys.groupKeyOf(row);
+            ConcurrentHashMap<K, E> group = groups.asMap().get(key);
+            if (group == null) {
+                group = new ConcurrentHashMap<>();
+                groups.put(key, group);
+            }
+            addLoaded(key, group, row);
+        }
+        return rows.size();
     }
 
     /** The group, live and for reading, loaded first when not in memory; empty when the database has none. */
@@ -214,18 +224,17 @@ public abstract class GroupRepository<K, E> {
         ConcurrentHashMap<K, E> group = new ConcurrentHashMap<>();
         for (Object entity : rows) {
             if (!unwritten.isEmpty() && unwritten.containsKey(keys.idOf(entity))) continue;
-            K mapKey = mapKeyOf((E) entity);
-            if (group.putIfAbsent(mapKey, (E) entity) != null)
-                throw new DataException(DATA_LOAD_FAILED, "group " + groupKey + " of " + entityName() + " has two rows with map key " + mapKey, null);
+            addLoaded(groupKey, group, entity);
         }
         for (PendingChange change : unwritten.values()) if (change.operation() != DELETE) group.put((K) change.mapKey(), (E) change.entity());
         return group;
     }
 
-    private Map<GroupKeys, List<Object>> rowsByGroup(List<Object> rows) {
-        Map<GroupKeys, List<Object>> byGroup = new HashMap<>();
-        for (Object row : rows) byGroup.computeIfAbsent(keys.groupKeyOf(row), key -> new ArrayList<>()).add(row);
-        return byGroup;
+    @SuppressWarnings("unchecked")
+    private void addLoaded(GroupKeys groupKey, ConcurrentHashMap<K, E> group, Object row) {
+        K mapKey = mapKeyOf((E) row);
+        if (group.putIfAbsent(mapKey, (E) row) != null)
+            throw new DataException(DATA_LOAD_FAILED, "group " + groupKey + " of " + entityName() + " has two rows with map key " + mapKey, null);
     }
 
     private List<Object> loadTable() {

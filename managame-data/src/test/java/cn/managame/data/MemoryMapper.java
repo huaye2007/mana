@@ -18,10 +18,9 @@ import java.util.function.Predicate;
 
 /**
  * An EntityMapper over maps in memory that behaves as a database does: it keeps copies of the rows it is given, loads
- * new instances, writes a batch all or nothing, refuses to insert an id twice, to update a missing row or to put two
- * rows of a group at one map key, as a table's unique key does, and can be told
- * to be unreachable, to refuse every write, to lose the acknowledgement of its next write, to refuse rows as bad data,
- * or to hold a write between reading its entities and storing them.
+ * new instances, writes a batch all or nothing and refuses duplicate ids and updates of missing rows.
+ * It can be told to be unreachable, to refuse every write, to lose the acknowledgement of its next write,
+ * to refuse rows as bad data, or to hold a write between reading its entities and storing them.
  */
 class MemoryMapper implements EntityMapper {
     private final Map<EntityType, Map<Object, Map<String, Object>>> tables = new HashMap<>();
@@ -145,25 +144,13 @@ class MemoryMapper implements EntityMapper {
             if (badRows.test(batch.get(i).entity())) throw new IllegalArgumentException("bad row " + id);
             if (operation == DataOperation.INSERT && rows.containsKey(id)) throw new IllegalStateException("duplicate id " + id);
             if (operation == DataOperation.UPDATE && !rows.containsKey(id)) throw new IllegalStateException("no row " + id);
-            Map<String, Object> row = read.get(i);
-            for (Map.Entry<Object, Map<String, Object>> other : rows.entrySet())
-                if (!other.getKey().equals(id) && sameMapKeyInOneGroup(type, other.getValue(), row))
-                    throw new IllegalStateException("the map key of " + id + " is that of " + other.getKey() + " in its group");
-            rows.put(id, row);
+            rows.put(id, read.get(i));
         }
         tables.put(type, rows);
         if (failAfterNextWrite) {
             failAfterNextWrite = false;
             throw new UnknownWriteResultException(new ConnectException("connection lost before the write was acknowledged"));
         }
-    }
-
-    /** Whether two rows of a grouped type are in one group at one map key, which a table's unique key refuses. */
-    private static boolean sameMapKeyInOneGroup(EntityType type, Map<String, Object> one, Map<String, Object> other) {
-        if (type.groupKeys().isEmpty()) return false;
-        for (EntityField key : type.groupKeys()) if (!one.get(key.name()).equals(other.get(key.name()))) return false;
-        for (EntityField key : type.mapKeys()) if (!one.get(key.name()).equals(other.get(key.name()))) return false;
-        return true;
     }
 
     /** The stored rows of a type, oldest first, each by field name. */

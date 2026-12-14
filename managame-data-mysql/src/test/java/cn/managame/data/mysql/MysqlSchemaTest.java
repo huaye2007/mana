@@ -80,6 +80,22 @@ class MysqlSchemaTest {
     }
 
     @Test
+    void refusesToInventIdsOrUpdateByAPartOfACompositeKey() {
+        database.execute("CREATE TABLE pet (owner_id BIGINT, slot INT, kind INT, PRIMARY KEY(owner_id, slot))");
+        database.execute("INSERT INTO pet VALUES (101, 1, 2), (102, 1, 5)");
+        MysqlEntityMapper mapper = new MysqlEntityMapper(database);
+        assertEquals(DATA_LOAD_FAILED, assertThrows(DataException.class, () -> build(mapper, List.of(Pets.class))).errorCode());
+        assertThrows(IllegalStateException.class, () -> database.rows("SELECT uid FROM pet"));
+        database.execute("ALTER TABLE pet ADD COLUMN uid BIGINT NOT NULL DEFAULT 0");
+        database.execute("CREATE UNIQUE INDEX composite ON pet (uid, owner_id)");
+        assertThrows(DataException.class, () -> build(mapper, List.of(Pets.class)));
+        assertThrows(DataException.class, () -> build(MysqlEntityMapper.builder(database).createMissing(false).build(), List.of(Pets.class)));
+        database.execute("UPDATE pet SET uid = owner_id");
+        database.execute("CREATE UNIQUE INDEX id_only ON pet (uid)");
+        build(mapper, List.of(Pets.class)).close();
+    }
+
+    @Test
     void createsTheTableOfAnEntityThatHasNone() {
         try (GameData data = build(new MysqlEntityMapper(database, new Json()), List.of(Heroes.class))) {
             Heroes heroes = data.repository(Heroes.class);
