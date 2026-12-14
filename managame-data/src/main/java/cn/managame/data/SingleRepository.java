@@ -45,8 +45,11 @@ import java.util.function.Function;
  * <p>A repository registered with {@code preloadedRepositories} reads its whole table while GameData is built and
  * keeps every entity in memory for good: an id not in memory does not exist, so no read asks the database, and
  * {@link #all()} lists every entity.
+ *
+ * @param <ID> the type of the {@code @Id} field, boxed for primitives
+ * @param <E> the entity type
  */
-public abstract class SingleRepository<K, E> {
+public abstract class SingleRepository<ID, E> {
     /** Kept in memory, by a repository that loads on demand, in place of an entity the database does not have. */
     private static final Object NOT_FOUND = new Object();
 
@@ -80,7 +83,7 @@ public abstract class SingleRepository<K, E> {
     }
 
     /** The entity, from memory or loaded while this thread waits; null when the database has none. */
-    public final E get(K id) {
+    public final E get(ID id) {
         Object key = keys().checkKeyType(id);
         return entityOf(preloaded ? entities.getIfPresent(key) : entities.get(key));
     }
@@ -92,11 +95,11 @@ public abstract class SingleRepository<K, E> {
      * remembers them.
      */
     @SuppressWarnings("unchecked")
-    public final Map<K, E> getAll(Collection<? extends K> ids) {
+    public final Map<ID, E> getAll(Collection<? extends ID> ids) {
         Map<Object, Object> found = LinkedHashMap.newLinkedHashMap(ids.size());
         List<Object> missing = null;
         boolean omitted = false;
-        for (K id : ids) {
+        for (ID id : ids) {
             Object key = keys().checkKeyType(id);
             if (found.containsKey(key)) continue;
             Object entity = entities.getIfPresent(key);
@@ -118,7 +121,7 @@ public abstract class SingleRepository<K, E> {
             }
         }
         if (omitted) found.values().removeIf(entity -> entity == null || entity == NOT_FOUND);
-        return (Map<K, E>) (Map<?, ?>) found;
+        return (Map<ID, E>) (Map<?, ?>) found;
     }
 
     /**
@@ -137,7 +140,7 @@ public abstract class SingleRepository<K, E> {
      * must return an entity with this {@code @Id}; when another thread inserts the id first, its entity is returned
      * instead.
      */
-    public final E getOrCreate(K id, Function<? super K, ? extends E> factory) {
+    public final E getOrCreate(ID id, Function<? super ID, ? extends E> factory) {
         Objects.requireNonNull(factory, "factory");
         E existing = get(id);
         if (existing != null) return existing;
@@ -155,7 +158,7 @@ public abstract class SingleRepository<K, E> {
      * Changes the entity and records the update in one call, so the two cannot come apart; false, changing nothing,
      * when the database has no such entity. {@code change} runs on this thread.
      */
-    public final boolean update(K id, Consumer<? super E> change) {
+    public final boolean update(ID id, Consumer<? super E> change) {
         Objects.requireNonNull(change, "change");
         E entity = get(id);
         if (entity == null) return false;
@@ -194,7 +197,7 @@ public abstract class SingleRepository<K, E> {
     }
 
     /** Deletes the entity with this id, whether or not it is in memory; nothing when it is known not to exist. */
-    public final void delete(K id) {
+    public final void delete(ID id) {
         entities.asMap().compute(keys().checkKeyType(id), (key, current) -> {
             if (current == NOT_FOUND || current == null && preloaded) return current;
             changes.add(DELETE, key, null, null, current);
@@ -206,7 +209,7 @@ public abstract class SingleRepository<K, E> {
      * Drops the entity from memory; its changes not yet written are written all the same. IllegalStateException for a
      * preloaded repository, where an id not in memory does not exist.
      */
-    public final void evict(K id) {
+    public final void evict(ID id) {
         Object key = keys().checkKeyType(id);
         if (preloaded) throw new IllegalStateException(getClass().getName() + " is preloaded and keeps every entity in memory");
         entities.invalidate(key);

@@ -27,8 +27,7 @@ import java.util.function.Consumer;
  * Entities kept in groups, such as the items of each player: a group is every entity with the same {@code @GroupKey}
  * values, loaded with one query and held as a map by {@code @MapKey}, unique within the group. Extend it with the map
  * key and entity types and nothing else, {@code class Items extends GroupRepository<Integer, Item> {}}, and get the
- * instance from {@link GameData#repository}. {@code K} is the {@code @MapKey} field's type, or String for several
- * MapKey fields, joined by {@link MapKeys#of}.
+ * instance from {@link GameData#repository}.
  *
  * <p>A group is loaded whole on first use, by reads and changes alike, on the asking thread, once however many threads
  * ask for it, and they block while the database answers. Changes go to memory at once, checked against the group, and
@@ -39,10 +38,14 @@ import java.util.function.Consumer;
  * <p>A repository registered with {@code preloadedRepositories} reads its whole table while GameData is built and
  * keeps every group in memory for good: a group not in memory has no entities, so no read asks the database, and
  * {@link #all()} lists every group.
+ *
+ * @param <MK> the type of the {@code @MapKey} field, boxed for primitives, or {@link String} for several
+ *             fields combined by {@link MapKeys#of}
+ * @param <E> the entity type
  */
-public abstract class GroupRepository<K, E> {
+public abstract class GroupRepository<MK, E> {
     /** By group key, the group's entities by map key. */
-    private LoadingCache<GroupKeys, ConcurrentHashMap<K, E>> groups;
+    private LoadingCache<GroupKeys, ConcurrentHashMap<MK, E>> groups;
     private EntityType entityType;
     private EntityKeys keys;
     private EntityMapper mapper;
@@ -68,7 +71,7 @@ public abstract class GroupRepository<K, E> {
         List<Object> rows = loadTable();
         for (Object row : rows) {
             GroupKeys key = keys.groupKeyOf(row);
-            ConcurrentHashMap<K, E> group = groups.asMap().get(key);
+            ConcurrentHashMap<MK, E> group = groups.asMap().get(key);
             if (group == null) {
                 group = new ConcurrentHashMap<>();
                 groups.put(key, group);
@@ -79,15 +82,15 @@ public abstract class GroupRepository<K, E> {
     }
 
     /** The group, live and for reading, loaded first when not in memory; empty when the database has none. */
-    public final Map<K, E> getGroup(GroupKeys groupKey) {
-        ConcurrentHashMap<K, E> group = group(keys().checkGroupKey(groupKey));
+    public final Map<MK, E> getGroup(GroupKeys groupKey) {
+        ConcurrentHashMap<MK, E> group = group(keys().checkGroupKey(groupKey));
         return group == null ? Map.of() : group;
     }
 
     /** The entity at {@code mapKey} in the group, or null. */
-    public final E get(GroupKeys groupKey, K mapKey) {
+    public final E get(GroupKeys groupKey, MK mapKey) {
         keys().checkKeyType(mapKey);
-        ConcurrentHashMap<K, E> group = group(keys.checkGroupKey(groupKey));
+        ConcurrentHashMap<MK, E> group = group(keys.checkGroupKey(groupKey));
         return group == null ? null : group.get(mapKey);
     }
 
@@ -96,10 +99,10 @@ public abstract class GroupRepository<K, E> {
      * {@code preloadedRepositories}; which groups there are is read when called. IllegalStateException for one that
      * loads on demand, whose memory holds only some.
      */
-    public final Map<GroupKeys, Map<K, E>> all() {
+    public final Map<GroupKeys, Map<MK, E>> all() {
         keys();
         if (!preloaded) throw new IllegalStateException(getClass().getName() + " loads on demand, so memory holds only some of its groups");
-        Map<GroupKeys, Map<K, E>> all = new HashMap<>();
+        Map<GroupKeys, Map<MK, E>> all = new HashMap<>();
         groups.asMap().forEach((groupKey, group) -> { if (!group.isEmpty()) all.put(groupKey, group); });
         return all;
     }
@@ -108,7 +111,7 @@ public abstract class GroupRepository<K, E> {
      * Changes the entity at {@code mapKey} and records the update in one call; false, changing nothing, when the group
      * has no such entity. {@code change} runs on this thread and must not change the entity's keys.
      */
-    public final boolean update(GroupKeys groupKey, K mapKey, Consumer<? super E> change) {
+    public final boolean update(GroupKeys groupKey, MK mapKey, Consumer<? super E> change) {
         Objects.requireNonNull(change, "change");
         E entity = get(groupKey, mapKey);
         if (entity == null) return false;
@@ -123,7 +126,7 @@ public abstract class GroupRepository<K, E> {
     public final void insert(E entity) {
         Object id = keys().idOf(entity);
         GroupKeys groupKey = keys.groupKeyOf(entity);
-        ConcurrentHashMap<K, E> group = preloaded ? groups.asMap().computeIfAbsent(groupKey, key -> new ConcurrentHashMap<>()) : groups.get(groupKey);
+        ConcurrentHashMap<MK, E> group = preloaded ? groups.asMap().computeIfAbsent(groupKey, key -> new ConcurrentHashMap<>()) : groups.get(groupKey);
         group.compute(mapKeyOf(entity), (key, existing) -> {
             if (existing != null) throw new IllegalStateException(entityName() + " " + key + " already exists in group " + groupKey);
             changes.add(INSERT, id, groupKey, key, entity);
@@ -138,8 +141,8 @@ public abstract class GroupRepository<K, E> {
     public final void update(E entity) {
         Object id = keys().idOf(entity);
         GroupKeys groupKey = keys.groupKeyOf(entity);
-        K mapKey = mapKeyOf(entity);
-        ConcurrentHashMap<K, E> group = group(groupKey);
+        MK mapKey = mapKeyOf(entity);
+        ConcurrentHashMap<MK, E> group = group(groupKey);
         if (group == null) throw new IllegalStateException(entityName() + " " + mapKey + " does not exist in group " + groupKey);
         if (group.get(mapKey) == entity) {   // the usual case: the entity in memory changed
             changes.add(UPDATE, id, groupKey, mapKey, entity);
@@ -157,15 +160,15 @@ public abstract class GroupRepository<K, E> {
     /** Deletes the entity at the entity's map key from its group; nothing when there is none. */
     public final void delete(E entity) {
         GroupKeys groupKey = keys().groupKeyOf(entity);
-        ConcurrentHashMap<K, E> group = group(groupKey);
+        ConcurrentHashMap<MK, E> group = group(groupKey);
         if (group != null) delete(group, groupKey, mapKeyOf(entity));
     }
 
     /** Deletes every entity of the group. */
     public final void deleteGroup(GroupKeys groupKey) {
-        ConcurrentHashMap<K, E> group = group(keys().checkGroupKey(groupKey));
+        ConcurrentHashMap<MK, E> group = group(keys().checkGroupKey(groupKey));
         if (group == null) return;
-        for (K mapKey : new ArrayList<>(group.keySet())) delete(group, groupKey, mapKey);
+        for (MK mapKey : new ArrayList<>(group.keySet())) delete(group, groupKey, mapKey);
     }
 
     /**
@@ -189,7 +192,7 @@ public abstract class GroupRepository<K, E> {
     /** Reports what {@link #stats} reads to {@code metrics}; GameData closes the meters. */
     final List<Meter> report(Metrics metrics) { return DataMetrics.entity(metrics, entityType.entityClass(), groups, changes); }
 
-    private void delete(ConcurrentHashMap<K, E> group, GroupKeys groupKey, K mapKey) {
+    private void delete(ConcurrentHashMap<MK, E> group, GroupKeys groupKey, MK mapKey) {
         group.computeIfPresent(mapKey, (key, existing) -> {
             changes.add(DELETE, keys.idOf(existing), groupKey, key, existing);
             return null;
@@ -201,10 +204,10 @@ public abstract class GroupRepository<K, E> {
      * kept nowhere. Changes are made only to a group in memory, after loading it, so a group evicted while one is made
      * gets the change from the change set when it is loaded again.
      */
-    private ConcurrentHashMap<K, E> group(GroupKeys groupKey) { return preloaded ? groups.getIfPresent(groupKey) : groups.get(groupKey); }
+    private ConcurrentHashMap<MK, E> group(GroupKeys groupKey) { return preloaded ? groups.getIfPresent(groupKey) : groups.get(groupKey); }
 
     /** What the database has for the group with its unwritten changes laid over; runs inside the cache. */
-    private ConcurrentHashMap<K, E> load(GroupKeys groupKey) {
+    private ConcurrentHashMap<MK, E> load(GroupKeys groupKey) {
         Map<Object, PendingChange> unwritten = changes.findGroup(groupKey);
         List<Object> rows;
         try {
@@ -220,19 +223,19 @@ public abstract class GroupRepository<K, E> {
      * deleted or at the entity's map key now, whatever the database returned for its id.
      */
     @SuppressWarnings("unchecked")
-    private ConcurrentHashMap<K, E> groupOf(GroupKeys groupKey, List<Object> rows, Map<Object, PendingChange> unwritten) {
-        ConcurrentHashMap<K, E> group = new ConcurrentHashMap<>();
+    private ConcurrentHashMap<MK, E> groupOf(GroupKeys groupKey, List<Object> rows, Map<Object, PendingChange> unwritten) {
+        ConcurrentHashMap<MK, E> group = new ConcurrentHashMap<>();
         for (Object entity : rows) {
             if (!unwritten.isEmpty() && unwritten.containsKey(keys.idOf(entity))) continue;
             addLoaded(groupKey, group, entity);
         }
-        for (PendingChange change : unwritten.values()) if (change.operation() != DELETE) group.put((K) change.mapKey(), (E) change.entity());
+        for (PendingChange change : unwritten.values()) if (change.operation() != DELETE) group.put((MK) change.mapKey(), (E) change.entity());
         return group;
     }
 
     @SuppressWarnings("unchecked")
-    private void addLoaded(GroupKeys groupKey, ConcurrentHashMap<K, E> group, Object row) {
-        K mapKey = mapKeyOf((E) row);
+    private void addLoaded(GroupKeys groupKey, ConcurrentHashMap<MK, E> group, Object row) {
+        MK mapKey = mapKeyOf((E) row);
         if (group.putIfAbsent(mapKey, (E) row) != null)
             throw new DataException(DATA_LOAD_FAILED, "group " + groupKey + " of " + entityName() + " has two rows with map key " + mapKey, null);
     }
@@ -246,7 +249,7 @@ public abstract class GroupRepository<K, E> {
     }
 
     @SuppressWarnings("unchecked")
-    private K mapKeyOf(E entity) { return (K) keys.mapKeyOf(entity); }
+    private MK mapKeyOf(E entity) { return (MK) keys.mapKeyOf(entity); }
 
     private String entityName() { return entityType.entityClass().getSimpleName(); }
 

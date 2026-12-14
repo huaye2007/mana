@@ -7,8 +7,8 @@
 
 | Repository | 内存里 | 按什么加载 | 例如 |
 | --- | --- | --- | --- |
-| `SingleRepository<K, E>` | `Map<K, E>`，按 `@Id` | id | 玩家、公会 |
-| `GroupRepository<K, E>` | `Map<GroupKeys, Map<K, E>>`：按 `@GroupKey` 的值分组，每组按 `@MapKey` 成一个 Map | 所有 `@GroupKey` 字段相等 | 玩家的物品、任务、邮件 |
+| `SingleRepository<ID, E>` | `Map<ID, E>`，按 `@Id` | id | 玩家、公会 |
+| `GroupRepository<MK, E>` | `Map<GroupKeys, Map<MK, E>>`：按 `@GroupKey` 的值分组，每组按 `@MapKey` 成一个 Map | 所有 `@GroupKey` 字段相等 | 玩家的物品、任务、邮件 |
 | `LogRepository<E>` | 不缓存 | 从不读回 | 物品流水、登录日志 |
 
 依赖 managame-common 和 [Caffeine](https://github.com/ben-manes/caffeine)，后者在内存里保存各 Repository 的实体。这个项目
@@ -55,8 +55,8 @@ public record ItemLog(long playerId, int configId, int delta) {}    // 日志可
 Repository 是只带类型参数、不用写方法的子类：
 
 ```java
-public class Players extends SingleRepository<Long, Player> {}
-public class Items extends GroupRepository<Integer, Item> {}    // K 是 @MapKey 字段的类型
+public class Players extends SingleRepository<Long, Player> {}  // @Id 是 long，ID 用 Long
+public class Items extends GroupRepository<Integer, Item> {}    // @MapKey 是 int，MK 用 Integer
 public class ItemLogs extends LogRepository<ItemLog> {}
 ```
 
@@ -90,7 +90,7 @@ data.close();                                            // 写完剩下的修�
   `items = new ConcurrentHashMap<>()` 加载回来还是 ConcurrentHashMap（`EntityField.valueType()` 把这个类型告诉 Mapper）。
 - **Key。** `@Id`、`@GroupKey`、`@MapKey` 字段是整数类型或 String，由应用分配（没有自增 id，因为插入是之后才写的），且永不
   修改。多个 GroupKey 或 MapKey 字段各需一个不同的 `order`：组 key 按这个顺序写成 `GroupKeys.of(a, b)`，map key 写成
-  `MapKeys.of(a, b)`，即各值用 `':'` 连接。
+  `MapKeys.of(a, b)`，即各值用 `':'` 连接。多个 `@MapKey` 字段组成联合键时，`MK` 使用 `String`。
   `@MapKey` 的组内唯一性只由 `GroupRepository` 在内存中检查。同组插入重复键会抛出 `IllegalStateException`，
   加载时发现重复键会报 `DATA_LOAD_FAILED`。这个注解不要求数据库建立索引或唯一约束。
 
