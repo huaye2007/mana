@@ -22,7 +22,7 @@ import org.openjdk.jmh.annotations.Warmup;
 /**
  * Changes written per second by {@code flush()}, through a mapper that reads every field and keeps nothing: what a
  * round costs the framework itself (taking the changes, grouping them by operation, batching, putting back), apart
- * from any database. {@value #ROWS} changed players per round.
+ * from any database. {@value #ROWS} changed players or items per round.
  */
 @State(Scope.Thread)
 @BenchmarkMode(Mode.Throughput)
@@ -34,6 +34,7 @@ public class WriteThroughputBenchmark {
     static final int ROWS = 1000;
     private final Player[] entities = new Player[ROWS];
     private final Item[] bag = new Item[ROWS];
+    private final Item[] oneGroup = new Item[ROWS];
     private DataFixture fixture;
     private Items items;
     private Players players;
@@ -46,11 +47,24 @@ public class WriteThroughputBenchmark {
             players.insert(entities[i]);
         }
         items = fixture.items();
-        for (int i = 0; i < ROWS; i++) items.insert(bag[i] = new Item(i, i, 0));
+        for (int i = 0; i < ROWS; i++) {
+            items.insert(bag[i] = new Item(i, i, 0));
+            items.insert(oneGroup[i] = new Item(ROWS + i, 2 * ROWS, i));
+        }
         fixture.data.flush();
     }
 
     @TearDown(Level.Trial) public void stop() { fixture.close(); }
+
+    /** One player's replacements span two default batches. */
+    @Benchmark @OperationsPerInvocation(ROWS) public void replaceInGroup() {
+        for (Item item : oneGroup) {
+            items.delete(item);
+            item.slot += item.slot < ROWS ? ROWS : -ROWS;
+            items.insert(item);
+        }
+        fixture.data.flush();
+    }
 
     /** Transfers to another group using a new object and the original id. */
     @Benchmark @OperationsPerInvocation(ROWS) public void transfer() {

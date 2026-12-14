@@ -32,9 +32,7 @@ import java.util.function.Predicate;
  * {@link LogWriter}, in rounds. In a round each change set and log queue with something waiting is written by one of
  * the write threads, so different types are written at once while one type is written by one thread at a time, in the
  * order its changes were made. A type's deletes are written first, so a row can take the unique value of one deleted in
- * the same round, then replacements, inserts and updates, in batches. The replacements of one group's rows are never
- * split, between batches or within one written in parts: rows that trade map keys only go through together, their
- * deletes before their inserts. Rounds never overlap.
+ * the same round, then replacements, inserts and updates, in batches. Rounds never overlap.
  *
  * <p>Retry transient failures once immediately. Split rejected batches into independent parts. Uncertain
  * writes that cannot be replayed and final failures go directly to the DataErrorHandler.
@@ -230,7 +228,7 @@ public final class ChangeWriter {
                 List<PendingChange> rows = byOperation.getOrDefault(operation, List.of());
                 for (int from = 0, to; from < rows.size(); from = to) {
                     if (round.expired()) return;
-                    to = endOfPart(rows, Math.min(rows.size(), from + batchSize), operation);
+                    to = from + Math.min(batchSize, rows.size() - from);
                     writeEntities(round, changes, operation, rows.subList(from, to));
                 }
             }
@@ -246,11 +244,10 @@ public final class ChangeWriter {
             changes.written.addAndGet(batch.size());
             round.written.addAndGet(batch.size());
             for (PendingChange row : batch) row.finished = true;
-        } else if (failure.split && endOfPart(batch, 1, operation) < batch.size()) {
-            for (int from = 0, to; from < batch.size(); from = to) {
+        } else if (failure.split && batch.size() > 1) {
+            for (PendingChange row : batch) {
                 if (round.expired()) return;
-                to = endOfPart(batch, from + 1, operation);
-                writeEntities(round, changes, operation, batch.subList(from, to));
+                writeEntities(round, changes, operation, List.of(row));
             }
         } else {
             changes.dropped.addAndGet(batch.size());
@@ -260,14 +257,6 @@ public final class ChangeWriter {
                 reportFailure(round, DATA_SAVE_FAILED, changes.type.entityClass(), operation, row.entityOrId(), failure.cause);
             }
         }
-    }
-
-    private static int endOfPart(List<PendingChange> rows, int end, DataOperation operation) {
-        if (operation == DELETE_INSERT) {
-            var group = rows.get(end - 1).group;
-            if (group != null) while (end < rows.size() && group.equals(rows.get(end).group)) end++;
-        }
-        return end;
     }
 
     /** A round of updates alone already has the list it needs, even for a long backlog. */

@@ -37,6 +37,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.bson.Document;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 
 /**
@@ -128,7 +130,7 @@ class MongoIntegrationTest {
                 assertEquals(0, database.getCollection("item").listIndexes().into(new ArrayList<>()).size(), "told to create nothing");
 
                 try (GameData data = GameData.builder().errorHandler(failure -> {}).repositories(new MongoEntityMapper(database), List.of(Items.class))
-                        .flushInterval(Duration.ofMinutes(1)).build()) {
+                        .batchSize(1).flushInterval(Duration.ofMinutes(1)).build()) {
                     Items items = data.repository(Items.class);
                     items.insert(new Item(1, 100, 0));
                     items.insert(new Item(2, 100, 1));
@@ -243,16 +245,18 @@ class MongoIntegrationTest {
         }
     }
 
-    @Test
-    void tradesSlotsInOneTransactionAndRollsBackAConflict() {
+    @ParameterizedTest
+    @ValueSource(ints = {1, 2})
+    void transactionsDoNotSpanBatchesAndRollBackConflicts(int batchSize) {
         try (MongoClient client = MongoClients.create(System.getenv("MANAGAME_DATA_MONGO_URI"))) {
             Document hello = client.getDatabase("admin").runCommand(new Document("hello", 1));
             assumeTrue(hello.containsKey("setName") || "isdbgrid".equals(hello.getString("msg")));
             MongoDatabase database = client.getDatabase("managame_it_" + UUID.randomUUID().toString().replace("-", ""));
             createUniqueSlotIndex(database);
             MongoEntityMapper mapper = MongoEntityMapper.builder(database).transactions(client).build();
-            try (GameData data = GameData.builder().repositories(mapper, List.of(Items.class)).errorHandler(failure -> {})
-                    .batchSize(1).flushInterval(Duration.ofMinutes(1)).shutdownTimeout(Duration.ofMillis(100)).build()) {
+            List<Object> rejected = new ArrayList<>();
+            try (GameData data = GameData.builder().repositories(mapper, List.of(Items.class)).errorHandler(failure -> rejected.add(failure.value()))
+                    .batchSize(batchSize).flushInterval(Duration.ofMinutes(1)).shutdownTimeout(Duration.ofMillis(100)).build()) {
                 Items items = data.repository(Items.class);
                 GroupKeys group = GroupKeys.of(100L);
                 items.insert(new Item(1, 100, 0));
@@ -263,6 +267,14 @@ class MongoIntegrationTest {
                 items.delete(items.get(group, 1));
                 items.insert(new Item(1, 100, 1));
                 items.insert(new Item(2, 100, 0));
+                if (batchSize == 1) {
+                    assertThrows(DataException.class, data::flush);
+                    assertEquals(2, rejected.size());
+                    items.evict(group);
+                    assertEquals(1, items.get(group, 0).uid);
+                    assertEquals(2, items.get(group, 1).uid);
+                    return;
+                }
                 data.flush();
                 items.evict(group);
                 assertEquals(2, items.get(group, 0).uid);

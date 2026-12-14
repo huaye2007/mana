@@ -104,8 +104,8 @@ public final class MongoEntityMapper implements EntityMapper {
         }
 
         /**
-         * Uses transactions for batches replacing multiple rows in the same group, to support swaps under an
-         * application-defined unique index. Pass the client that owns this database and keep it open until GameData
+         * Uses one transaction per batch replacing multiple rows in the same group. A transaction never spans
+         * batches or single-row retries. Pass the client that owns this database and keep it open until GameData
          * closes. Requires a replica set or sharded cluster. The default group index permits swaps without transactions.
          */
         public Builder transactions(MongoClient client) {

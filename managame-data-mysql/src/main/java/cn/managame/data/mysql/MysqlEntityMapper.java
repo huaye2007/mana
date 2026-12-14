@@ -28,7 +28,9 @@ import javax.sql.DataSource;
 /**
  * Keeps entities in one MySQL database, each entity type in its {@link Table}, a column per saved field named after
  * the field in snake case or by {@link Column}. While GameData is built, {@link #prepare} creates what a table lacks:
- * the table itself, the columns of fields added since, and a non-unique index on the group columns alone.
+ * the table itself, non-id columns for new fields, and a non-unique index on the group columns alone.
+ * Existing tables need a primary or unique key on the full id alone. String ids and group keys must use
+ * variable-length columns with utf8mb4_0900_bin collation. These checks apply even with schema creation off.
  * It never drops or changes anything. A mapper built with {@code createMissing(false)} creates nothing
  * and leaves the tables to the application. A field is kept by the rules, a scalar as a column of its own type and
  * anything else as JSON, unless the application's {@code columnCodecs} gives it a {@link ColumnCodec}. Add
@@ -99,8 +101,8 @@ public final class MysqlEntityMapper implements EntityMapper {
         }
 
         /**
-         * Whether the mapper creates what its tables lack while GameData is built: a table, the columns of fields added
-         * since, a non-unique index on just the group columns. True by default. It never drops or
+         * Whether the mapper creates what its tables lack while GameData is built: a table, non-id columns for new
+         * fields, a non-unique index on just the group columns. True by default. It never drops or
          * changes anything. With false the tables are the application's alone: a missing table or column fails the
          * build, and a grouped type's table without an index on its group columns is warned of.
          */

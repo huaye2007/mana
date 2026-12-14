@@ -210,17 +210,16 @@ Every `flushInterval` (1 second) a round writes what changed since the last one:
   throws on the calling thread. A row changed while a round is writing it is written again by the next round.
 - **Types are written in parallel**, each entity type by one of `writeThreads` (4) threads at a time, so the
   changes of a row are written in order. A type's deletes are written first, so a row can take the unique value of one
-  deleted in the same round. Changes go to the mapper in batches of `batchSize` (500), one operation per batch. The
-  replacements of one group's rows always go in one batch, which grows past `batchSize` for them: rows that trade map
-  keys, such as items moved to each other's slots, only go through together, their deletes before their inserts.
+  deleted in the same round. Changes go to the mapper in batches of `batchSize` (500), one operation per batch.
+  The same limit applies to replacements. A group can span several batches. If a write fails or the process
+  stops between batches, some rows of the group may have been saved while others still hold their old values.
 - **Moving between groups.** Delete the old entity and insert a new object with the destination group and a copy
   of the data. The copy may keep the id or use a new one. A round takes grouped inserts and deletes at the same
   boundary across segments, so a later insert cannot overtake the source delete. The two calls are still separate.
   The application coordinates release and reuse of business keys such as names independently of these writes.
 - **Transient failures.** When `isRetryable` returns true, the writer immediately retries the same operation once.
   An `INSERT` stays an `INSERT`. A second transient failure ends the attempt for that batch.
-- **Rejected batches.** Try each row separately, keeping the replacements of one group together. A single row
-  or an indivisible group that is rejected goes straight to `DataErrorHandler`. Other batches continue.
+- **Rejected batches.** Try each row separately. A rejected row goes to `DataErrorHandler`. Other batches continue.
 - **Unknown results.** If a write may already have committed and replay could do harm, the mapper or writer
   throws `UnknownWriteResultException`. The entire batch goes to the handler without retry or splitting.
   Check the destination before trying such a write again.
@@ -400,8 +399,8 @@ acknowledgement or refuse bad rows. They cover:
 - writing inserts, updates and deletes; loading once and keeping the entity; remembering ids that do not exist;
 - a row changed many times written once, inserted and deleted written not at all, deleted and inserted replaced;
 - groups: loading, changing, keys of several fields, an evicted group coming back with its unwritten changes, an item
-  moved to another slot or to another group with its id coming back where it is now, items that trade slots written
-  wherever a batch ends and together when a batch is written in parts;
+  moved to another slot or to another group with its id coming back where it is now, replacements split at
+  the batch limit and retried individually on rejection;
 - one load for threads asking for the same id or group at once; unused entries leaving memory, and an evicted entity
   coming back unwritten as the same instance;
 - `getAll`: one load of the ids neither in memory nor changed, a `get` and a `getAll` loading one id at once ending with

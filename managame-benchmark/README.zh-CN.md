@@ -12,7 +12,7 @@
 | `cn.managame.benchmark.rpc` | `CallThroughputBenchmark`、`CallLatencyBenchmark`、`NotifyThroughputBenchmark`，以及对应的 `…ProcessBenchmark` | 多个请求在途时每秒应答的调用数和处理的通知数，以及单个调用的往返时间 |
 | `cn.managame.benchmark.rpc` | `CallPressureBenchmark` | 比较连续键和低 10 位固定的键在四条连接上的吞吐，以及已有 0、3072、4095 个调用等待时 64 字节请求的往返延迟 |
 | `cn.managame.benchmark.ai` | `ToolInvokeBenchmark`、`SseParserBenchmark`、`AiHttpBenchmark`、`AiHttpProcessBenchmark` | 直接调用 `McpTools` 的开销（无参、显式参数、DTO record、带拦截器、带指标；ns/op）、W3C SSE 增量解析开销，以及回环 HTTP 下 `AiClient.call`、`AiClient.stream` 与 `McpHttpHandler`（`tools/call`）在单进程和双进程下的每秒吞吐 |
-| `cn.managame.benchmark.data` | `RepositoryBenchmark`、`UpdateThroughputBenchmark`、`WriteThroughputBenchmark`、`LogThroughputBenchmark` | 实体都在内存里时业务线程的开销（读取玩家或背包，登记玩家或背包里一件物品的修改，实体在手里或在同一次调用里按 key 取出；ns/op），四个线程同时登记修改的每秒次数，经一个什么都不保存的 Mapper 每秒写出的玩家更新数和新建对象保留原 id 的跨组道具转移数，以及四个线程入队、经一个什么都不保存的 Writer 写出的每秒日志数：不含数据库的 managame-data 自身开销 |
+| `cn.managame.benchmark.data` | `RepositoryBenchmark`、`UpdateThroughputBenchmark`、`WriteThroughputBenchmark`、`LogThroughputBenchmark` | 实体都在内存里时业务线程的开销（读取玩家或背包，登记玩家或背包里一件物品的修改，实体在手里或在同一次调用里按 key 取出；ns/op），四个线程同时登记修改的每秒次数，经一个什么都不保存的 Mapper 每秒写出的玩家更新数、同组道具分批替换数和新建对象保留原 id 的跨组道具转移数，以及四个线程入队、经一个什么都不保存的 Writer 写出的每秒日志数：不含数据库的 managame-data 自身开销 |
 | `cn.managame.benchmark.mysql` | `SaveThroughputBenchmark` | 经 managame-data-mysql 每秒写入 MySQL 模式的内存 H2 数据库的行数：更新，以及插入加删除 |
 | `cn.managame.benchmark.mysqlserver` | `SaveBenchmark`、`LoadBenchmark` | 对真实 MySQL（`MANAGAME_DATA_MYSQL_URL`、`_USER`、`_PASSWORD`）：每秒写入的行数（标量列、JSON 列、每轮更新 1、8、32 或 1,000 个分组道具、插入加删除），以及 8 个线程每秒冷加载的实体数（按 id、`getAll` 8 或 100 个、一组 20 个） |
 | `cn.managame.benchmark.mongo` | `SaveBenchmark`、`LoadBenchmark` | 同样的测试，对真实 MongoDB（`MANAGAME_DATA_MONGO_URI`） |

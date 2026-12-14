@@ -50,6 +50,18 @@ class PreloadTest {
     private Set<Long> playerIds() { return players.all().stream().map(player -> player.id).collect(Collectors.toSet()); }
 
     @Test
+    void rejectsDuplicateMapKeysDuringDirectPreload() {
+        MemoryMapper repeated = new MemoryMapper() {
+            @Override public List<Object> loadTable(EntityType type) {
+                return List.of(new Item(1, 10, 1, 1, 1), new Item(2, 20, 1, 1, 1), new Item(3, 10, 1, 1, 1));
+            }
+        };
+        DataException failure = assertThrows(DataException.class, () -> GameData.builder().errorHandler(new ReportedFailures())
+                .preloadedRepositories(repeated, List.of(Items.class)).build());
+        assertEquals(DATA_LOAD_FAILED, failure.errorCode());
+    }
+
+    @Test
     void loadsTheWholeTableAtBuildAndNeverAsksAgain() {
         assertEquals(2, database.tableLoads.get());
         int askedBefore = database.loads.get() + database.bulkLoads.get();   // by the server that ran before

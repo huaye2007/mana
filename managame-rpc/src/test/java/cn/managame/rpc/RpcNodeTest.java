@@ -474,8 +474,9 @@ class RpcNodeTest {
         RpcNode restarted = start(node(1, "world").listen(LOOPBACK));
         proxy.target(restarted.port());
         proxy.cut(); // a restart: a new instance
-        await(() -> peer.isConnected() && peer.incarnation() == restarted.incarnation());
-        assertTrue(drain(events).contains("game connected 1 restarted with 1"));
+        await(() -> events.contains("game connected 1 restarted with 1"));
+        assertTrue(peer.isConnected());
+        assertEquals(restarted.incarnation(), peer.incarnation());
         assertEquals(1, metrics.count("managame.rpc.peer.restarts", "node", "1"));
         assertEquals(2, metrics.count("managame.rpc.peer.disconnects", "node", "1"), "the reconnect and the restart");
         peer.call(RpcRequest.of(ECHO, text("again")), recorder());
@@ -1239,12 +1240,6 @@ class RpcNodeTest {
         T item = queue.poll(10, TimeUnit.SECONDS);
         if (item == null) fail("Nothing arrived in time");
         return item;
-    }
-
-    private static List<String> drain(BlockingQueue<String> queue) {
-        List<String> items = new ArrayList<>();
-        queue.drainTo(items);
-        return items;
     }
 
     private static void await(BooleanSupplier condition) {

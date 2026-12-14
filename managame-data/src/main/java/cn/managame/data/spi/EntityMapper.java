@@ -58,8 +58,8 @@ public interface EntityMapper {
 
     /**
      * Whether to retry the same batch and operation once immediately. The default recognizes JDBC, network and
-     * timeout failures and concurrent modification. Rejected batches are tried one row at a time, keeping a
-     * group's replacements together. Final failures go to the DataErrorHandler.
+     * timeout failures and concurrent modification. Rejected batches are tried one row at a time.
+     * Final failures go to the DataErrorHandler.
      */
     default boolean isRetryable(Throwable failure) { return RetryableFailures.isRetryable(failure); }
 }

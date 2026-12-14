@@ -46,9 +46,18 @@ While GameData is built, `MysqlEntityMapper` creates what an entity's table lack
 added to one, needs no SQL written by hand:
 
 - **The table**, when there is none, with the `@Id` column as its primary key.
-- **The columns of fields added since**, each with `ALTER TABLE ... ADD COLUMN`.
+- **Columns for new fields** other than `@Id`, each with `ALTER TABLE ... ADD COLUMN`.
 - **A non-unique index for group loads** on the `@GroupKey` columns alone, in annotation order. An existing index
   that starts with all group columns already supports these lookups.
+
+An existing table needs a primary or unique key on the full `@Id` column alone. A compound key or a unique
+index on a string prefix is insufficient. Missing ids, missing uniqueness or unreadable index metadata fail the build with
+`DATA_LOAD_FAILED`, including with `createMissing(false)`. Populate unique ids and add the constraint before starting.
+
+For String `@Id` and `@GroupKey` fields, the mapper creates variable-length columns with MySQL's
+`utf8mb4_0900_bin` collation. This preserves differences in case, accents and trailing spaces. The server must
+support this collation. Check existing String keys before upgrading. An incompatible column fails the build and
+must be migrated by the application. Ordinary text columns keep their usual collation.
 
 `@MapKey` identifies an entry in the group's in-memory map. The mapper stores the field without creating an index
 or enforcing uniqueness for it. A compound unique index created by an earlier version remains in effect. To retire
@@ -132,14 +141,14 @@ larger batches use up to 100 rows per statement. `loadTable` reads a preloaded t
   Each retry preserves the original operation, including INSERT. If the commit result is unknown, the writer
   reports each entry with `UnknownWriteResultException` without replaying the batch. A connection close failure
   after an acknowledged commit does not repeat the write. In a replacement batch all deletes
-  precede all inserts in one transaction. Items that trade slots stay together even if the application has
-  a unique index on `(player_id, slot)`.
+  precede all inserts in one transaction. Replacements also respect `batchSize`. An application-defined
+  unique index on group and slot can reject a swap split across batches or retried one row at a time.
 - **INSERT** uses a JDBC batch. With `rewriteBatchedStatements=true`, the driver can combine the rows.
 - **UPDATE** writes by id. Grouped types update only mutable columns. For other types the mapper batches
   `INSERT ... ON DUPLICATE KEY UPDATE` when the id is unique and every unique index includes it.
   For grouped types and tables with other unique keys, MySQL 8.0.19 or later can join the table with
   [VALUES ROW](https://dev.mysql.com/doc/refman/8.0/en/values.html) by id for batches of eight or more integer or
-  long ids. Each statement updates up to 100 rows. For other cases and when the indexes cannot be read, the mapper
+  long ids. Each statement updates up to 100 rows. For other cases the mapper
   batches `UPDATE ... WHERE id = ?`. When counts are uncertain, the mapper checks ids in batches and inserts missing
   rows in the same transaction. A unique value owned by another id causes a conflict.
 - **DELETE** uses one id or a batch of `IN` statements of up to 100 ids each.
@@ -148,8 +157,8 @@ larger batches use up to 100 rows per statement. `loadTable` reads a preloaded t
   a lock wait (1205), a read-only server (errors
   1290, 1792, 1836), the disk or a table full (1021, 1114), out of memory or resources (1037, 1038, 1041), the user's
   connections or resources used up (1203, 1226) and a statement killed (1317). Retry the batch once immediately
-  for these failures before commit or a definite rollback. A rejected batch is split into individual writes with
-  each group's replacements kept together. Final failures go to `DataErrorHandler` in the same round.
+  for these failures before commit or a definite rollback. A rejected batch is split into individual writes.
+  Final failures go to `DataErrorHandler` in the same round.
   `MysqlLogWriter` uses the same rules, including the protection against duplicate logs after a lost commit reply.
 - Keep the pool larger than GameData's `writeThreads` plus the loads that run at once.
 
@@ -213,8 +222,8 @@ Install managame-common and managame-data first. The tests run against H2 in MyS
 through GameData, covering rows with JSON columns, loading JSON into the initialized collection, a preloaded table,
 `getAll` of more ids
 than one SELECT names, updates of many rows
-in one batch, groups and a unique slot reused through deletes first, items that trade unique slots written wherever a
-batch ends, a bad row dropped and the others written,
+in one batch, group loads, slot swaps across batches with a plain group index, rollback on a unique constraint
+violation, a bad row dropped and the others written,
 immediate retries after connection failures, final failure reporting, no replay after an uncertain commit,
 an updated row no longer stored written again, mappings refused at build, a table created for an entity
 that has none, the columns of fields added since with the constructor's values in the rows stored before, a grouped

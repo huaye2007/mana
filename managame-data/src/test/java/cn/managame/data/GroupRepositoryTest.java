@@ -45,7 +45,7 @@ class GroupRepositoryTest {
     }
 
     @Test
-    void aRejectedDeleteAndConflictingInsertsAreReportedWithoutBlockingOtherRows() {
+    void aRejectedDeleteDoesNotBlockOtherIdsAndARepeatedMapKeyFailsOnLoad() {
         List<Object> attempted = new ArrayList<>();
         MemoryMapper storage = new MemoryMapper() {
             boolean rejectDelete = true;
@@ -70,11 +70,13 @@ class GroupRepositoryTest {
             bag.insert(new Item(3, 9, 1, 102, 1)); // independent
             assertThrows(DataException.class, other::flush);
             assertTrue(attempted.contains(1L));
-            assertEquals(List.of(1L, 3L), storage.rows(Item.class).stream().map(row -> row.get("uid")).toList());
+            assertEquals(List.of(1L, 2L, 3L), storage.rows(Item.class).stream().map(row -> row.get("uid")).sorted().toList());
             assertEquals(0, other.stats().entities().getFirst().waiting());
             other.flush();
-            assertEquals(3, failures.all().size());
-            assertEquals(2, storage.rows(Item.class).size());
+            assertEquals(2, failures.all().size());
+            GroupKeys group = GroupKeys.of(7L);
+            bag.evict(group);
+            assertThrows(DataException.class, () -> bag.getGroup(group));
         }
     }
 
@@ -232,20 +234,52 @@ class GroupRepositoryTest {
     }
 
     @Test
-    void writesItemsThatTradeSlotsWhereverABatchEnds() {
+    void independentReplacementsRespectBatchSizeAndIsolateOneBadRow() {
+        List<Integer> sizes = new ArrayList<>();
+        MemoryMapper stored = new MemoryMapper() {
+            @Override public void write(EntityType type, DataOperation operation, List<? extends Change> batch)
+                    throws ConnectException, InterruptedException {
+                sizes.add(batch.size());
+                super.write(type, operation, batch);
+            }
+        };
+        ReportedFailures failures = new ReportedFailures();
+        try (GameData small = GameData.builder().errorHandler(failures).repositories(stored, List.of(Items.class))
+                .flushInterval(Duration.ofMinutes(1)).batchSize(2).build()) {
+            Items bag = small.repository(Items.class);
+            GroupKeys key = GroupKeys.of(100L);
+            for (int i = 1; i <= 6; i++) stored.put(Item.class, new Item(i, 100, i, 1, 1));
+            stored.badRows = entity -> ((Item) entity).amount < 0;
+            for (int i = 1; i <= 6; i++) {
+                bag.delete(bag.get(key, i));
+                bag.insert(new Item(i, 100, i, 1, i == 4 ? -1 : 2));
+            }
+            assertThrows(DataException.class, small::flush);
+            assertEquals(List.of(1, 1, 2, 2, 2), sizes.stream().sorted().toList());
+            assertEquals(1, failures.all().size());
+            assertEquals(4, ((Item) failures.all().getFirst().value()).uid);
+            bag.evict(key);
+            for (int i = 1; i <= 6; i++) assertEquals(i == 4 ? 1 : 2, bag.get(key, i).amount);
+        }
+    }
+
+    @Test
+    void splitsReplacementsAtTheBatchLimitEvenWithinOneGroup() {
         MemoryMapper stored = new MemoryMapper();
-        try (GameData twoABatch = GameData.builder().errorHandler(new ReportedFailures()).repositories(stored, List.of(Items.class))
+        try (GameData twoABatch = GameData.builder().errorHandler(new ReportedFailures())
+                .repositories(stored, List.of(Items.class))
                 .flushInterval(Duration.ofMinutes(1)).batchSize(2).build()) {
             for (long uid = 1; uid <= 3; uid++) stored.put(Item.class, new Item(uid, 100, (int) uid - 1, 5001, 1));
             tradeSlots(twoABatch.repository(Items.class), 100);
-            twoABatch.flush();   // one write of the three: none can take its slot before the others have left theirs
+            twoABatch.flush();
+            assertEquals(2, stored.writes.get());
         }
         assertEquals(List.of(List.of(1L, 1), List.of(2L, 2), List.of(3L, 0)),
                 stored.rows(Item.class).stream().map(row -> List.of(row.get("uid"), row.get("slot"))).sorted(java.util.Comparator.comparing(row -> (Long) row.get(0))).toList());
     }
 
     @Test
-    void writesAGroupsReplacementsTogetherWhenABatchIsWrittenInParts() {
+    void retriesEachReplacementOnceAfterARejectedBatch() {
         MemoryMapper stored = new MemoryMapper();
         ReportedFailures reported = new ReportedFailures();
         try (GameData oneBatch = GameData.builder().errorHandler(reported).repositories(stored, List.of(Items.class))
@@ -261,7 +295,8 @@ class GroupRepositoryTest {
             bags.insert(refused);   // a replacement the database refuses, in the batch of the three
 
             assertThrows(DataException.class, oneBatch::flush);
-            assertEquals(1, reported.all().size(), "the three went in together, so the database works and the fourth is refused for what it is");
+            assertEquals(5, stored.writes.get(), "one batch followed by four single writes");
+            assertEquals(1, reported.all().size());
             assertSame(refused, reported.all().getFirst().value());
         }
         assertEquals(List.of(List.of(1L, 1), List.of(2L, 2), List.of(3L, 0), List.of(9L, 0)),

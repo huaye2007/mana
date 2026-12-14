@@ -25,8 +25,7 @@ final class MysqlColumn {
 
     final EntityField field;
     final String name;
-    /** What follows the column's name in a CREATE TABLE or an ADD COLUMN: its type, whether it may be NULL, its DEFAULT. */
-    final String definition;
+    private final String columnType, constraints;
     private final ColumnCodec codec;
 
     /**
@@ -44,10 +43,23 @@ final class MysqlColumn {
         if (own == null && scalar == null && jsonCodec == null)
             throw new IllegalStateException(field.field() + " is saved as JSON, which needs a JsonCodec");
         codec = own != null ? own : scalar != null ? scalar : jsonColumn(jsonCodec, field.valueType());
-        String type = column == null || column.type().isEmpty() ? codec.columnType() : column.type();
+        columnType = column == null || column.type().isEmpty() ? codec.columnType() : column.type();
         String defaultValue = column != null && !column.defaultValue().isEmpty() ? column.defaultValue()
                 : field.type().isPrimitive() && !key ? literal(encode(newInstance)) : null;
-        definition = type + (key || field.type().isPrimitive() ? " NOT NULL" : "") + (defaultValue == null || key ? "" : " DEFAULT " + defaultValue);
+        constraints = (key || field.type().isPrimitive() ? " NOT NULL" : "") + (defaultValue == null || key ? "" : " DEFAULT " + defaultValue);
+    }
+
+    /** A lookup by String must distinguish case, accents and trailing spaces just as Java does. */
+    String definition(boolean exactString) {
+        String type = columnType;
+        if (exactString) {
+            String upper = type.toUpperCase(Locale.ROOT);
+            if (!upper.contains("COLLATE")) {
+                if (!upper.contains("CHARACTER SET") && !upper.contains("CHARSET")) type += " CHARACTER SET utf8mb4";
+                type += " COLLATE utf8mb4_0900_bin";
+            }
+        }
+        return quotedName() + " " + type + constraints;
     }
 
     /** The column value of the entity's field, as JDBC binds it. */

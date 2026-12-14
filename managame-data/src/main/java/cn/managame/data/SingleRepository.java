@@ -18,12 +18,10 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -75,8 +73,10 @@ public abstract class SingleRepository<K, E> {
     }
 
     /** Reads the whole table into memory; GameData calls it while building a preloaded repository. */
-    final void preload() {
-        for (Object row : loadTable()) entities.asMap().put(keys.idOf(row), row);
+    final int preload() {
+        List<Object> rows = loadTable();
+        for (Object row : rows) entities.asMap().put(keys.idOf(row), row);
+        return rows.size();
     }
 
     /** The entity, from memory or loaded while this thread waits; null when the database has none. */
@@ -93,22 +93,31 @@ public abstract class SingleRepository<K, E> {
      */
     @SuppressWarnings("unchecked")
     public final Map<K, E> getAll(Collection<? extends K> ids) {
-        Map<Object, Object> found = new LinkedHashMap<>();   // in the order asked, null until loaded
-        Set<Object> missing = new HashSet<>();
+        Map<Object, Object> found = LinkedHashMap.newLinkedHashMap(ids.size());
+        List<Object> missing = null;
+        boolean omitted = false;
         for (K id : ids) {
             Object key = keys().checkKeyType(id);
             if (found.containsKey(key)) continue;
             Object entity = entities.getIfPresent(key);
             found.put(key, entity);
-            if (entity == null) missing.add(key);
+            if (entity == null && !preloaded) {
+                if (missing == null) missing = new ArrayList<>();
+                missing.add(key);
+            } else if (entity == null || entity == NOT_FOUND) omitted = true;
         }
-        // Not Caffeine's getAll, which puts what it loads over what other threads stored meanwhile.
-        if (!preloaded && !missing.isEmpty())
-            loadAll(missing).forEach((id, loaded) -> {
-                Object stored = entities.asMap().putIfAbsent(id, loaded);
-                found.put(id, stored != null ? stored : loaded);
-            });
-        found.values().removeIf(entity -> entity == null || entity == NOT_FOUND);
+        // Preserve an instance another thread stored while the mapper was reading.
+        if (missing != null) {
+            Map<Object, Object> loaded = loadAll(missing);
+            for (Object id : missing) {
+                Object value = loaded.getOrDefault(id, NOT_FOUND);
+                Object stored = entities.asMap().putIfAbsent(id, value);
+                Object entity = stored != null ? stored : value;
+                if (entity == NOT_FOUND) found.remove(id);
+                else found.put(id, entity);
+            }
+        }
+        if (omitted) found.values().removeIf(entity -> entity == null || entity == NOT_FOUND);
         return (Map<K, E>) (Map<?, ?>) found;
     }
 
@@ -231,8 +240,8 @@ public abstract class SingleRepository<K, E> {
     }
 
     /** Each id's newest state as {@link #load} gives it, those without a change not yet written read in one call. */
-    private Map<Object, Object> loadAll(Set<Object> ids) {
-        Map<Object, Object> loaded = new HashMap<>();
+    private Map<Object, Object> loadAll(List<Object> ids) {
+        Map<Object, Object> loaded = HashMap.newHashMap(ids.size());
         List<Object> unchanged = new ArrayList<>(ids.size());
         for (Object id : ids) {
             PendingChange change = changes.find(id);
@@ -247,7 +256,6 @@ public abstract class SingleRepository<K, E> {
             throw new DataException(DATA_LOAD_FAILED, "cannot load " + unchanged.size() + " of " + entityName(), e);
         }
         for (Object row : rows) loaded.putIfAbsent(keys.idOf(row), row);
-        for (Object id : unchanged) loaded.putIfAbsent(id, NOT_FOUND);
         return loaded;
     }
 
