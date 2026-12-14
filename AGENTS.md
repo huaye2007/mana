@@ -197,8 +197,8 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   differently; every node hears its peers connect and disconnect through its one `RpcHandler`, which also receives
   their messages, as network's `ConnectionHandler` hears a connection open, read and close: there is no separate
   listener, and it is where an application clears what it kept for a peer that left.
-- data names and decisions the maintainer made: `GameData` with `GameData.builder()`, `SingleRepository<K, E>`
-  (by `@Id`), `GroupRepository<K, E>` (groups by `@GroupKey`, `GroupKeys.of(...)`, a map per group by `@MapKey`,
+- data names and decisions the maintainer made: `GameData` with `GameData.builder()`, `SingleRepository<ID, E>`
+  (by `@Id`), `GroupRepository<MK, E>` (groups by `@GroupKey`, `GroupKeys.of(...)`, a map per group by `@MapKey`,
   `MapKeys.of(...)` for several), `LogRepository<E>`, repositories as empty subclasses the builder creates, registered
   as a collection with the `EntityMapper` or `LogWriter` that keeps them (`repositories(mapper, types)`,
   `logRepositories(writer, types)`). managame-data knows no database: MySQL and MongoDB are projects of their own

@@ -8,8 +8,8 @@ there is a repository for each, plus one for logs:
 
 | Repository | In memory | Loaded by | For example |
 | --- | --- | --- | --- |
-| `SingleRepository<K, E>` | `Map<K, E>` by `@Id` | the id | players, guilds |
-| `GroupRepository<K, E>` | `Map<GroupKeys, Map<K, E>>`: groups by their `@GroupKey` values, each a map by `@MapKey` | every `@GroupKey` field equal | a player's items, quests, mails |
+| `SingleRepository<ID, E>` | `Map<ID, E>` by `@Id` | the id | players, guilds |
+| `GroupRepository<MK, E>` | `Map<GroupKeys, Map<MK, E>>`: groups by their `@GroupKey` values, each a map by `@MapKey` | every `@GroupKey` field equal | a player's items, quests, mails |
 | `LogRepository<E>` | nothing | never read back | item flows, logins |
 
 Depends on managame-common and [Caffeine](https://github.com/ben-manes/caffeine), which keeps the repositories'
@@ -57,8 +57,8 @@ public record ItemLog(long playerId, int configId, int delta) {}    // a log can
 A repository is a subclass with its type arguments and nothing else:
 
 ```java
-public class Players extends SingleRepository<Long, Player> {}
-public class Items extends GroupRepository<Integer, Item> {}    // K is the @MapKey field's type
+public class Players extends SingleRepository<Long, Player> {}  // ID is Long for @Id long
+public class Items extends GroupRepository<Integer, Item> {}    // MK is Integer for @MapKey int
 public class ItemLogs extends LogRepository<ItemLog> {}
 ```
 
@@ -95,7 +95,7 @@ data.close();                                            // writes what is left
 - **Keys.** `@Id`, `@GroupKey` and `@MapKey` fields are integral or String, assigned by the application (there are no
   auto-increment ids, since inserts are written later) and never changed. Several GroupKey or MapKey fields each need a
   distinct `order`: the group key is then `GroupKeys.of(a, b)` in that order, and the map key `MapKeys.of(a, b)`, the
-  values joined by `':'`.
+  values joined by `':'`. With several `@MapKey` fields, `MK` is `String`.
   `GroupRepository` checks `@MapKey` uniqueness in memory. Inserting a duplicate in a group throws
   `IllegalStateException`. Loading a group with duplicate map keys fails with `DATA_LOAD_FAILED`. The annotation
   does not request a database index or unique constraint.
