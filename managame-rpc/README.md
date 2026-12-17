@@ -154,9 +154,9 @@ RpcHandler handler = (rpcPeer, connection, msg) -> {
   to `rpcPeer.reply`, at once or later from any thread. Only the first answer counts; the caller drops later ones.
 - **`rpcPeer.reply(connection, response)`** writes the answer even when the connection is busy: the work behind it is
   done, and dropping it would leave the caller unsure whether it was. When that connection has closed by then, it
-  writes the answer on another connection up of the same running instance of the peer. It returns `ACCEPTED`, or
-  `INACTIVE` and releases the answer when that instance has no connection up, as while its only connection is
-  dialed again; the caller's call failed with `RPC_UNAVAILABLE` when that last connection closed. An answer larger
+  tries another connection of the same running instance while the peer has stayed connected. Once the last
+  connection closes, pending calls fail with `RPC_UNAVAILABLE`. A late reply on the old connection returns
+  `INACTIVE` and releases the response even after the peer reconnects. An answer larger
   than this node's largest frame goes out as `RPC_PROTOCOL_ERROR` instead.
 - Handshakes, heartbeats and answers to this node's own calls never reach the handler: the node handles them,
   and each answer goes to its call's callback.
@@ -192,7 +192,8 @@ The application drives membership from its own configuration or service discover
 - **`node.removePeer(id)`** forgets a peer, dialed or dialing in: its waiting calls fail with `RPC_UNAVAILABLE`,
   dialing stops and its connections close. The node dialing in afterwards joins as a new peer. Peers that dial in
   stay known until removed, so a cluster whose nodes come and go under new ids removes them as service discovery
-  sees them leave.
+  sees them leave. The node keeps the request ID sequence for each peer ID until shutdown. Recreating a peer
+  continues that sequence so a reply already in transit cannot complete the new peer's first call.
 - **`node.peer(id)`** is the peer with that id or null; **`node.peers()`** a snapshot of all.
 
 ### Connecting and disconnecting

@@ -30,8 +30,8 @@ import java.util.Objects;
  * locked; the timer keeps no groups. So a group's timers run on the route of the task that sets them: outside a task its
  * methods throw IllegalStateException, and a context of another route IllegalArgumentException. Cancelled on their
  * route, a timer cancelled or replaced never runs afterwards, even when a firing already waits there. A timer due once
- * that never runs, refused by an interceptor or due after the runtime shut down, stays under its key until that is set
- * again or cancelled.
+ * refused by an interceptor leaves the group before its refusal callback. After runtime shutdown the timer thread
+ * leaves the group's keys alone.
  */
 public final class TimerGroup {
     private final GameTimer timer;
@@ -51,9 +51,16 @@ public final class TimerGroup {
     public <C extends Context> Scheduled after(C context, Object key, Duration delay, GameTask<? super C> task) {
         check(context, key);
         Objects.requireNonNull(task, "task");
-        return replace(key, timer.after(context, delay, fired -> {
-            timers.remove(key);   // before the task, which may set the key again
-            task.run(fired);
+        return replace(key, timer.after(context, delay, new GameTask<C>() {
+            @Override public void run(C fired) throws Exception {
+                timers.remove(key);   // before the task, which may set the key again
+                task.run(fired);
+            }
+
+            @Override public void refused(C fired) {
+                if (Context.hasCurrent()) timers.remove(key);
+                task.refused(fired);
+            }
         }, task));
     }
 

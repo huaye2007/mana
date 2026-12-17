@@ -16,6 +16,8 @@
   ```
 - [ClientMain](src/main/java/cn/managame/example/client/ClientMain.java)：示例 TCP 客户端，连接游戏服完成登录并经跨服 RPC 进入世界。
 
+每个游戏服由 Spring 管理一个 `SnowflakeIdGenerator`，新角色和所有 AI 审计日志共用它。使用 `IdLayout.DEFAULT` 时，各游戏服的 `rpc.node` 应互不重复，取值范围为 0–1023。已有用户再次登录同一区服时沿用已保存的角色 ID。
+
 ## 运行测试
 
 先从仓库根目录安装框架组件，再在本目录执行：

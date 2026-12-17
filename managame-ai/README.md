@@ -171,7 +171,10 @@ NetworkServer mcpServer = NetworkServer.start(8082,
   Queued and asynchronous invocations enforce a 30s default safety timeout (`McpTools.DEFAULT_TIMEOUT`), narrowed
   automatically by incoming `X-Ai-Timeout-Ms` headers when present. `@McpTool` publishes `readOnlyHint`,
   `destructiveHint` (`destructive = true` for high-risk actions), `idempotentHint` and `openWorldHint: false`.
-  `tools.close()` aborts in-flight async calls with `AI_CLOSED` so HTTP exchanges never hang.
+  `tools.close()` aborts in-flight async calls with `AI_CLOSED`.
+- If a timeout or shutdown wins while an interceptor is in `before`, delivery waits for that method to return or
+  throw. Interceptors whose `before` returned true run `after` in reverse order, then the caller receives the
+  winning result once. A later exception cannot replace it.
 - **Context, interceptors and I/O isolation**: `McpToolContext` carries mutable `Metadata` (`put` / `metadata()`) across
   `before`, the tool, and `after`; `McpToolCall.rawArgumentsJson()` exposes the verbatim JSON arguments slice for audit
   logging or RPC forwarding. When an async tool calls `ctx.reply` from an external I/O thread (such as an RPC

@@ -7,7 +7,9 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import cn.managame.FrameworkErrorCodes;
+import cn.managame.IdGenerator;
 import cn.managame.Metadata;
+import cn.managame.SequenceIdGenerator;
 import cn.managame.ai.AiResult;
 import cn.managame.data.GameData;
 import cn.managame.example.DomainConstant;
@@ -221,8 +223,10 @@ class GameServerWithSpringAiIntegrationTest {
                 int mcpWriteRows = 0;
                 try (Connection conn = game2Ctx.getBean(DataSource.class).getConnection();
                      Statement stmt = conn.createStatement();
-                     ResultSet rs = stmt.executeQuery("SELECT kind, name, code, tokens FROM ai_audit_log")) {
+                     ResultSet rs = stmt.executeQuery("SELECT id, kind, name, code, tokens FROM ai_audit_log ORDER BY id")) {
+                    long nextId = 1;
                     while (rs.next()) {
+                        assertEquals(nextId++, rs.getLong("id"), "MCP, NPC and GM must share the game's ID generator");
                         String kind = rs.getString("kind");
                         auditKinds.add(kind);
                         if ("MCP_WRITE".equals(kind) && "grant_item".equals(rs.getString("name"))) {
@@ -378,6 +382,8 @@ class GameServerWithSpringAiIntegrationTest {
                 "mysql.url", jdbcUrl,
                 "mysql.user", "sa",
                 "mysql.password", "test")));
+        // A deterministic sequence makes independent generators visible even when calls land in different milliseconds.
+        ctx.registerBean("testIds", IdGenerator.class, () -> new SequenceIdGenerator(), bean -> bean.setPrimary(true));
         ctx.register(GameServerApp.class);
         ctx.refresh();
         return ctx;

@@ -23,7 +23,7 @@ class PendingCallsTest {
     private static Call call(PendingCalls calls) { return call(calls, (request, response) -> {}); }
 
     @Test void callsGetIdsOfTheirOwnAndAreTakenOutOnce() {
-        PendingCalls calls = new PendingCalls(4, code -> {});
+        PendingCalls calls = new PendingCalls(4, new AtomicInteger(), code -> {});
         Call first = call(calls), second = call(calls);
         assertTrue(calls.add(first));
         assertTrue(calls.add(second));
@@ -39,7 +39,7 @@ class PendingCallsTest {
     }
 
     @Test void theLimitHoldsAndIdsSkipTakenSlots() {
-        PendingCalls calls = new PendingCalls(3, code -> {});
+        PendingCalls calls = new PendingCalls(3, new AtomicInteger(), code -> {});
         Call stuck = call(calls);
         calls.add(stuck);
         for (int i = 0; i < 2; i++) assertTrue(calls.add(call(calls)));
@@ -62,7 +62,7 @@ class PendingCallsTest {
     }
 
     @Test void reusingTheLastPermitDoesNotScanEveryWaitingCall() {
-        PendingCalls calls = new PendingCalls(4096, code -> {});
+        PendingCalls calls = new PendingCalls(4096, new AtomicInteger(), code -> {});
         for (int i = 0; i < 4095; i++) assertTrue(calls.add(call(calls)));
         int last = 0;
         for (int i = 0; i < 4096; i++) {
@@ -77,7 +77,7 @@ class PendingCallsTest {
 
     @Test void failAllEndsEveryCallWithTheCode() {
         List<Integer> heard = new ArrayList<>();
-        PendingCalls calls = new PendingCalls(8, heard::add);
+        PendingCalls calls = new PendingCalls(8, new AtomicInteger(), heard::add);
         List<Integer> codes = new ArrayList<>();
         for (int i = 0; i < 5; i++) calls.add(call(calls, (request, response) -> codes.add(response.code())));
         calls.failAll(77);
@@ -88,7 +88,7 @@ class PendingCallsTest {
 
     /** Callers add and take out their calls while answers take them out by id and failAll empties the table: each call ends once. */
     @Test void everyCallEndsOnceUnderContention() throws Exception {
-        PendingCalls calls = new PendingCalls(64, code -> {});
+        PendingCalls calls = new PendingCalls(64, new AtomicInteger(), code -> {});
         Set<Integer> ended = ConcurrentHashMap.newKeySet();
         AtomicInteger twice = new AtomicInteger(), made = new AtomicInteger();
         RpcCallback record = (request, response) -> { if (!ended.add(response.requestId())) twice.incrementAndGet(); };

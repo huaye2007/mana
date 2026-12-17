@@ -1,9 +1,8 @@
 package cn.managame.example.ai;
 
 import cn.managame.FrameworkErrorCodes;
-import cn.managame.IdLayout;
+import cn.managame.IdGenerator;
 import cn.managame.MetadataKey;
-import cn.managame.SnowflakeIdGenerator;
 import cn.managame.ai.AiCall;
 import cn.managame.ai.AiCallback;
 import cn.managame.ai.AiClient;
@@ -52,7 +51,7 @@ public class NpcAiService {
     private final PlayerAiStateRepository aiStateRepo;
     private final AiAuditLogRepository auditLogRepo;
     private final ContentSafetyFilter safetyFilter;
-    private final SnowflakeIdGenerator logIds;
+    private final IdGenerator ids;
     private final int serverId;
 
     /** 在途调用表：roleId -> (npcId -> ActiveCall)，完成或断线时自动移除。 */
@@ -65,14 +64,14 @@ public class NpcAiService {
     private volatile int dailyQuota;
 
     public NpcAiService(GameRuntime runtime, AiClient aiClient, PlayerAiStateRepository aiStateRepo,
-            AiAuditLogRepository auditLogRepo, ContentSafetyFilter safetyFilter, Environment env) {
+            AiAuditLogRepository auditLogRepo, ContentSafetyFilter safetyFilter, IdGenerator ids, Environment env) {
         this.runtime = runtime;
         this.clientRef = new AtomicReference<>(Objects.requireNonNull(aiClient, "aiClient"));
         this.aiStateRepo = aiStateRepo;
         this.auditLogRepo = auditLogRepo;
         this.safetyFilter = safetyFilter;
         this.serverId = env.getProperty("rpc.node", Integer.class, 2);
-        this.logIds = new SnowflakeIdGenerator(IdLayout.DEFAULT, serverId);
+        this.ids = ids;
         this.aiEnabled = env.getProperty("ai.enabled", Boolean.class, true);
         this.cooldownMillis = env.getProperty("ai.player.cooldown-ms", Long.class, 0L);
         this.dailyQuota = env.getProperty("ai.player.daily-quota", Integer.class, 200);
@@ -153,7 +152,7 @@ public class NpcAiService {
             } else {
                 finalRes = res;
             }
-            auditLogRepo.insert(new AiAuditLog(logIds.generateId(), "NPC_CHAT", "player", roleId,
+            auditLogRepo.insert(new AiAuditLog(ids.generateId(), "NPC_CHAT", "player", roleId,
                     "/npc/chat", traceId != null ? traceId : "", sid, finalRes.code(), tokens, GameTime.currentTimeMillis()));
             onResponse.onResponse(finalRes);
         });
@@ -283,7 +282,7 @@ public class NpcAiService {
         }
         return clientRef.get().call(aiReq, GmAskRes.class, res -> {
             int tokens = res.isSuccess() && res.data() != null ? res.data().totalTokens() : 0;
-            auditLogRepo.insert(new AiAuditLog(logIds.generateId(), "GM_ASK", "gm", 0L,
+            auditLogRepo.insert(new AiAuditLog(ids.generateId(), "GM_ASK", "gm", 0L,
                     "/gm/ask", traceId != null ? traceId : "", instruction, res.code(), tokens, GameTime.currentTimeMillis()));
             onResponse.onResponse(res);
         });

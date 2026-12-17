@@ -32,6 +32,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * This process among the nodes of a game server cluster, over TCP; a process that talks to no other needs none.
@@ -87,6 +88,8 @@ public final class RpcNode implements AutoCloseable {
     private final Metrics metrics;
     private final NodeMetrics meters;
     private final ConcurrentHashMap<Integer, RpcPeer> peers = new ConcurrentHashMap<>();
+    /** Only the request sequence survives removal, so a late reply cannot name a new peer's first call. */
+    private final ConcurrentHashMap<Integer, AtomicInteger> requestIds = new ConcurrentHashMap<>();
     /** Every connection, dialed or accepted, to close them all on close whoever owns their EventLoops. */
     private final ChannelGroup channels = new DefaultChannelGroup("rpc", GlobalEventExecutor.INSTANCE);
     private final HashedWheelTimer timer;
@@ -289,6 +292,8 @@ public final class RpcNode implements AutoCloseable {
     int maxFrameLength() { return maxFrameLength; }
 
     int maxPendingCalls() { return maxPendingCalls; }
+
+    AtomicInteger requestIds(int peerId) { return requestIds.computeIfAbsent(peerId, _ -> new AtomicInteger()); }
 
     Metrics metrics() { return metrics; }
 

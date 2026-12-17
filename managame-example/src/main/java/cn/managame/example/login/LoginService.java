@@ -1,14 +1,19 @@
 package cn.managame.example.login;
 
+import cn.managame.IdGenerator;
 import cn.managame.example.proto.Login;
 import cn.managame.runtime.dispatch.HandleResult;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 @Service
 public class LoginService {
-    @Autowired
-    private UserRepository userRepository;
+    private final UserRepository userRepository;
+    private final IdGenerator ids;
+
+    public LoginService(UserRepository userRepository, IdGenerator ids) {
+        this.userRepository = userRepository;
+        this.ids = ids;
+    }
 
     public HandleResult login(Login.LoginReq loginReq) {
         User user = userRepository.get(loginReq.getUserId());
@@ -19,7 +24,7 @@ public class LoginService {
         }
         Long roleId = user.getRoleIdMap().get(loginReq.getServerId());
         if (roleId == null) {
-            roleId = System.currentTimeMillis();
+            roleId = ids.generateId();
             user.getRoleIdMap().put(loginReq.getServerId(), roleId);
             userRepository.update(user);
         }

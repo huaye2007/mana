@@ -3,7 +3,9 @@ package cn.managame.example;
 import static org.junit.jupiter.api.Assertions.*;
 
 import cn.managame.FrameworkErrorCodes;
+import cn.managame.IdLayout;
 import cn.managame.example.client.GameClient;
+import cn.managame.example.login.LoginService;
 import cn.managame.example.login.User;
 import cn.managame.example.login.UserRepository;
 import cn.managame.example.proto.Login;
@@ -12,6 +14,7 @@ import cn.managame.network.netty.NetworkServer;
 import cn.managame.rpc.RpcNode;
 import java.net.InetSocketAddress;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
@@ -24,6 +27,21 @@ import org.springframework.core.env.MapPropertySource;
  * 验证客户端登录、MySQL(H2) 仓储落库与跨进程 RPC 进入世界。
  */
 class GameServerIntegrationTest {
+
+    @Test void newRolesHaveDistinctServerIdsAndReturningUsersKeepTheirRole() throws Exception {
+        try (var world = startWorld();
+             var game = startGame(world.getBean(RpcNode.class).port())) {
+            LoginService login = game.getBean(LoginService.class);
+            var roleIds = new HashSet<Long>();
+            for (long userId = 1; userId <= 100; userId++) {
+                Login.LoginReq request = Login.LoginReq.newBuilder().setServerId(1).setUserId(userId).build();
+                long roleId = ((Login.LoginRes) login.login(request).data()).getRoleId();
+                assertEquals(2, IdLayout.DEFAULT.data(roleId));
+                assertTrue(roleIds.add(roleId));
+                assertEquals(roleId, ((Login.LoginRes) login.login(request).data()).getRoleId());
+            }
+        }
+    }
 
     @Test void fullGameWorldRpcAndDataFlow() throws Exception {
         try (var world = startWorld();
