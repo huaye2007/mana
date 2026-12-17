@@ -17,12 +17,13 @@ final class PendingCalls {
     final IntConsumer failed;
     private final AtomicReferenceArray<Call> slots;
     private final int limit, shift;
-    private final AtomicInteger lastId = new AtomicInteger();
+    private final AtomicInteger lastId;
     private final AtomicInteger size = new AtomicInteger();
 
     /** At most {@code limit} calls at a time, at least one. */
-    PendingCalls(int limit, IntConsumer failed) {
+    PendingCalls(int limit, AtomicInteger lastId, IntConsumer failed) {
         this.failed = failed;
+        this.lastId = lastId;
         this.limit = limit;
         // At most half full for ordinary limits. Keep the largest supported power of two representable.
         int bits = Math.min(30, 33 - Integer.numberOfLeadingZeros(limit - 1));

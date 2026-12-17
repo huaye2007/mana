@@ -360,6 +360,28 @@ class RpcNodeTest {
         assertEquals(0, peer.pendingCount());
     }
 
+    @Test void aLateAnswerCannotReachACallAfterRemovingAndRecreatingThePeer() throws Exception {
+        RpcPeer first = connect(1);
+        RpcPeer inbound = world.peer(2);
+        first.call(RpcRequest.of(HOLD, text("first")), Duration.ofSeconds(10), recorder());
+        Held old = next(held);
+        assertTrue(game.removePeer(1));
+        assertEquals("on the caller fail " + RPC_UNAVAILABLE, next(answers));
+        await(() -> !inbound.isConnected());
+
+        RpcPeer second = game.createPeer(1, at(world));
+        await(() -> second.isConnected() && inbound.isConnected());
+        second.call(RpcRequest.of(HOLD, text("second")), Duration.ofSeconds(10), recorder());
+        Held current = next(held);
+        assertNotEquals(old.requestId(), current.requestId());
+        ByteBuf late = text("first");
+        assertEquals(WriteStatus.INACTIVE, inbound.reply(old.connection(), RpcResponse.of(old.requestId(), late)));
+        assertEquals(0, late.refCnt());
+        assertEquals(WriteStatus.ACCEPTED, inbound.reply(current.connection(), RpcResponse.of(current.requestId(), text("second"))));
+        assertEquals("ok second", next(answers));
+        assertEquals(0, second.pendingCount());
+    }
+
     /** One connection, cut while a request waits: the call fails at once, and the answer written meanwhile is lost. */
     @Test void callsFailAtOnceWhenThePeersLastConnectionCloses() throws Exception {
         Backend metrics = new Backend();

@@ -1,5 +1,8 @@
 package cn.managame.example.server;
 
+import cn.managame.IdGenerator;
+import cn.managame.IdLayout;
+import cn.managame.SnowflakeIdGenerator;
 import cn.managame.example.DomainConstant;
 import cn.managame.example.GamePacketCodec;
 import cn.managame.example.Protocols;
@@ -27,6 +30,12 @@ import org.springframework.core.env.Environment;
  */
 @Configuration
 public class GameServerConfig {
+
+    /** 同一游戏服的角色和审计日志共用序列。 */
+    @Bean
+    public IdGenerator gameIds(Environment env) {
+        return new SnowflakeIdGenerator(IdLayout.DEFAULT, env.getProperty("rpc.node", Integer.class, 2));
+    }
 
     @Bean
     public Protocols protocols() { return Protocols.game(); }

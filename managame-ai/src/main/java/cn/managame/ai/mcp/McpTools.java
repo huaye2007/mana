@@ -398,12 +398,10 @@ public final class McpTools implements AutoCloseable {
         @SuppressWarnings("unused") private volatile Timeout timerHandle;
         private volatile boolean registeredActive;
         private volatile Thread runningThread;
-        private volatile boolean anyBeforeEntered;
         private int entered;
         private boolean beforeActive;
-        private boolean afterDelivered;
-        private McpToolResult pendingAfterResult;
-        private McpToolResult syncResult;
+        /** A synchronous answer or a completion that arrived while before was still running. */
+        private McpToolResult resultOnReturn;
 
         Invocation(RegisteredTool tool, Object[] decodedArgs, Map<String, Object> rawArgs, String rawJson,
                 boolean hasRouteKey, long routeKey, Map<String, String> headers, SocketAddress remoteAddress,
@@ -435,53 +433,29 @@ public final class McpTools implements AutoCloseable {
             if (isDone()) handle.cancel();
         }
 
+        private void before() throws Exception {
+            synchronized (this) { beforeActive = true; }
+            try {
+                while (entered < interceptors.size() && !isDone()) {
+                    if (!interceptors.get(entered).before(call)) {
+                        LOG.log(Level.WARNING, () -> "MCP tool '" + tool.definition.name() + "' rejected by interceptor");
+                        if (!isDone()) context.fail(AI_TOOL_REJECTED, "Tool call rejected");
+                        return;
+                    }
+                    entered++;
+                }
+            } finally {
+                synchronized (this) { beforeActive = false; }
+            }
+        }
+
         void run() {
             if (trackStage && !STAGE.compareAndSet(this, QUEUED, STARTED)) return;
             if (isDone()) return;
             runningThread = Thread.currentThread();
-            boolean hasInterceptors = !interceptors.isEmpty();
-            if (hasInterceptors) {
-                synchronized (this) {
-                    beforeActive = true;
-                }
-            }
-            boolean allAllowed = true;
             try {
-                for (int i = 0; i < interceptors.size(); i++) {
-                    if (isDone()) {
-                        allAllowed = false;
-                        break;
-                    }
-                    boolean allowed = interceptors.get(i).before(call);
-                    if (!allowed) {
-                        allAllowed = false;
-                        LOG.log(Level.WARNING, () -> "MCP tool '" + tool.definition.name() + "' rejected by interceptor");
-                        if (!isDone()) context.fail(AI_TOOL_REJECTED, "Tool call rejected");
-                        break;
-                    }
-                    synchronized (this) {
-                        entered = i + 1;
-                    }
-                    anyBeforeEntered = true;
-                }
-                if (hasInterceptors) {
-                    McpToolResult deferredAfter;
-                    synchronized (this) {
-                        beforeActive = false;
-                        deferredAfter = pendingAfterResult;
-                        pendingAfterResult = null;
-                    }
-                    if (deferredAfter != null) {
-                        runAfterInterceptors(deferredAfter);
-                        if (deferredDelivery != null) {
-                            Runnable pendingDeliver = deferredDelivery;
-                            deferredDelivery = null;
-                            pendingDeliver.run();
-                        }
-                        return;
-                    }
-                }
-                if (allAllowed && !isDone()) {
+                if (!interceptors.isEmpty()) before();
+                if (!isDone()) {
                     if (tool.proxy != null) {
                         tool.proxy.handle(call);
                     } else if (tool.method != null) {
@@ -505,33 +479,22 @@ public final class McpTools implements AutoCloseable {
                     }
                 }
             } catch (Throwable cause) {
-                if (hasInterceptors) {
-                    synchronized (this) {
-                        beforeActive = false;
-                    }
-                }
                 LOG.log(Level.ERROR, "MCP tool '" + tool.definition.name() + "' threw an exception", cause);
                 context.fail(AI_TOOL_EXECUTION_ERROR, describeError(cause));
             } finally {
                 runningThread = null;
-            }
-
-            McpToolResult completed = syncResult;
-            if (completed != null) {
-                runAfterInterceptors(completed);
-                deliver(callback, completed);
+                if (resultOnReturn != null) finish(resultOnReturn);
             }
         }
 
-        private Runnable deferredDelivery;
-
         private boolean completeFromContext(McpToolResult result) {
             if (!markFinished(result)) return false;
-            if (Thread.currentThread() == runningThread) {
-                syncResult = result;
+            Thread runner = runningThread;
+            if (Thread.currentThread() == runner) {
+                resultOnReturn = result;
                 return true;
             }
-            if (!anyBeforeEntered && !result.isSuccess()) {
+            if (runner == null && entered == 0 && !result.isSuccess()) {
                 deliver(callback, result);
                 return true;
             }
@@ -570,13 +533,11 @@ public final class McpTools implements AutoCloseable {
         private void finishAfterAndDeliver(McpToolResult result) {
             synchronized (this) {
                 if (beforeActive) {
-                    pendingAfterResult = result;
-                    deferredDelivery = () -> deliver(callback, result);
+                    resultOnReturn = result;
                     return;
                 }
             }
-            runAfterInterceptors(result);
-            deliver(callback, result);
+            finish(result);
         }
 
         private boolean markFinished(McpToolResult result) {
@@ -610,20 +571,15 @@ public final class McpTools implements AutoCloseable {
             }
         }
 
-        private void runAfterInterceptors(McpToolResult result) {
-            int count;
-            synchronized (this) {
-                if (afterDelivered || entered == 0) return;
-                afterDelivered = true;
-                count = entered;
-            }
-            for (int i = count - 1; i >= 0; i--) {
+        private void finish(McpToolResult result) {
+            for (int i = entered - 1; i >= 0; i--) {
                 try {
                     interceptors.get(i).after(call, result);
                 } catch (Throwable cause) {
                     LOG.log(Level.ERROR, "Uncaught exception in McpToolInterceptor.after for '" + tool.definition.name() + "'", cause);
                 }
             }
+            deliver(callback, result);
         }
     }
 

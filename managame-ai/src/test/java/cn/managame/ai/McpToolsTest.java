@@ -36,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -369,6 +370,68 @@ class McpToolsTest {
                     "Started non-idempotent mutating tool timeout must warn model not to blindly retry: " + timedOut.message());
             assertEquals(1L, metrics.counterValue("managame.ai.mcp.timeouts", ""));
         }
+    }
+
+    @Test void aTimeoutDuringBeforeStillRunsAfterAndAnswersOnceWhenBeforeThrows() throws Exception {
+        CountDownLatch timeoutHandled = new CountDownLatch(1);
+        CountDownLatch finished = new CountDownLatch(1);
+        List<String> order = new CopyOnWriteArrayList<>();
+        McpToolExecutor executor = new McpToolExecutor() {
+            @Override public void execute(McpToolCall call, Runnable task) {
+                Thread.startVirtualThread(() -> {
+                    try { task.run(); } finally { finished.countDown(); }
+                });
+            }
+            @Override public void complete(McpToolCall call, Runnable completion) {
+                Thread.startVirtualThread(() -> {
+                    completion.run();
+                    timeoutHandled.countDown();
+                });
+            }
+        };
+        McpToolInterceptor audit = new McpToolInterceptor() {
+            @Override public void after(McpToolCall call, McpToolResult result) { order.add("after:" + result.code()); }
+        };
+        McpToolInterceptor slow = new McpToolInterceptor() {
+            @Override public boolean before(McpToolCall call) throws Exception {
+                if (!timeoutHandled.await(5, TimeUnit.SECONDS)) throw new AssertionError("missing timeout");
+                order.add("throw");
+                throw new IllegalStateException("slow check failed");
+            }
+        };
+        try (McpTools tools = McpTools.builder().executor(executor).timeout(Duration.ofMillis(150))
+                .intercept(List.of(audit, slow)).register(List.of(new GameTools())).build()) {
+            tools.call("online_count", "{}", result -> order.add("callback:" + result.code()));
+            assertTrue(finished.await(6, TimeUnit.SECONDS));
+            assertEquals(0, tools.inFlight());
+        }
+        assertEquals(List.of("throw", "after:" + AI_TIMEOUT, "callback:" + AI_TIMEOUT), order);
+    }
+
+    @Test void closingDuringBeforeIncludesTheInterceptorThatEventuallyReturnsTrue() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+        List<String> order = new CopyOnWriteArrayList<>();
+        McpToolInterceptor slow = new McpToolInterceptor() {
+            @Override public boolean before(McpToolCall call) throws InterruptedException {
+                entered.countDown();
+                return release.await(5, TimeUnit.SECONDS);
+            }
+            @Override public void after(McpToolCall call, McpToolResult result) { order.add("after:" + result.code()); }
+        };
+        CompletableFuture<Integer> answer = new CompletableFuture<>();
+        try (McpTools tools = McpTools.builder().timeout(null).intercept(List.of(slow)).register(List.of(new GameTools())).build()) {
+            tools.call("online_count", "{}", result -> {
+                order.add("callback:" + result.code());
+                answer.complete(result.code());
+            });
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            tools.close();
+            assertFalse(answer.isDone());
+        } finally {
+            release.countDown();
+        }
+        assertEquals(AI_CLOSED, answer.get(5, TimeUnit.SECONDS));
+        assertEquals(List.of("after:" + AI_CLOSED, "callback:" + AI_CLOSED), order);
     }
 
     @Test void queuedTimeoutSkipsSideEffectsMaxInFlightAndCloseAbortsInFlight() throws Exception {

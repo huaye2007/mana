@@ -16,6 +16,10 @@ Reference game server application assembled with plain Spring (`spring-context`)
   ```
 - [ClientMain](src/main/java/cn/managame/example/client/ClientMain.java): sample TCP client that connects to the game server, logs in, and enters the world via RPC.
 
+Each game server uses one Spring-managed `SnowflakeIdGenerator` for new roles and all AI audit rows. Give each
+game server a distinct `rpc.node` in the range 0–1023 for `IdLayout.DEFAULT`. A returning user keeps the stored
+role ID for that server.
+
 ## Run tests
 
 Install the framework from the repository root first, then run:

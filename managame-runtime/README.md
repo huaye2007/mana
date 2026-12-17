@@ -466,6 +466,9 @@ timer.close();
   what one puts in its context, such as a trace id an interceptor gives it, is not the next one's.
 - `after` has no later firing to make up for one refused, so it runs however full its route is: what a task set a timer
   for, a buff ending or a building finished, happens. It is lost only when it comes due after the runtime shut down.
+- A firing refused by a task interceptor calls `GameTask.refused` on its route. If the runtime refuses submission,
+  the callback runs on the timer thread and must only do non-blocking cleanup. A periodic timer can fire again.
+  Cancellation and a firing skipped while the previous one is still running call neither `run` nor `refused`.
 - After `close()` a timer can still be set: it comes back cancelled and never fires, so a task still finishing while
   the application shuts down is not failed by a timer closed before it.
 - A timer cancelled on its own route does not run afterwards, even when a firing already waits there, so a task closing
@@ -494,7 +497,8 @@ timers.cancelAll();                                                           //
   keeps none: each timer takes its context as it is set, the calling task's or one passed with it, and the runtime runs
   its task with that one, as it runs every task. A context kept for as long as a player is online would be a session.
 - A key names one timer. Setting it again cancels the one it named, so renewing a buff is setting its timer. A timer
-  due once leaves the group as its task begins, so the task can set its key again.
+  due once leaves the group before its task runs or an interceptor refusal reaches the task on its route.
+  Either callback may set the same key again.
 - The application keeps the group, as it keeps its connections: with the route's state in memory, such as its object
   for a player online or an open dungeon. `GameTimer` keeps no groups, so one that is dropped costs nothing once its
   timers are cancelled.

@@ -58,8 +58,8 @@ public final class RpcPeer {
     private static final System.Logger LOG = System.getLogger("cn.managame.rpc");
     /** The peer a connection belongs to, once its handshake is done. */
     private static final AttributeKey<RpcPeer> KEY = AttributeKey.valueOf("cn.managame.rpc.peer");
-    /** The incarnation of the instance of the peer a connection joined. */
-    private static final AttributeKey<Long> INCARNATION = AttributeKey.valueOf("cn.managame.rpc.incarnation");
+    /** Connections share a session only while at least one remains up. */
+    private static final AttributeKey<Object> SESSION = AttributeKey.valueOf("cn.managame.rpc.session");
     private final RpcNode node;
     private final int nodeId;
     private final boolean outbound;
@@ -78,14 +78,16 @@ public final class RpcPeer {
      * The running instance of the peer connected, 0 before the first, and its connection in each slot, null while
      * it is down; as many slots as the dialing side opens connections. Never changed once published.
      */
-    private record Instance(long incarnation, Connection[] slots) {}
+    private record Instance(long incarnation, Connection[] slots, Object session) {
+        Instance(long incarnation, int count) { this(incarnation, new Connection[count], new Object()); }
+    }
 
     RpcPeer(RpcNode node, int nodeId, boolean outbound, int slots) {
         this.node = node;
         this.nodeId = nodeId;
         this.outbound = outbound;
-        pending = new PendingCalls(node.maxPendingCalls(), this::failed);
-        instance = new Instance(0, new Connection[slots]);
+        pending = new PendingCalls(node.maxPendingCalls(), node.requestIds(nodeId), this::failed);
+        instance = new Instance(0, slots);
         meters = new PeerMetrics(node.metrics(), nodeId, pending::size, this::connectionCount, this::queuedBytes);
     }
 
@@ -115,9 +117,11 @@ public final class RpcPeer {
     /** Whether at least one connection is up, so that calls and notifies can go out. */
     public boolean isConnected() { return connectionCount() > 0; }
 
-    public int connectionCount() {
+    public int connectionCount() { return connectionCount(instance.slots()); }
+
+    private static int connectionCount(Connection[] slots) {
         int up = 0;
-        for (Connection connection : instance.slots()) if (connection != null) up++;
+        for (Connection connection : slots) if (connection != null) up++;
         return up;
     }
 
@@ -208,8 +212,9 @@ public final class RpcPeer {
     }
 
     /** The connection of the slot {@code routeKey} hashes to or, while that is down, the next one up; null for none. */
-    private Connection connection(long routeKey) {
-        Connection[] slots = instance.slots();
+    private Connection connection(long routeKey) { return connection(instance.slots(), routeKey); }
+
+    private static Connection connection(Connection[] slots, long routeKey) {
         int count = slots.length;
         int home = routeSlot(routeKey, count);
         for (int i = 0; i < count; i++) {
@@ -235,9 +240,9 @@ public final class RpcPeer {
 
     /**
      * Writes {@code response}, from any thread, to {@code connection}, the one its request came on, or, once that has
-     * closed, to another connection up of the same running instance of the peer, so that an answer outlives the
-     * connection its request came on. It writes even when the connection is busy: the work behind an answer is
-     * done, and dropping it would leave the caller unsure whether it was. Returns ACCEPTED, or INACTIVE, releasing
+     * closed, to another connection of the same instance if the peer stayed connected throughout. After a full
+     * disconnect an old answer is discarded even on reconnect. It writes even when the connection is busy because
+     * the work behind the answer is done. Returns ACCEPTED, or INACTIVE, releasing
      * the answer, when that instance has no connection up, as while its only one is dialed again; the call failed
      * with RPC_UNAVAILABLE on the caller when that last connection closed. An answer larger than the largest frame
      * reaches the caller as RPC_PROTOCOL_ERROR instead.
@@ -245,9 +250,12 @@ public final class RpcPeer {
     public WriteStatus reply(Connection connection, RpcResponse response) {
         Objects.requireNonNull(response, "response");
         Connection target = connection;
-        if (!connection.isActive() && connection.get(INCARNATION) instanceof Long incarnation && incarnation == instance.incarnation()) {
-            Connection other = connection(response.requestId());
-            if (other != null) target = other;
+        if (!connection.isActive()) {
+            Instance current = instance;
+            if (connection.get(SESSION) == current.session()) {
+                Connection other = connection(current.slots(), response.requestId());
+                if (other != null) target = other;
+            }
         }
         WriteStatus status = RpcCodec.writeEvenIfBusy(target, response);
         if (status != WriteStatus.ACCEPTED) meters.repliesLost.increment();
@@ -292,7 +300,7 @@ public final class RpcPeer {
                     if (!old.isEmpty()) LOG.log(Level.WARNING, "A new instance of node " + nodeId + " replaces the connected one");
                     meters.restarts.increment();
                 }
-                current = new Instance(theirs.incarnation(), new Connection[outbound ? current.slots().length : theirs.slots()]);
+                current = new Instance(theirs.incarnation(), outbound ? current.slots().length : theirs.slots());
                 instance = current;
                 if (announced) {
                     announced = false;
@@ -307,12 +315,12 @@ public final class RpcPeer {
             }
             metadata = theirs.metadata();
             beforeJoining.run();
-            connection.set(INCARNATION, current.incarnation());
+            connection.set(SESSION, current.session());
             connection.set(KEY, this);
             Connection[] slots = current.slots().clone();
             lingering = slots[slot]; // the slot dialed again while its old connection lingers
             slots[slot] = connection;
-            instance = new Instance(current.incarnation(), slots);
+            instance = new Instance(current.incarnation(), slots, current.session());
             if (!announced && connectionCount() == slots.length) {
                 announced = true;
                 node.fireConnected(this);
@@ -336,8 +344,9 @@ public final class RpcPeer {
                 meters.disconnects.increment();
                 slots = slots.clone();
                 slots[i] = null;
-                instance = new Instance(current.incarnation(), slots);
-                if (connectionCount() == 0) {
+                boolean last = connectionCount(slots) == 0;
+                instance = new Instance(current.incarnation(), slots, last ? new Object() : current.session());
+                if (last) {
                     // Detach this batch before another EventLoop can publish a new connection.
                     disconnected = pending.drain();
                     if (announced) {

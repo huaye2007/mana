@@ -14,11 +14,14 @@ import cn.managame.runtime.Context;
 import cn.managame.runtime.GameContext;
 import cn.managame.runtime.GameRuntime;
 import cn.managame.runtime.GameRuntimeException;
+import cn.managame.runtime.GameTask;
 import cn.managame.runtime.RequestContext;
 import cn.managame.runtime.TaskInterceptor;
 import cn.managame.runtime.executor.RouteExecutor;
 import cn.managame.runtime.executor.RouteExecutors;
 import cn.managame.runtime.time.GameTime;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -129,11 +132,15 @@ class GameTimerTest {
     @Test void aTimerCancelledOnItsRouteRunsNoMore() throws Exception {
         GameContext route = GameContext.of(PLAYER, 7);
         AtomicInteger fired = new AtomicInteger();
+        GameTask<GameContext> task = new GameTask<>() {
+            @Override public void run(GameContext context) { fired.incrementAndGet(); }
+            @Override public void refused(GameContext context) { fired.incrementAndGet(); }
+        };
         List<Boolean> stopped = new CopyOnWriteArrayList<>();
         CountDownLatch behind = new CountDownLatch(1);
         runtime.execute(route, context -> {
-            Scheduled tick = timer.every(route, Duration.ofMillis(20), later -> fired.incrementAndGet());
-            Scheduled expiry = timer.after(route, Duration.ofMillis(20), later -> fired.incrementAndGet());
+            Scheduled tick = timer.every(route, Duration.ofMillis(20), task);
+            Scheduled expiry = timer.after(route, Duration.ofMillis(20), task);
             TimeUnit.MILLISECONDS.sleep(100);   // both are due, and wait for this task behind it
             stopped.addAll(List.of(tick.cancel(), expiry.cancel(), expiry.isDone()));
             runtime.execute(route, later -> behind.countDown());
@@ -178,16 +185,52 @@ class GameTimerTest {
         assertEquals(1, pending, "the running one alone");
     }
 
+    @Test void refusedOneShotsReleaseTheirBuffersWithAndWithoutAGroup() throws Exception {
+        GameContext route = GameContext.of(PLAYER, 7);
+        TaskInterceptor gate = new TaskInterceptor() {
+            @Override public boolean before(Context context) { return context == route; }
+        };
+        BlockingQueue<Context> refused = new LinkedBlockingQueue<>();
+        ByteBuf body = Unpooled.buffer().retain();
+        GameTask<GameContext> task = new GameTask<>() {
+            @Override public void run(GameContext context) { throw new AssertionError("refused"); }
+            @Override public void refused(GameContext context) {
+                body.release();
+                refused.add(Context.current());
+            }
+        };
+        GameContext first = GameContext.copyOf(route), second = GameContext.copyOf(route);
+        try (GameRuntime gated = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads()).intercept(List.of(gate)).build();
+             GameTimer fast = new GameTimer(gated, Duration.ofMillis(1))) {
+            gated.execute(route, _ -> {
+                fast.after(first, Duration.ZERO, task);
+                fast.group().after(second, "buff", Duration.ZERO, task);
+            });
+            Context a = refused.poll(5, TimeUnit.SECONDS);
+            Context b = refused.poll(5, TimeUnit.SECONDS);
+            assertTrue(a == first && b == second || a == second && b == first);
+            assertEquals(0, body.refCnt());
+        } finally {
+            if (body.refCnt() > 0) body.release(body.refCnt());
+        }
+        assertTrue(refused.isEmpty());
+    }
+
     @Test void aPeriodicTimerGoesOnAfterAnInterceptorRefusesAFiring() throws Exception {
         AtomicInteger befores = new AtomicInteger();
         TaskInterceptor gate = new TaskInterceptor() {
             @Override public boolean before(Context context) { return befores.incrementAndGet() > 3; }
         };
         CountDownLatch fired = new CountDownLatch(1);
+        AtomicInteger refusals = new AtomicInteger();
         try (GameRuntime gated = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads()).intercept(List.of(gate)).build();
              GameTimer fast = new GameTimer(gated, Duration.ofMillis(1))) {
-            fast.every(GameContext.of(PLAYER, 7), Duration.ofMillis(5), context -> fired.countDown());
+            fast.every(GameContext.of(PLAYER, 7), Duration.ofMillis(5), new GameTask<GameContext>() {
+                @Override public void run(GameContext context) { fired.countDown(); }
+                @Override public void refused(GameContext context) { refusals.incrementAndGet(); }
+            });
             assertTrue(fired.await(5, TimeUnit.SECONDS));
+            assertEquals(3, refusals.get());
         }
     }
 
@@ -212,9 +255,13 @@ class GameTimerTest {
 
     @Test void aOneShotTimerDueAfterTheRuntimeShutDownNeverRuns() throws Exception {
         AtomicInteger fired = new AtomicInteger();
-        Scheduled expiry = timer.after(GameContext.of(WORLD, 0), Duration.ofMillis(50), context -> fired.incrementAndGet());
+        CountDownLatch refused = new CountDownLatch(1);
         runtime.close();
-        for (int i = 0; i < 100 && !expiry.isDone(); i++) TimeUnit.MILLISECONDS.sleep(10);
+        Scheduled expiry = timer.after(GameContext.of(WORLD, 0), Duration.ZERO, new GameTask<GameContext>() {
+            @Override public void run(GameContext context) { fired.incrementAndGet(); }
+            @Override public void refused(GameContext context) { refused.countDown(); }
+        });
+        assertTrue(refused.await(5, TimeUnit.SECONDS));
         assertTrue(expiry.isDone(), "the timer ended");
         assertEquals(0, fired.get());
     }

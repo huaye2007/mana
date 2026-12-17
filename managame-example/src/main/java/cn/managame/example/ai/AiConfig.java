@@ -1,9 +1,8 @@
 package cn.managame.example.ai;
 
 import cn.managame.FrameworkErrorCodes;
-import cn.managame.IdLayout;
+import cn.managame.IdGenerator;
 import cn.managame.Metadata;
-import cn.managame.SnowflakeIdGenerator;
 import cn.managame.ai.AiClient;
 import cn.managame.ai.AiCodec;
 import cn.managame.ai.mcp.McpHttpHandler;
@@ -111,10 +110,7 @@ public class AiConfig {
     @Bean
     @DependsOn("gameRuntime")
     public McpTools mcpTools(GameRuntime runtime, AiCodec aiCodec, PlayerBagService bagService,
-            AiAuditLogRepository auditLogRepo, Environment env) {
-        int serverId = env.getProperty("rpc.node", Integer.class, 2);
-        SnowflakeIdGenerator auditIds = new SnowflakeIdGenerator(IdLayout.DEFAULT, serverId);
-
+            AiAuditLogRepository auditLogRepo, IdGenerator ids) {
         // 1. 启动期预编译 @Domain 与 TaskKind，运行期零反射按编译好的 call.routeKey() 投递到 GameRuntime
         McpToolExecutor runtimeExecutor = runtimeToolExecutor(runtime);
 
@@ -148,7 +144,7 @@ public class AiConfig {
                 String traceId = call.context().header("X-Trace-Id");
                 long roleId = call.hasRouteKey() ? call.routeKey() : 0L;
                 auditLogRepo.insert(new AiAuditLog(
-                        auditIds.generateId(),
+                        ids.generateId(),
                         "MCP_WRITE",
                         caller != null ? caller : "unknown",
                         roleId,

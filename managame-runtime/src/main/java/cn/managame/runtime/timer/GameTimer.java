@@ -50,6 +50,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * A timer cancelled on its own route does not run afterwards, even when a firing already waits there. Each firing of a
  * periodic or cron timer set with a GameContext runs with a copy of it, so what a firing {@link Context#put}s in its
  * context, such as a trace id an interceptor gives it, is its own.
+ * A firing refused by an interceptor calls {@link GameTask#refused} on its route. A submission refused by the
+ * runtime calls it on the wheel thread, for non-blocking cleanup only. Cancelling or skipping a firing calls neither
+ * the task nor its refusal callback.
  */
 public final class GameTimer implements AutoCloseable {
     public static final Duration DEFAULT_TICK = Duration.ofMillis(10);
@@ -311,19 +314,23 @@ public final class GameTimer implements AutoCloseable {
             }
         }
 
-        /** The firing on its route, where a cancel made by an earlier task of the route has the last word. */
+        /** Cancellation wins until the firing starts, whether it runs or is refused. */
+        private boolean begin() { return once() ? state.compareAndSet(ACTIVE, FIRED) : state.get() == ACTIVE; }
+
         @Override public void run(C context) throws Exception {
             try {
-                if (once() ? state.compareAndSet(ACTIVE, FIRED) : state.get() == ACTIVE) task.run(context);
+                if (begin()) task.run(context);
             } finally {
                 handed = false;
             }
         }
 
-        /** A firing that will not run: a later one may, and a one-shot has none. */
         @Override public void refused(C context) {
-            handed = false;
-            if (once()) state.compareAndSet(ACTIVE, FIRED);
+            try {
+                if (begin()) task.refused(context);
+            } finally {
+                handed = false;
+            }
         }
 
         @Override public boolean cancel() {
