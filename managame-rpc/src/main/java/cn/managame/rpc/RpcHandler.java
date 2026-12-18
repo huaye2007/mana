@@ -38,11 +38,10 @@ public interface RpcHandler {
     void handleMessage(RpcPeer rpcPeer, Connection connection, Object msg);
 
     /**
-     * Every connection of a running instance of the peer completed its handshake, whichever side dialed. An
+     * The first connection of a running instance of the peer completed its handshake, whichever side dialed. An
      * application that keeps state about its peers keeps the peer's {@link RpcPeer#incarnation() incarnation} with
      * it: when that differs here, a new instance came and the state is gone; when it is the same, the instance only
-     * came back after its connections dropped. A peer with several connections may send on those up before the last
-     * completes its handshake, so a message of its may come before this.
+     * came back after its connections dropped. Further connections do not repeat this event.
      *
      * <p>This and {@link #onDisconnected} never overlap for one peer and come in order. They run on the EventLoop of
      * the connection that changed and must not block: hand the work to wherever the application runs its logic.
@@ -52,7 +51,8 @@ public interface RpcHandler {
 
     /**
      * The last connection of the peer closed, also when the peer was removed, this node closed or a new instance of
-     * the peer took over: where an application clears what it keeps for the peer, such as the players a game server
+     * the peer took over. The incarnation and metadata still identify the departing instance.
+     * This is where an application clears what it keeps for the peer, such as the players a game server
      * had in this world. Only after {@link #onConnected}: a peer that loses some of its connections stays connected.
      * Nothing by default.
      */

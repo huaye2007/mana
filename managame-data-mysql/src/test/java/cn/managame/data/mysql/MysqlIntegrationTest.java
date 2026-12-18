@@ -253,6 +253,21 @@ class MysqlIntegrationTest {
 
     static final class MadeItems extends GroupRepository<Integer, MadeItem> {}
 
+    @Test
+    void refusesAnIntegerIdMappedToTwoDistinctTextKeys() throws SQLException {
+        MysqlDataSource source = scratchDatabase();
+        try {
+            execute(source, "CREATE TABLE managame_it_made_item (uid VARCHAR(32) PRIMARY KEY, player_id BIGINT, slot INT)");
+            execute(source, "INSERT INTO managame_it_made_item VALUES ('1', 1, 1), ('01', 1, 2)");
+            DataException failure = assertThrows(DataException.class, () -> GameData.builder().errorHandler(new Fixtures.ReportedFailures())
+                    .repositories(new MysqlEntityMapper(source), List.of(MadeItems.class)).build());
+            assertTrue(failure.getMessage().contains("managame_it_made_item.uid"));
+            assertEquals(2, count(source, "SELECT COUNT(*) FROM managame_it_made_item"));
+        } finally {
+            execute(source, "DROP TABLE IF EXISTS managame_it_made_item");
+        }
+    }
+
     /** What the mapper creates, on MySQL itself: columns added to a table, a table with its group index, and nothing twice. */
     @Test
     void createsWhatTheTablesLack() throws SQLException {

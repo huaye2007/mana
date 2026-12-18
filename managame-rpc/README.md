@@ -204,7 +204,7 @@ lambda:
 
 | Method | When |
 | --- | --- |
-| `onConnected(rpcPeer)` | Every connection of a running instance of the peer completed its handshake |
+| `onConnected(rpcPeer)` | The first connection of the peer completed its handshake |
 | `onDisconnected(rpcPeer)` | The peer's last connection closed, also when it was removed, this node closed or a new instance took over |
 
 A handler that keeps something for its peers is a class, and `onDisconnected` is where it clears what it kept for
@@ -224,9 +224,10 @@ final class WorldEntry implements RpcHandler {
 A peer that loses some of its connections stays connected, with no event; its keys take the connections left.
 `peer.isConnected()` is true while at least one connection is up. The two methods never overlap for one peer and
 come in order, on the EventLoop of the connection that changed, and must not block. They may call, notify and
-answer any peer: calls, notifies and answers take no lock, so hearing one peer never waits for another's. A peer
-with several connections may send on those up before the last completes its handshake, so a message of its may come
-before `onConnected`. An exception thrown from either is logged and counted like one thrown on a message.
+answer any peer. Calls, notifies and answers take no lock. Further connections do not repeat `onConnected`.
+Check `connectionCount()` if the application needs all slots ready. During replacement, `onDisconnected` sees
+the departing incarnation and metadata with zero connections. Capture these values in the callback before
+handing work to another thread. An exception thrown from either callback is logged and counted.
 
 ### Starting up
 
@@ -490,7 +491,7 @@ Netty's leak detection at its strictest, covering:
 - order by route key over several connections, a key taking another connection while its own is down, and an
   answer coming back on another connection after its request's dropped;
 - calls failing at once when the peer's last connection closes, and the answer written meanwhile lost;
-- the handler hearing peers: connected once every connection is, disconnected once none is; what it kept for a peer
+- the handler hearing peers on the first connection and the last disconnection, what it kept for a peer
   cleared when that peer leaves; peers grouped by handshake metadata; a lambda that only receives;
 - a restart told from a reconnect through a proxy that cuts connections, the old instance's calls failing at once,
   and a newer instance replacing an older one;

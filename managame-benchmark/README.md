@@ -33,6 +33,9 @@ and `timerBurst` measures the entire burst of 1,024 immediately due timers inclu
 latency in microseconds. The metered variants of the throughput benchmarks enable counters on the intercepted
 runtime too. Older results for `ExecuteThroughputMeteredBenchmark.executeIntercepted` omitted those counters.
 
+The AI HTTP benchmarks include a 128 KiB JSON reply and a typed SSE event of the same size.
+Both exercise decoding on a virtual thread in the single-process and two-process runs.
+
 ## Running
 
 Install the components first, then build the benchmarks into one jar:

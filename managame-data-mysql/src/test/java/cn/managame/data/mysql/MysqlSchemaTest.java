@@ -96,6 +96,23 @@ class MysqlSchemaTest {
     }
 
     @Test
+    void rejectsNumericLookupsOnStringIdsAndGroupKeys() {
+        database.execute("CREATE TABLE pet (uid VARCHAR(32) PRIMARY KEY, owner_id BIGINT, slot INT, kind INT)");
+        database.execute("INSERT INTO pet VALUES ('1', 7, 1, 1), ('01', 7, 2, 2)");
+        for (boolean create : List.of(true, false)) {
+            MysqlEntityMapper mapper = MysqlEntityMapper.builder(database).createMissing(create).build();
+            DataException failure = assertThrows(DataException.class, () -> build(mapper, List.of(Pets.class)));
+            assertEquals(DATA_LOAD_FAILED, failure.errorCode());
+            assertTrue(failure.getMessage().contains("pet.uid"));
+        }
+        database.execute("DROP TABLE pet");
+        database.execute("CREATE TABLE pet (uid BIGINT PRIMARY KEY, owner_id VARCHAR(32), slot INT)");
+        DataException failure = assertThrows(DataException.class, () -> build(new MysqlEntityMapper(database), List.of(Pets.class)));
+        assertTrue(failure.getMessage().contains("pet.owner_id"));
+        assertThrows(IllegalStateException.class, () -> database.rows("SELECT kind FROM pet"));
+    }
+
+    @Test
     void createsTheTableOfAnEntityThatHasNone() {
         try (GameData data = build(new MysqlEntityMapper(database, new Json()), List.of(Heroes.class))) {
             Heroes heroes = data.repository(Heroes.class);

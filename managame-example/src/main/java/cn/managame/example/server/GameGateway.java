@@ -12,6 +12,7 @@ import cn.managame.runtime.dispatch.Dispatcher;
 import com.google.protobuf.Message;
 import io.netty.util.AttributeKey;
 import java.lang.System.Logger.Level;
+import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 
 /**
@@ -27,16 +28,22 @@ public final class GameGateway implements ConnectionHandler {
     private static final AttributeKey<Session> SESSION = AttributeKey.valueOf("example.session");
     private final Dispatcher dispatcher;
     private final Protocols protocols;
-    private final LongConsumer onRoleDisconnect;
+    private final Consumer<Session> onRoleDisconnect;
 
     public GameGateway(Dispatcher dispatcher, Protocols protocols) {
-        this(dispatcher, protocols, roleId -> {});
+        this(dispatcher, protocols, (LongConsumer) null);
     }
 
     public GameGateway(Dispatcher dispatcher, Protocols protocols, LongConsumer onRoleDisconnect) {
+        this(dispatcher, protocols, (Session session) -> {
+            if (onRoleDisconnect != null) onRoleDisconnect.accept(session.roleId());
+        });
+    }
+
+    GameGateway(Dispatcher dispatcher, Protocols protocols, Consumer<Session> onRoleDisconnect) {
         this.dispatcher = dispatcher;
         this.protocols = protocols;
-        this.onRoleDisconnect = onRoleDisconnect != null ? onRoleDisconnect : roleId -> {};
+        this.onRoleDisconnect = onRoleDisconnect;
     }
 
     @Override public void onActive(Connection connection) { connection.set(SESSION, new Session(connection, 0)); }
@@ -51,7 +58,13 @@ public final class GameGateway implements ConnectionHandler {
         int command = packet.getCommand(), seq = packet.getSeq();
         dispatcher.dispatch(source, packet.getBody(), result -> {
             if (result.code() == FrameworkErrorCodes.SUCCESS && result.data() instanceof Message body) {
-                if (body instanceof Login.LoginRes res) connection.set(SESSION, new Session(connection, res.getRoleId()));
+                if (body instanceof Login.LoginRes res) {
+                    Session old = connection.get(SESSION);
+                    if (old.roleId() != res.getRoleId()) {
+                        connection.set(SESSION, new Session(connection, res.getRoleId()));
+                        if (old.roleId() != 0) onRoleDisconnect.accept(old);
+                    }
+                }
                 connection.write(protocols.packet(seq, body));
             } else {
                 connection.write(noBody(command, seq, result.code()));   // 失败包暂时只带错误码，args 未下发
@@ -62,7 +75,7 @@ public final class GameGateway implements ConnectionHandler {
     @Override public void onInActive(Connection connection) {
         Session session = connection.get(SESSION);
         if (session != null && session.roleId() != 0) {
-            onRoleDisconnect.accept(session.roleId());
+            onRoleDisconnect.accept(session);
         }
     }
 
@@ -74,7 +87,8 @@ public final class GameGateway implements ConnectionHandler {
     /** 消息以谁的身份执行：登录后是会话的角色，登录前没有身份。domain 和路由键由处理器决定。 */
     private static GameContext context(Session session) {
         long role = session.roleId();
-        return role == 0 ? GameContext.of(DomainConstant.LOGIN, 0) : GameContext.of(DomainConstant.PLAYER, role, Session.ROLE, role);
+        return role == 0 ? GameContext.of(DomainConstant.LOGIN, 0)
+                : new GameContext(DomainConstant.PLAYER, role, Session.ROLE, role, session.metadata());
     }
 
     private static GamePacket noBody(int command, int seq, int code) {

@@ -56,6 +56,9 @@ public class AiHttpBenchmark {
     public record ChatRes(String reply) {}
 
     static final byte[] CHAT_RESPONSE = "{\"reply\":\"ok\"}".getBytes(StandardCharsets.UTF_8);
+    private static final String LARGE_JSON = "{\"reply\":\"" + "x".repeat(128 * 1024) + "\"}";
+    private static final byte[] LARGE_CHAT = LARGE_JSON.getBytes(StandardCharsets.UTF_8);
+    private static final byte[] LARGE_STREAM = ("data: " + LARGE_JSON + "\n\n").getBytes(StandardCharsets.UTF_8);
     static final byte[] SSE_RESPONSE = (
             "id: 1\nevent: token\ndata: 你好\n\n"
             + "id: 2\nevent: token\ndata: 冒险者\n\n"
@@ -114,15 +117,17 @@ public class AiHttpBenchmark {
                 HttpInitializer.http().handler(exchange -> {
                     switch (exchange.path()) {
                         case "/mcp" -> mcpHandler.handle(exchange);
-                        case "/stream" -> {
+                        case "/stream", "/large-stream" -> {
+                            byte[] events = exchange.path().equals("/stream") ? SSE_RESPONSE : LARGE_STREAM;
                             FullHttpResponse resp = new DefaultFullHttpResponse(
-                                    HttpVersion.HTTP_1_1, HttpResponseStatus.OK, Unpooled.wrappedBuffer(SSE_RESPONSE));
+                                    HttpVersion.HTTP_1_1, HttpResponseStatus.OK, Unpooled.wrappedBuffer(events));
                             resp.headers().set(HttpHeaderNames.CONTENT_TYPE, "text/event-stream; charset=UTF-8");
                             exchange.respond(resp);
                         }
                         default -> {
+                            byte[] reply = exchange.path().equals("/large-chat") ? LARGE_CHAT : CHAT_RESPONSE;
                             FullHttpResponse resp = new DefaultFullHttpResponse(
-                                    HttpVersion.HTTP_1_1, HttpResponseStatus.OK, Unpooled.wrappedBuffer(CHAT_RESPONSE));
+                                    HttpVersion.HTTP_1_1, HttpResponseStatus.OK, Unpooled.wrappedBuffer(reply));
                             resp.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/json");
                             exchange.respond(resp);
                         }
@@ -139,9 +144,13 @@ public class AiHttpBenchmark {
         }
     }
 
-    @Benchmark public AiResult<ChatRes> clientUnaryCall() throws Exception {
+    @Benchmark public AiResult<ChatRes> clientUnaryCall() throws Exception { return chat("/chat"); }
+
+    @Benchmark public AiResult<ChatRes> clientLargeUnaryCall() throws Exception { return chat("/large-chat"); }
+
+    private AiResult<ChatRes> chat(String path) throws Exception {
         CompletableFuture<AiResult<ChatRes>> f = new CompletableFuture<>();
-        aiClient.call("/chat", sampleReq, ChatRes.class, f::complete);
+        aiClient.call(path, sampleReq, ChatRes.class, f::complete);
         AiResult<ChatRes> res = f.get();
         if (!res.isSuccess()) throw new IllegalStateException("Call failed: " + res);
         return res;
@@ -150,6 +159,14 @@ public class AiHttpBenchmark {
     @Benchmark public AiResult<Void> clientSseStream(Blackhole bh) throws Exception {
         CompletableFuture<AiResult<Void>> f = new CompletableFuture<>();
         aiClient.stream("/stream", sampleReq, bh::consume, f::complete);
+        AiResult<Void> res = f.get();
+        if (!res.isSuccess()) throw new IllegalStateException("Stream failed: " + res);
+        return res;
+    }
+
+    @Benchmark public AiResult<Void> clientLargeTypedStream(Blackhole bh) throws Exception {
+        CompletableFuture<AiResult<Void>> f = new CompletableFuture<>();
+        aiClient.stream("/large-stream", sampleReq, ChatRes.class, bh::consume, f::complete);
         AiResult<Void> res = f.get();
         if (!res.isSuccess()) throw new IllegalStateException("Stream failed: " + res);
         return res;

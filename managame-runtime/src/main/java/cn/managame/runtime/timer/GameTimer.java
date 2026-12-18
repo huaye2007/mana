@@ -43,9 +43,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  * which suits a timer per player. A timer fires within one tick after it is due; the tick is 10 ms by default.
  * The wheel's single thread only hands due tasks to the runtime, so business logic never runs on it and
  * ordering with the route's other tasks holds. Delays use the monotonic clock, unaffected by changes to
- * GameTime; cron times are read on GameTime. A periodic timer keeps a fixed rate; a firing whose last one has not
- * finished is logged and skipped, so a task slower than its period lags instead of filling its route, a firing the
- * runtime refuses, for example because the route is full, is too, and once the runtime is shut down the timer stops.
+ * GameTime. A periodic timer keeps a fixed rate. It skips a firing when the previous firing has not finished or
+ * the runtime refuses it for load. Each wheel warns at most once every five seconds and logs details at DEBUG.
+ * The timer stops when the runtime shuts down.
  * A timer due once has no later firing, so it runs however full its route is, and is lost only to a runtime shut down.
  * A timer cancelled on its own route does not run afterwards, even when a firing already waits there. Each firing of a
  * periodic or cron timer set with a GameContext runs with a copy of it, so what a firing {@link Context#put}s in its
@@ -60,8 +60,11 @@ public final class GameTimer implements AutoCloseable {
     /** A cron timer looks at GameTime at least this often, so a new clock or zone reschedules it within this long. */
     private static final long CRON_WAKE_MILLIS = 1000;
     private static final System.Logger LOG = System.getLogger("cn.managame.runtime.timer");
+    private static final long WARNING_INTERVAL = TimeUnit.SECONDS.toNanos(5);
     private final GameRuntime runtime;
     private final HashedWheelTimer wheel;
+    /** Only the wheel thread reports skipped and refused firings. */
+    private long lastWarning = System.nanoTime() - WARNING_INTERVAL;
 
     public GameTimer(GameRuntime runtime) { this(runtime, DEFAULT_TICK); }
 
@@ -123,7 +126,7 @@ public final class GameTimer implements AutoCloseable {
      * next time again on the new one, so {@code setClock}, {@code setZone} and {@code resetClock} reschedule it within a
      * second. A local time daylight saving skips does not fire, one it repeats fires once, a firing late for a pause runs
      * once, times while the process was down are not made up, and a firing whose last one has not finished, or that the
-     * runtime refuses, is logged and skipped.
+     * runtime refuses, is skipped with the same warning limit as a periodic timer.
      */
     public <C extends Context> Scheduled cron(C context, String expression, GameTask<? super C> task) { return cron(context, expression, task, task); }
 
@@ -207,6 +210,16 @@ public final class GameTimer implements AutoCloseable {
     private static long nanos(Duration duration) {
         if (duration.isNegative()) throw new IllegalArgumentException("Duration must not be negative: " + duration);
         return duration.toNanos();
+    }
+
+    private void warn(Context context, String reason) {
+        long now = System.nanoTime();
+        if (now - lastWarning >= WARNING_INTERVAL) {
+            lastWarning = now;
+            LOG.log(Level.WARNING, "Timer firing " + reason + " in domain " + context.domain()
+                    + ". Further warnings suppressed for 5 seconds");
+        }
+        LOG.log(Level.DEBUG, () -> "Timer firing " + reason + ", domain=" + context.domain() + ", routeKey=" + context.routeKey());
     }
 
     private final class Firing<C extends Context> implements TimerTask, Scheduled, GameTask<C> {
@@ -294,8 +307,8 @@ public final class GameTimer implements AutoCloseable {
          */
         private void fire() {
             if (handed) {
-                LOG.log(Level.WARNING, "Timer firing skipped, the last one has not finished; domain=" + context.domain()
-                        + ", routeKey=" + context.routeKey());
+                runtime.timerSkipped(context.domain());
+                warn(context, "skipped because the previous firing has not finished");
                 return;
             }
             handed = true;
@@ -307,8 +320,7 @@ public final class GameTimer implements AutoCloseable {
                     cancel();
                     return;
                 }
-                LOG.log(Level.WARNING, "Timer firing refused; domain=" + context.domain()
-                        + ", routeKey=" + context.routeKey() + (once() ? "" : "; skipped once"), refused);
+                warn(context, "refused by the runtime");
             } catch (RuntimeException e) {
                 LOG.log(Level.ERROR, "Timer firing failed; domain=" + context.domain(), e);
             }

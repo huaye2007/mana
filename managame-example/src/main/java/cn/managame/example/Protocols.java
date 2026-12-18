@@ -14,6 +14,9 @@ import java.util.Map;
  * 建好后只读，服务器和客户端共用同一张表。
  */
 public final class Protocols {
+    /** 游戏服发给世界服的单向通知，角色和登录编号随 RPC 上下文传递，没有消息体。 */
+    public static final int LEAVE_WORLD = 1006;
+
     private final Map<Integer, Parser<? extends Message>> parsers;
     private final Map<Class<?>, Integer> commands;
 

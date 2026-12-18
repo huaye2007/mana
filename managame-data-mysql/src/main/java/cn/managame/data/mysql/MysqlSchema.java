@@ -7,11 +7,11 @@ import cn.managame.data.DataException;
 import cn.managame.data.spi.EntityType;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
-import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.sql.Types;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -32,14 +32,16 @@ final class MysqlSchema {
     static UpdateMode prepare(DataSource source, String table, List<MysqlColumn> columns, MysqlColumn id,
                               List<MysqlColumn> groups, boolean create) {
         try (Connection connection = source.getConnection()) {
+            Map<String, MysqlColumn> keys = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            keys.put(id.name, id);
+            for (MysqlColumn group : groups) keys.put(group.name, group);
             Set<String> stringKeys = new HashSet<>();
             if ("MySQL".equals(connection.getMetaData().getDatabaseProductName())) {
-                if (id.field.type() == String.class) stringKeys.add(id.name);
-                for (MysqlColumn group : groups) if (group.field.type() == String.class) stringKeys.add(group.name);
+                for (MysqlColumn key : keys.values()) if (key.field.type() == String.class) stringKeys.add(key.name);
             }
 
             String primary = id.name.toLowerCase(Locale.ROOT);
-            Set<String> existing = create ? columnNames(connection, table) : null;
+            Set<String> existing = create ? existingColumns(connection, table, keys) : null;
             if (create && existing == null) {
                 String sql = "CREATE TABLE IF NOT EXISTS " + MysqlColumn.quote(table) + " ("
                         + columns.stream().map(column -> column.definition(stringKeys.contains(column.name))).collect(Collectors.joining(", "))
@@ -57,7 +59,7 @@ final class MysqlSchema {
                         + id.name + " alone", null);
             if (!stringKeys.isEmpty()) checkStringKeys(connection, table, stringKeys);
             if (existing != null) addMissingColumns(connection, table, columns, existing, stringKeys);
-            checkColumnsExist(connection, table, columns);
+            readColumns(connection, table, columnList(columns), keys);
 
             if (!groups.isEmpty()) checkGroupIndex(connection, table, indexes, groups, create);
             else if (indexes.stream().allMatch(index -> !index.unique || index.columns.contains(primary))) return UpdateMode.UPSERT;
@@ -70,18 +72,37 @@ final class MysqlSchema {
     /** Reads no row, but fails when the table or a column does not exist, so a mapping that does not fit fails the build. */
     static void checkColumnsExist(DataSource dataSource, String table, List<MysqlColumn> columns) {
         try (Connection connection = dataSource.getConnection()) {
-            checkColumnsExist(connection, table, columns);
+            readColumns(connection, table, columnList(columns), Map.of());
         } catch (SQLException e) {
             throw new DataException(DATA_LOAD_FAILED, "cannot read table " + table, e);
         }
     }
 
-    private static void checkColumnsExist(Connection connection, String table, List<MysqlColumn> columns) {
-        String sql = "SELECT " + columnList(columns) + " FROM " + MysqlColumn.quote(table) + " WHERE 1 = 0";
-        try (PreparedStatement statement = connection.prepareStatement(sql)) {
-            statement.executeQuery().close();
-        } catch (SQLException e) {
-            throw new DataException(DATA_LOAD_FAILED, "cannot read table " + table + ": " + sql, e);
+    /** Validate existing keys before adding any columns, and check the final mapping even with creation disabled. */
+    private static Set<String> readColumns(Connection connection, String table, String projection,
+                                           Map<String, MysqlColumn> keys) throws SQLException {
+        String sql = "SELECT " + projection + " FROM " + MysqlColumn.quote(table) + " WHERE 1 = 0";
+        try (Statement statement = connection.createStatement(); ResultSet rows = statement.executeQuery(sql)) {
+            ResultSetMetaData meta = rows.getMetaData();
+            Set<String> names = new HashSet<>();
+            for (int i = 1; i <= meta.getColumnCount(); i++) {
+                String name = meta.getColumnName(i);
+                names.add(name.toLowerCase(Locale.ROOT));
+                MysqlColumn column = keys.get(name);
+                if (column == null) continue;
+                // Binding a number against a text column can match both "1" and "01".
+                boolean text = column.field.type() == String.class;
+                boolean compatible = switch (meta.getColumnType(i)) {
+                    case Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT -> !text;
+                    case Types.VARCHAR, Types.LONGVARCHAR, Types.NVARCHAR, Types.LONGNVARCHAR -> text;
+                    default -> false;
+                };
+                if (!compatible)
+                    throw new DataException(DATA_LOAD_FAILED, "Lookup key " + table + "." + column.name
+                            + " has type " + meta.getColumnTypeName(i) + ", expected "
+                            + (text ? "a variable-length string" : "an integer"), null);
+            }
+            return names;
         }
     }
 
@@ -189,13 +210,9 @@ final class MysqlSchema {
     }
 
     /** The table's column names in lower case, or null when there is no such table. */
-    private static Set<String> columnNames(Connection connection, String table) throws SQLException {
-        try (Statement statement = connection.createStatement();
-             ResultSet none = statement.executeQuery("SELECT * FROM " + MysqlColumn.quote(table) + " WHERE 1 = 0")) {
-            ResultSetMetaData metaData = none.getMetaData();
-            Set<String> names = new HashSet<>();
-            for (int i = 1; i <= metaData.getColumnCount(); i++) names.add(metaData.getColumnName(i).toLowerCase(Locale.ROOT));
-            return names;
+    private static Set<String> existingColumns(Connection connection, String table, Map<String, MysqlColumn> keys) throws SQLException {
+        try {
+            return readColumns(connection, table, "*", keys);
         } catch (SQLException e) {
             // MySQL's "no such table" (1146, SQLState 42S02)
             if (e.getErrorCode() == 1146 || "42S02".equals(e.getSQLState())) return null;

@@ -351,7 +351,7 @@ timer.close();
 - 基于时间轮（Netty 的 `HashedWheelTimer`）：添加和取消的开销与定时器数量无关，适合每个玩家一个定时器。定时器在到期后一格之内触发。
 - 时间轮的线程只负责把到期任务交给 runtime，业务逻辑和其它任务一样在路由上执行。
 - 延迟使用单调时钟，不受 `GameTime` 影响。
-- `every` 按固定频率执行，第一次在一个周期之后。上一次还没结束时，这一次会记录日志并跳过，所以任务比周期慢时只会变慢，不会占满路由：做 tick 的业务要读实际过了多久，不要数触发次数。被 runtime 拒绝（路由已满）的那一次同样记录日志并跳过；runtime 关闭后定时器停止。
+- `every` 按固定频率执行，第一次在一个周期之后。上一次还没结束或路由已满时会跳过本次触发。做 tick 的业务要读实际经过的时间。每个时间轮每 5 秒最多告警一次，DEBUG 记录每次跳过的详情。runtime 关闭后定时器停止。
 - 用 `GameContext` 设置的 `every` 和 `cron`，每次触发用它的一份拷贝：每次触发都是一个独立的任务，所以一次触发放进上下文的东西（比如拦截器给它的 trace id）不会带到下一次。
 - `after` 只触发一次，被拒绝了没有下一次可补，所以路由再满它也会执行：任务为之设定时器的事，比如 buff 结束、建筑完工，一定会发生。只有到期时 runtime 已经关闭，它才会丢。
 - 任务拦截器拒绝某次触发时，在原路由调用 `GameTask.refused`。如果 runtime 拒绝提交，回调在定时器线程执行，只能做非阻塞清理。周期任务后续仍可触发。主动取消或因上一次尚未完成而跳过时，`run` 和 `refused` 都不会执行。
@@ -399,7 +399,7 @@ timer.cron(GameContext.of(WORLD, 0), activity.cron(), context -> activity.open()
 
 - 表达式 6 段：秒、分、时、日、月、周。每段是 `*`、一个值、范围 `a-b`、列表 `a,b` 或步长（`*/15`、`5/20`、`9-17/2`）；月可写 `JAN`–`DEC`，周可写 `SUN`–`SAT` 或 `0`–`7`（0 和 7 都是周日）；`?` 等同于 `*`。日和周都写了具体值时，满足其一就触发，与 Unix cron 相同。不支持 `L`、`W`、`#`。
 - 方法不带参数，或带一个 `GameContext`（即 `GameContext.of(domain, routeKey)`），返回值忽略。方法签名、表达式不对或 domain 未注册时，`register` 抛 `IllegalArgumentException`，一个也不排。
-- 时间按 `GameTime` 的时钟和时区读取，见[游戏时间](#游戏时间)。定时任务至少每秒看一次 `GameTime`：到点就触发，再在"现在"和"刚到点的时刻"中较晚者之后找下一次；发现时钟或时区换了，就在新的上面重新找，所以 `setClock`、`setZone`、`resetClock` 之后一秒内自动重排，不用取消再注册。夏令时跳过的本地时刻不触发，重复的只触发一次。晚了的那次只补一次，停机期间错过的不补，上一次还没结束或被 runtime 拒绝的那次记录日志并跳过。
+- 时间按 `GameTime` 的时钟和时区读取，见[游戏时间](#游戏时间)。定时任务至少每秒看一次 `GameTime`。到点触发后，在当前时间和计划触发时间中较晚者之后找下一次。`setClock`、`setZone`、`resetClock` 之后一秒内自动重排，不用取消再注册。夏令时跳过的本地时刻不触发，重复的只触发一次。晚了的那次只补一次，停机期间错过的不补。上一次还没结束或被 runtime 拒绝时，按 `every` 的规则跳过。
 
 ## HTTP
 
@@ -510,7 +510,7 @@ GameTime.resetClock();                           // 回到系统时钟，保留�
 | `cn.managame.runtime.dispatch` | INFO：Dispatcher 的处理器和拦截器数量。DEBUG：每种消息对应的处理器、每条被拒绝的消息、每条被拦截器拦下的消息。ERROR：无法执行的处理器。 |
 | `cn.managame.runtime.event` | INFO：事件总线的订阅者数量。DEBUG：每种事件的订阅者。 |
 | `cn.managame.runtime.http` | INFO：HTTP 接口数量。DEBUG：每个接口、每个错误请求。ERROR：无法执行或无法应答的请求。 |
-| `cn.managame.runtime.timer` | INFO：每个排上的 `@Cron` 方法。DEBUG：每个 `timer.cron`。WARNING：被拒绝或跳过的触发。ERROR：执行失败的触发。 |
+| `cn.managame.runtime.timer` | INFO 记录排上的 `@Cron` 方法。DEBUG 记录每次调度 cron 以及每次跳过或拒绝的路由键。跳过和拒绝在同一时间轮上每 5 秒最多打印一条 WARNING。触发失败记 ERROR。 |
 
 ## 指标
 
@@ -518,6 +518,7 @@ GameTime.resetClock();                           // 回到系统时钟，保留�
 
 | 指标 | 类型 | 回答的问题 |
 | --- | --- | --- |
+| `managame.runtime.timer.skipped` | counter | 按域统计因上次触发未完成而跳过的次数。提交被拒绝仍计入 `tasks.refused`。 |
 | `managame.runtime.tasks.refused` | counter | 扛不住了吗？没有被接受的任务，带 `code` 标签：`RUNTIME_CLOSED`、`ROUTE_EXECUTOR_OVERLOADED` 或 `ROUTE_EXECUTOR_CLOSED` |
 | `managame.runtime.tasks.failed` | counter | 有 bug 吗？抛异常的任务 |
 | `managame.runtime.tasks.pending` | gauge | 积压多少？已接受、尚未结束的任务 |

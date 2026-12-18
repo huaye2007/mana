@@ -98,6 +98,12 @@ ai.close();
   default) and one 10 ms daemon timing wheel. Fast and slow endpoints override deadlines per call via
   `AiRequest.withTimeout(...)`. Response decoding runs off the business route before handing the decoded DTO to
   `AiDispatcher`. Re-fetch entities by id inside callbacks rather than holding references across async calls.
+- **HTTP and SSE responses**. Interim replies such as HTTP 103 leave the call waiting for the final response.
+  A successful stream requires `Content-Type: text/event-stream` (parameters such as `charset` are allowed).
+  A missing or mismatched type fails with `AI_PROTOCOL_ERROR`. The client decodes successful text and JSON
+  responses of at least 64 KiB and typed SSE events of at least 65,536 characters on virtual threads.
+  Later events and completion stay in order, and events awaiting decoding count toward backpressure.
+  The idle timeout ends with the last chunk. The total deadline still covers decoding.
 - **Session isolation**: carry a business conversation key in your request DTO (for example
   `"npc:" + serverId + ":" + roleId + ":" + npcId + ":" + dialogueEpoch`), mapped to Spring AI's
   `ChatMemory.CONVERSATION_ID` or LangGraph's `thread_id`. Incrementing `dialogueEpoch` resets the conversation.

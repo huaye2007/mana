@@ -157,18 +157,18 @@ public abstract class GroupRepository<MK, E> {
         });
     }
 
-    /** Deletes the entity at the entity's map key from its group; nothing when there is none. */
+    /** Deletes the entity only if its group and map key still hold the same id. */
     public final void delete(E entity) {
         GroupKeys groupKey = keys().groupKeyOf(entity);
         ConcurrentHashMap<MK, E> group = group(groupKey);
-        if (group != null) delete(group, groupKey, mapKeyOf(entity));
+        if (group != null) delete(group, groupKey, mapKeyOf(entity), entity);
     }
 
     /** Deletes every entity of the group. */
     public final void deleteGroup(GroupKeys groupKey) {
         ConcurrentHashMap<MK, E> group = group(keys().checkGroupKey(groupKey));
         if (group == null) return;
-        for (MK mapKey : new ArrayList<>(group.keySet())) delete(group, groupKey, mapKey);
+        for (MK mapKey : new ArrayList<>(group.keySet())) delete(group, groupKey, mapKey, null);
     }
 
     /**
@@ -192,9 +192,11 @@ public abstract class GroupRepository<MK, E> {
     /** Reports what {@link #stats} reads to {@code metrics}; GameData closes the meters. */
     final List<Meter> report(Metrics metrics) { return DataMetrics.entity(metrics, entityType.entityClass(), groups, changes); }
 
-    private void delete(ConcurrentHashMap<MK, E> group, GroupKeys groupKey, MK mapKey) {
+    private void delete(ConcurrentHashMap<MK, E> group, GroupKeys groupKey, MK mapKey, E expected) {
         group.computeIfPresent(mapKey, (key, existing) -> {
-            changes.add(DELETE, keys.idOf(existing), groupKey, key, existing);
+            Object id = keys.idOf(existing);
+            if (expected != null && expected != existing && !id.equals(keys.idOf(expected))) return existing;
+            changes.add(DELETE, id, groupKey, key, existing);
             return null;
         });
     }

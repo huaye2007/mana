@@ -16,6 +16,7 @@ import cn.managame.example.ai.AiDtos.NpcChatReq;
 import cn.managame.example.ai.AiDtos.NpcChatRes;
 import cn.managame.example.ai.AiDtos.NpcDecideReq;
 import cn.managame.example.ai.AiDtos.NpcDecideRes;
+import cn.managame.example.server.Session;
 import cn.managame.runtime.Context;
 import cn.managame.runtime.Continuation;
 import cn.managame.runtime.GameContext;
@@ -56,8 +57,8 @@ public class NpcAiService {
 
     /** 在途调用表：roleId -> (npcId -> ActiveCall)，完成或断线时自动移除。 */
     private final Map<Long, Map<Long, ActiveCall>> inFlightByRole = new ConcurrentHashMap<>();
-    /** 玩家上次发起 AI 对话的单调时间戳（nanos），用于冷却限流。 */
-    private final Map<Long, Long> lastCallNanoByRole = new ConcurrentHashMap<>();
+    private record LastCall(long nanos, Long loginId) {}
+    private final Map<Long, LastCall> lastCallByRole = new ConcurrentHashMap<>();
 
     private volatile boolean aiEnabled;
     private volatile long cooldownMillis;
@@ -247,18 +248,25 @@ public class NpcAiService {
                 Void.class, onDone);
     }
 
-    /** 玩家断线清理（由网关在 {@code GameRuntime.handOn} 中触发）：立即取消该角色所有在途 AI 请求与 SSE 流。 */
+    /** 在玩家路由清理断开的登录会话。没有登录编号时清理整个角色。 */
     public void onPlayerDisconnect(long roleId) {
-        lastCallNanoByRole.remove(roleId);
-        Map<Long, ActiveCall> active = inFlightByRole.remove(roleId);
-        if (active != null) {
-            active.values().forEach(ActiveCall::cancel);
-        }
+        clearCalls(roleId, Context.hasCurrent() ? Context.current().metadata().get(Session.LOGIN_ID) : null);
+    }
+
+    private void clearCalls(long roleId, Long loginId) {
+        LastCall last = lastCallByRole.get(roleId);
+        if (last != null && (loginId == null || loginId.equals(last.loginId()))) lastCallByRole.remove(roleId, last);
+        Map<Long, ActiveCall> active = inFlightByRole.get(roleId);
+        if (active == null) return;
+        active.forEach((npcId, call) -> {
+            if ((loginId == null || loginId.equals(call.loginId)) && active.remove(npcId, call)) call.cancel();
+        });
+        if (active.isEmpty()) inFlightByRole.remove(roleId, active);
     }
 
     /** 角色删号清理：取消在途请求、删除本地持久化状态，并通知外部 AI 服务按角色前缀清理全部历史对话记忆。 */
     public AiCall onRoleDelete(long roleId, AiCallback<Void> onDone) {
-        onPlayerDisconnect(roleId);
+        clearCalls(roleId, null);
         aiStateRepo.delete(roleId);
         String prefix = "npc:" + serverId + ":" + roleId + ":";
         AiRequest req = AiRequest.delete("/players/" + AiRequest.encodeSegment(prefix));
@@ -307,8 +315,8 @@ public class NpcAiService {
         long cdMs = this.cooldownMillis;
         long nowNano = System.nanoTime();
         if (cdMs > 0) {
-            Long prev = lastCallNanoByRole.get(roleId);
-            if (prev != null && (nowNano - prev) < cdMs * 1_000_000L) {
+            LastCall prev = lastCallByRole.get(roleId);
+            if (prev != null && (nowNano - prev.nanos()) < cdMs * 1_000_000L) {
                 return "AI talk is on cooldown";
             }
         }
@@ -322,7 +330,7 @@ public class NpcAiService {
         }
         state.setDailyCalls(state.getDailyCalls() + 1);
         aiStateRepo.update(state);
-        lastCallNanoByRole.put(roleId, nowNano);
+        lastCallByRole.put(roleId, new LastCall(nowNano, Context.current().metadata().get(Session.LOGIN_ID)));
         return null;
     }
 
@@ -358,6 +366,7 @@ public class NpcAiService {
     }
 
     private static final class ActiveCall {
+        private final Long loginId = Context.current().metadata().get(Session.LOGIN_ID);
         private final AtomicReference<AiCall> delegate = new AtomicReference<>();
         private final AtomicBoolean cancelled = new AtomicBoolean();
         private final AtomicBoolean finished = new AtomicBoolean();

@@ -24,7 +24,9 @@ import io.netty.channel.WriteBufferWaterMark;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.time.Duration;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 import org.junit.jupiter.api.Test;
 
 class TcpServerTest {
@@ -67,6 +69,26 @@ class TcpServerTest {
             assertEquals(WriteStatus.INACTIVE, connection.write("late"));
             assertFalse(server.isActive());
             server.close();
+        }
+    }
+
+    @Test void closeDuringAWorkerTaskStillDisconnectsBeforeReturning() throws Exception {
+        RecordingHandler handler = new RecordingHandler();
+        try (NetworkServer server = serve(strings(handler)); TestClient client = stringClient(server)) {
+            assertEquals("active", handler.next());
+            Channel accepted = ((NettyConnection) handler.connections.take()).channel();
+            CountDownLatch started = new CountDownLatch(1);
+            accepted.eventLoop().execute(() -> {
+                started.countDown();
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (!accepted.eventLoop().isShuttingDown() && System.nanoTime() < deadline)
+                    LockSupport.parkNanos(TimeUnit.MILLISECONDS.toNanos(1));
+            });
+            assertTrue(started.await(5, TimeUnit.SECONDS));
+            server.close();
+            assertEquals("inactive", handler.events.poll());
+            assertFalse(accepted.isOpen());
+            assertTrue(client.awaitClosed());
         }
     }
 

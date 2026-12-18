@@ -13,6 +13,7 @@ import cn.managame.ai.annotation.McpParam;
 import cn.managame.ai.annotation.McpTool;
 import cn.managame.ai.mcp.McpHttpHandler;
 import cn.managame.ai.mcp.McpToolCall;
+import cn.managame.ai.mcp.McpToolContext;
 import cn.managame.ai.mcp.McpToolDefinition;
 import cn.managame.ai.mcp.McpToolInterceptor;
 import cn.managame.ai.mcp.McpToolResult;
@@ -56,10 +57,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 
@@ -105,6 +108,44 @@ class AiRuntimeIntegrationExampleTest {
                     ? goldByRole.merge(req.roleId(), req.count(), Integer::sum)
                     : goldByRole.getOrDefault(req.roleId(), 0);
             return HttpResult.ok(new BagSnapshot(req.roleId(), current, Context.current().domain(), Context.current().routeKey()));
+        }
+    }
+
+    @Domain(DomainConstant.PLAYER)
+    static class DelayedTool {
+        final CompletableFuture<McpToolContext> pending = new CompletableFuture<>();
+
+        @McpTool(description = "异步返回")
+        public void delayed(McpToolContext context) { pending.complete(context); }
+    }
+
+    @Test void aRefusedCompletionDeliversTheOriginalResultExactlyOnce() throws Exception {
+        for (boolean shutdown : List.of(false, true)) {
+            DelayedTool tool = new DelayedTool();
+            AtomicInteger calls = new AtomicInteger(), replies = new AtomicInteger(), after = new AtomicInteger();
+            TaskInterceptor gate = new TaskInterceptor() {
+                @Override public boolean before(Context context) { return calls.incrementAndGet() == 1; }
+            };
+            McpToolInterceptor audit = new McpToolInterceptor() {
+                @Override public void after(McpToolCall call, McpToolResult result) { after.incrementAndGet(); }
+            };
+            try (GameRuntime runtime = GameRuntime.builder().domain(DomainConstant.PLAYER, RouteExecutors.virtualThreads())
+                    .intercept(List.of(gate)).build();
+                 McpTools tools = McpTools.builder().executor(AiConfig.runtimeToolExecutor(runtime))
+                         .intercept(List.of(audit)).register(List.of(tool)).build()) {
+                CompletableFuture<McpToolResult> response = new CompletableFuture<>();
+                tools.call("delayed", "{}", result -> {
+                    replies.incrementAndGet();
+                    response.complete(result);
+                });
+                McpToolContext pending = tool.pending.get(5, TimeUnit.SECONDS);
+                if (shutdown) runtime.close();
+                assertTrue(pending.reply("ok"));
+                assertEquals("ok", response.get(5, TimeUnit.SECONDS).data());
+                assertEquals(0, tools.inFlight());
+                assertEquals(1, after.get());
+                assertEquals(1, replies.get());
+            }
         }
     }
 

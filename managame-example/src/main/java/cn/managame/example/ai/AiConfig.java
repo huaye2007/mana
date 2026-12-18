@@ -213,9 +213,16 @@ public class AiConfig {
                 }
                 long routeKey = call.hasRouteKey() ? call.routeKey() : 0L;
                 try {
-                    runtime.handOn(spec.kind(), GameContext.of(spec.domain(), routeKey), _ -> completion.run());
+                    runtime.handOn(spec.kind(), GameContext.of(spec.domain(), routeKey), new GameTask<Context>() {
+                        @Override public void run(Context context) { completion.run(); }
+
+                        @Override public void refused(Context context) {
+                            if (Context.hasCurrent()) completion.run();
+                            else McpToolExecutor.virtualThreads().complete(call, completion);
+                        }
+                    });
                 } catch (GameRuntimeException runtimeClosed) {
-                    completion.run();
+                    // handOn 在抛出异常前已调用 refused，不能再次完成。
                 }
             }
         };

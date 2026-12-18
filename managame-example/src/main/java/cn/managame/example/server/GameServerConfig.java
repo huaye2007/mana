@@ -5,11 +5,16 @@ import cn.managame.IdLayout;
 import cn.managame.SnowflakeIdGenerator;
 import cn.managame.example.DomainConstant;
 import cn.managame.example.GamePacketCodec;
+import cn.managame.example.NodeConstant;
 import cn.managame.example.Protocols;
 import cn.managame.example.ai.NpcAiService;
+import cn.managame.network.connection.WriteStatus;
 import cn.managame.network.netty.ConnectionInitializer;
 import cn.managame.network.netty.NetworkHandlers;
 import cn.managame.network.netty.NetworkServer;
+import cn.managame.rpc.RpcNode;
+import cn.managame.rpc.RpcNotify;
+import cn.managame.rpc.RpcPeer;
 import cn.managame.runtime.GameContext;
 import cn.managame.runtime.GameRuntime;
 import cn.managame.runtime.GameRuntimeException;
@@ -17,7 +22,8 @@ import cn.managame.runtime.RouteKeys;
 import cn.managame.runtime.annotation.Domain;
 import cn.managame.runtime.dispatch.Dispatcher;
 import cn.managame.runtime.executor.RouteExecutors;
-import java.util.function.LongConsumer;
+import io.netty.buffer.Unpooled;
+import java.util.function.Consumer;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -30,6 +36,7 @@ import org.springframework.core.env.Environment;
  */
 @Configuration
 public class GameServerConfig {
+    private static final System.Logger LOG = System.getLogger(GameServerConfig.class.getName());
 
     /** 同一游戏服的角色和审计日志共用序列。 */
     @Bean
@@ -58,12 +65,18 @@ public class GameServerConfig {
 
     @Bean
     public NetworkServer gameServer(Dispatcher dispatcher, Protocols protocols,
-            GameRuntime gameRuntime, NpcAiService npcAiService, Environment env) {
+            GameRuntime gameRuntime, NpcAiService npcAiService, RpcNode rpcNode, Environment env) {
         int port = env.getProperty("game.port", Integer.class, 7001);
-        LongConsumer onRoleDisconnect = roleId -> {
+        Consumer<Session> onRoleDisconnect = session -> {
+            long roleId = session.roleId();
             try {
-                gameRuntime.handOn(GameContext.of(DomainConstant.PLAYER, roleId, Session.ROLE, roleId),
-                        ctx -> npcAiService.onPlayerDisconnect(roleId));
+                gameRuntime.handOn(new GameContext(DomainConstant.PLAYER, roleId, Session.ROLE, roleId, session.metadata()), ctx -> {
+                    RpcPeer world = rpcNode.peer(NodeConstant.WORLD);
+                    if (world != null && world.notify(RpcNotify.of(Protocols.LEAVE_WORLD, roleId, Session.ROLE,
+                            roleId, ctx.metadata(), Unpooled.EMPTY_BUFFER)) == WriteStatus.NOT_WRITABLE)
+                        LOG.log(System.Logger.Level.WARNING, "世界服繁忙，未发出角色离线通知 " + roleId);
+                    npcAiService.onPlayerDisconnect(roleId);
+                });
             } catch (GameRuntimeException closed) {
                 // 停服关闭期间 runtime 已拒绝时，直接取消该角色在途 AI 请求避免泄漏
                 npcAiService.onPlayerDisconnect(roleId);

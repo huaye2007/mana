@@ -22,10 +22,10 @@ managame-example (GameServerApp #2 / #3 ...)     managame-example-ai (Spring Boo
 
 ## Full Lifecycle Capabilities Demonstrated
 
-1. **Separated NPC/GM tokens & zero-downtime key rotation**: `BearerTokenAuthHandler` blocks unauthenticated requests and prevents an NPC token from forging `X-Caller: gm`, while supporting multi-token rotation windows.
+1. **NPC and GM tokens**. `BearerTokenAuthHandler` blocks unauthenticated requests and rejects NPC tokens sent with `X-Caller: gm`. A 401 response carries `Connection: close` so the next request uses a new connection. Old and new tokens can overlap during rotation.
 2. **Multi-server MCP routing & hot catalog refresh**: `GameServerMcpRegistry` lazily connects to each game server (`game.mcp.servers.<serverId>`) so the AI service can boot before game servers and route MCP calls (`query_bag`, `grant_item`) to the exact server hosting the player; `POST /api/ai/admin/mcp/refresh` refreshes cached `tools/list` after rolling upgrades.
 3. **JDBC `ChatMemory` + persisted epochs + role deletion cleanup**: multi-turn memory is persisted via `JdbcChatMemoryRepository` under `npc:<serverId>:<roleId>:<npcId>:<epoch>`; `PlayerAiState` persists epochs in `GameData`; `onRoleDelete` purges both local state and remote JDBC conversations.
-4. **SSE streaming, split-chunk content safety & disconnect cancellation**: `ContentSafetyFilter.StreamFilter` masks sensitive words even when split across SSE chunks without delaying normal tokens; `onPlayerDisconnect` cancels active streams immediately via `GameRuntime.handOn`.
+4. **SSE streaming and disconnect handling**. `ContentSafetyFilter.StreamFilter` masks sensitive words across chunks. The gateway uses `GameRuntime.handOn` to cancel only the disconnected login's streams. Without a login ID, `onPlayerDisconnect` cleans up the whole role.
 5. **Per-player quota, degrade switch & structured decision fallback**: enforces per-player daily quotas/cooldowns, falls back to scripted NPC lines when `aiEnabled=false`, and falls back to rule-based actions on timeout or disallowed enum outputs.
 6. **Idempotent GM write tools (`opId`) & MySQL audit/token accounting**: `grant_item` deduplicates retries by `opId`, blocks oversized grants requiring human approval, and records both `MCP_WRITE` audits and `NPC_CHAT` / `GM_ASK` token usage into `ai_audit_log` via `LogRepository`.
 
