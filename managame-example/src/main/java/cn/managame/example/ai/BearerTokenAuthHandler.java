@@ -10,6 +10,7 @@ import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpResponseStatus;
+import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.util.ReferenceCountUtil;
 import java.nio.charset.StandardCharsets;
@@ -62,6 +63,7 @@ public final class BearerTokenAuthHandler extends ChannelInboundHandlerAdapter {
                 Unpooled.copiedBuffer("{\"error\":\"unauthorized\"}", StandardCharsets.UTF_8));
         res.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/json; charset=UTF-8");
         res.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, res.content().readableBytes());
+        HttpUtil.setKeepAlive(res, false);
         ctx.writeAndFlush(res).addListener(ChannelFutureListener.CLOSE);
     }
 

@@ -71,8 +71,6 @@ public final class RpcPeer {
     private volatile Instance instance;
     private volatile Metadata metadata = Metadata.empty();
     private volatile boolean removed;
-    /** Guarded by this: whether the instance connected was announced. */
-    private boolean announced;
 
     /**
      * The running instance of the peer connected, 0 before the first, and its connection in each slot, null while
@@ -300,12 +298,13 @@ public final class RpcPeer {
                     if (!old.isEmpty()) LOG.log(Level.WARNING, "A new instance of node " + nodeId + " replaces the connected one");
                     meters.restarts.increment();
                 }
-                current = new Instance(theirs.incarnation(), outbound ? current.slots().length : theirs.slots());
-                instance = current;
-                if (announced) {
-                    announced = false;
+                if (!old.isEmpty()) {
+                    // The departing instance is already offline, but still owns the disconnect event.
+                    instance = new Instance(current.incarnation(), current.slots().length);
                     node.fireDisconnected(this);
                 }
+                current = new Instance(theirs.incarnation(), outbound ? current.slots().length : theirs.slots());
+                instance = current;
                 // The old instance's connections and calls end here, while the new one has no connection yet: a call
                 // made from now on, as by the handler hearing it connect, is the new instance's and stays.
                 for (Connection up : old) up.close();
@@ -321,10 +320,7 @@ public final class RpcPeer {
             lingering = slots[slot]; // the slot dialed again while its old connection lingers
             slots[slot] = connection;
             instance = new Instance(current.incarnation(), slots, current.session());
-            if (!announced && connectionCount() == slots.length) {
-                announced = true;
-                node.fireConnected(this);
-            }
+            if (lingering == null && connectionCount(slots) == 1) node.fireConnected(this);
         }
         if (lingering != null) lingering.close();
         return null;
@@ -349,10 +345,7 @@ public final class RpcPeer {
                 if (last) {
                     // Detach this batch before another EventLoop can publish a new connection.
                     disconnected = pending.drain();
-                    if (announced) {
-                        announced = false;
-                        node.fireDisconnected(this);
-                    }
+                    node.fireDisconnected(this);
                 }
                 break;
             }

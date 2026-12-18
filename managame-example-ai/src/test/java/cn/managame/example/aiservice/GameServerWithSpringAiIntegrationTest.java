@@ -23,6 +23,7 @@ import cn.managame.example.ai.AiDtos.NpcChatRes;
 import cn.managame.example.ai.NpcAiService;
 import cn.managame.example.ai.PlayerAiStateRepository;
 import cn.managame.example.ai.PlayerBagService;
+import cn.managame.example.server.Session;
 import cn.managame.rpc.RpcNode;
 import cn.managame.runtime.Context;
 import cn.managame.runtime.GameContext;
@@ -149,7 +150,9 @@ class GameServerWithSpringAiIntegrationTest {
                 CountDownLatch firstChunk = new CountDownLatch(1);
                 CountDownLatch disconnectDone = new CountDownLatch(1);
                 AtomicReference<AiResult<Void>> disconnectResult = new AtomicReference<>();
-                runtime2.execute(playerContext(1001L), ctx ->
+                GameContext current = playerContext(1001L);
+                current.put(Session.LOGIN_ID, 2L);
+                runtime2.execute(current, ctx ->
                         npcAi2.streamTalk(7L, "铁匠老王", "slow stream",
                                 t -> firstChunk.countDown(), res -> {
                                     disconnectResult.set(res);
@@ -157,7 +160,16 @@ class GameServerWithSpringAiIntegrationTest {
                                 }));
                 assertTrue(firstChunk.await(10, TimeUnit.SECONDS));
                 assertEquals(1, npcAi2.activeCallCount(1001L));
-                runtime2.handOn(playerContext(1001L), ctx -> npcAi2.onPlayerDisconnect(1001L));
+                GameContext old = playerContext(1001L);
+                old.put(Session.LOGIN_ID, 1L);
+                CountDownLatch oldLeft = new CountDownLatch(1);
+                runtime2.handOn(old, ctx -> {
+                    npcAi2.onPlayerDisconnect(1001L);
+                    oldLeft.countDown();
+                });
+                assertTrue(oldLeft.await(5, TimeUnit.SECONDS));
+                assertEquals(1, npcAi2.activeCallCount(1001L), "the old session must not cancel the new stream");
+                runtime2.handOn(GameContext.copyOf(current), ctx -> npcAi2.onPlayerDisconnect(1001L));
                 assertTrue(disconnectDone.await(10, TimeUnit.SECONDS));
                 assertEquals(FrameworkErrorCodes.AI_CANCELLED, disconnectResult.get().code());
                 assertEquals(0, npcAi2.activeCallCount(1001L));
@@ -247,7 +259,12 @@ class GameServerWithSpringAiIntegrationTest {
                 .header("X-Caller", caller)
                 .POST(HttpRequest.BodyPublishers.ofString("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"));
         if (bearer != null) req.header("Authorization", "Bearer " + bearer);
-        return http.send(req.build(), HttpResponse.BodyHandlers.ofString()).statusCode();
+        HttpResponse<String> reply = http.send(req.build(), HttpResponse.BodyHandlers.ofString());
+        if (reply.statusCode() == 401) {
+            assertTrue("close".equalsIgnoreCase(reply.headers().firstValue("Connection").orElse("")),
+                    "A 401 must tell the client that the MCP endpoint will close this connection");
+        }
+        return reply.statusCode();
     }
 
     private static GameContext playerContext(long roleId) {

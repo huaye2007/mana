@@ -48,6 +48,9 @@ public class Player {
 缺少 id 列、缺少独立唯一约束或无法读取索引信息时，构建会报 `DATA_LOAD_FAILED`，设置 `createMissing(false)` 时也一样。
 升级前请先为每行补齐唯一 id 并建立约束。
 
+启动时也会检查 `@Id` 和 `@GroupKey` 的列类型，设置 `createMissing(false)` 时仍会检查。整数查询键需要整数列，
+避免用数字查询文本列时同时匹配 `'1'` 和 `'01'`。类型不兼容时构建报 `DATA_LOAD_FAILED`，Mapper 不自动转换已有列。
+
 字符串类型的 `@Id` 和 `@GroupKey` 默认使用变长列和 `utf8mb4_0900_bin` 排序规则，区分大小写、重音和尾随空格。
 使用字符串查询键的 MySQL 服务器需要支持该规则。已有列不符合时构建失败，由应用迁移表结构。普通文本列不受影响。
 

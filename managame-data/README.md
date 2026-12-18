@@ -99,6 +99,8 @@ data.close();                                            // writes what is left
   `GroupRepository` checks `@MapKey` uniqueness in memory. Inserting a duplicate in a group throws
   `IllegalStateException`. Loading a group with duplicate map keys fails with `DATA_LOAD_FAILED`. The annotation
   does not request a database index or unique constraint.
+  `delete(entity)` checks the id at that group and map key in memory. Repeating a delete after another item
+  takes the slot leaves the new item untouched.
 
 ## Reading and changing
 

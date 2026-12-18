@@ -41,6 +41,9 @@ import java.util.function.Consumer;
  * 人可回，只记日志。
  */
 public final class GameRpc {
+    /** 由接收端根据完成握手的对端填写。 */
+    public static final MetadataKey<Integer> SOURCE_NODE = MetadataKey.intKey(3);
+
     /** 成功应答的 metadata 里放消息的协议号，调用方按它解析 body；失败应答的 body 是 FailureArgs。 */
     static final MetadataKey<Integer> RESPONSE_COMMAND = MetadataKey.intKey(1);
     private static final System.Logger LOG = System.getLogger(GameRpc.class.getName());

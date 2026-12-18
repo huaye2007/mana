@@ -10,6 +10,7 @@ import cn.managame.example.login.User;
 import cn.managame.example.login.UserRepository;
 import cn.managame.example.proto.Login;
 import cn.managame.example.proto.World;
+import cn.managame.example.world.EnterWorldHandle;
 import cn.managame.network.netty.NetworkServer;
 import cn.managame.rpc.RpcNode;
 import java.net.InetSocketAddress;
@@ -47,35 +48,73 @@ class GameServerIntegrationTest {
         try (var world = startWorld();
              var game = startGame(world.getBean(RpcNode.class).port())) {
 
-            // 等待游戏服与世界服 RPC 握手完成
-            RpcNode gameRpc = game.getBean(RpcNode.class);
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-            while (!gameRpc.peer(NodeConstant.WORLD).isConnected() && System.nanoTime() < deadline) {
-                Thread.sleep(20);
-            }
-            assertTrue(gameRpc.peer(NodeConstant.WORLD).isConnected(), "game server should connect to world server");
-
-            // 真实 TCP 客户端连接游戏服 -> 登录（写 UserRepository）-> 跨 RPC 进入世界服
-            int gamePort = game.getBean(NetworkServer.class).port();
             long userId = 10001L;
             long roleId;
-            try (GameClient client = GameClient.connect(new InetSocketAddress("127.0.0.1", gamePort),
-                    Protocols.game(), push -> {}, Duration.ofSeconds(5))) {
-                GamePacket loginAnswer = client.request(Login.LoginReq.newBuilder()
-                        .setServerId(1).setToken("tok").setUserId(userId).build()).get(5, TimeUnit.SECONDS);
-                assertEquals(FrameworkErrorCodes.SUCCESS, loginAnswer.getCode());
-                roleId = ((Login.LoginRes) loginAnswer.getBody()).getRoleId();
+            try (GameClient client = client(game)) {
+                roleId = login(client, userId);
                 assertTrue(roleId > 0);
-
-                GamePacket worldAnswer = client.request(World.EnterWorldReq.getDefaultInstance()).get(5, TimeUnit.SECONDS);
-                assertEquals(FrameworkErrorCodes.SUCCESS, worldAnswer.getCode());
-                assertEquals(1, ((World.JoinWorldRes) worldAnswer.getBody()).getOnline());
+                assertEquals(1, enter(client));
             }
 
             User saved = game.getBean(UserRepository.class).get(userId);
             assertNotNull(saved);
             assertEquals(roleId, saved.getRoleIdMap().get(1));
         }
+    }
+
+    @Test void leavingRejoiningAndLosingAGameServerKeepTheOnlineCountAccurate() throws Exception {
+        try (var world = startWorld();
+             var game = startGame(world.getBean(RpcNode.class).port());
+             var other = startGame(world.getBean(RpcNode.class).port(), 3);
+             var observer = client(other);
+             var replacement = client(game)) {
+            assertEquals(EnterWorldHandle.LOGIN_REQUIRED,
+                    observer.request(World.EnterWorldReq.getDefaultInstance()).get(5, TimeUnit.SECONDS).getCode());
+            login(observer, 101);
+            assertEquals(1, enter(observer));
+            try (var old = client(game)) {
+                long role = login(old, 102);
+                assertEquals(2, enter(old));
+                assertEquals(role, login(replacement, 102));
+                assertEquals(2, enter(replacement));
+            }
+            try (var another = client(game)) {
+                login(another, 103);
+                assertEquals(3, enter(another), "the old session must not remove the new login");
+            }
+            awaitOnline(observer, 2);
+            game.getBean(RpcNode.class).close();
+            awaitOnline(observer, 1);
+        }
+    }
+
+    private static GameClient client(AnnotationConfigApplicationContext game) throws Exception {
+        RpcNode rpc = game.getBean(RpcNode.class);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!rpc.peer(NodeConstant.WORLD).isConnected() && System.nanoTime() < deadline) Thread.sleep(10);
+        assertTrue(rpc.peer(NodeConstant.WORLD).isConnected());
+        return GameClient.connect(new InetSocketAddress("127.0.0.1", game.getBean(NetworkServer.class).port()),
+                Protocols.game(), push -> {}, Duration.ofSeconds(5));
+    }
+
+    private static long login(GameClient client, long userId) throws Exception {
+        GamePacket reply = client.request(Login.LoginReq.newBuilder().setServerId(1).setToken("tok")
+                .setUserId(userId).build()).get(5, TimeUnit.SECONDS);
+        assertEquals(FrameworkErrorCodes.SUCCESS, reply.getCode());
+        return ((Login.LoginRes) reply.getBody()).getRoleId();
+    }
+
+    private static int enter(GameClient client) throws Exception {
+        GamePacket reply = client.request(World.EnterWorldReq.getDefaultInstance()).get(5, TimeUnit.SECONDS);
+        assertEquals(FrameworkErrorCodes.SUCCESS, reply.getCode());
+        return ((World.JoinWorldRes) reply.getBody()).getOnline();
+    }
+
+    private static void awaitOnline(GameClient observer, int expected) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        int online;
+        while ((online = enter(observer)) != expected && System.nanoTime() < deadline) Thread.sleep(10);
+        assertEquals(expected, online);
     }
 
     private static AnnotationConfigApplicationContext startWorld() {
@@ -89,6 +128,10 @@ class GameServerIntegrationTest {
     }
 
     private static AnnotationConfigApplicationContext startGame(int worldRpcPort) throws Exception {
+        return startGame(worldRpcPort, 2);
+    }
+
+    private static AnnotationConfigApplicationContext startGame(int worldRpcPort, int nodeId) throws Exception {
         String jdbcUrl = "jdbc:h2:mem:example_" + UUID.randomUUID().toString().replace("-", "")
                 + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1";
         try (var conn = java.sql.DriverManager.getConnection(jdbcUrl, "sa", "test");
@@ -97,7 +140,7 @@ class GameServerIntegrationTest {
         }
         var ctx = new AnnotationConfigApplicationContext();
         ctx.getEnvironment().getPropertySources().addFirst(new MapPropertySource("game-test", Map.of(
-                "rpc.node", 2,
+                "rpc.node", nodeId,
                 "rpc.peers", NodeConstant.WORLD + "=127.0.0.1:" + worldRpcPort,
                 "game.port", 0,
                 "ai.mcp.port", 0,

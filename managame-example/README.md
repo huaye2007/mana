@@ -20,6 +20,20 @@ Each game server uses one Spring-managed `SnowflakeIdGenerator` for new roles an
 game server a distinct `rpc.node` in the range 0–1023 for `IdLayout.DEFAULT`. A returning user keeps the stored
 role ID for that server.
 
+Players must log in before entering the world. The world tracks each role by the sending node and a login ID
+carried in RPC metadata. On logout the game server sends a bodyless `LEAVE_WORLD` notification (1006) on the
+player route. A delayed notification for a previous login leaves the current one online. If the RPC connection
+is lost, the world removes the roles of that game server. Clients re-enter after reconnection. A notification
+refused by a busy connection is logged, so the count can stay high until re-entry or disconnection.
+
+When a task interceptor refuses delivery of an asynchronous MCP result, the adapter completes the original
+result once, including audit callbacks. If the runtime has closed, completion runs on a virtual thread.
+
+Player disconnect cleanup uses the same login ID for NPC calls and cooldowns. An old connection closing
+cannot cancel a new session's stream. Deleting a role still cancels all its calls.
+
+The MCP endpoint sends `Connection: close` with a 401 response so a client opens a new connection for its next request.
+
 ## Run tests
 
 Install the framework from the repository root first, then run:

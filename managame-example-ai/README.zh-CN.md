@@ -22,10 +22,10 @@ managame-example（游戏服 2服 / 3服 ...）          managame-example-ai（S
 
 ## 演示的全生命周期生产能力
 
-1. **NPC/GM 独立凭证鉴权与双 Token 热轮换**：`BearerTokenAuthHandler` 拦截未授权访问，禁止低权限 NPC Token 伪造 `X-Caller: gm`，并支持逗号分隔多 Token 并存窗口平滑轮换密钥。
+1. **NPC 和 GM 分别鉴权**。`BearerTokenAuthHandler` 拦截未授权请求，拒绝使用 NPC Token 伪造 `X-Caller: gm`。返回 401 时带上 `Connection: close`，让客户端在下次请求时新建连接。轮换期间允许新旧 Token 同时生效。
 2. **多区服 MCP 路由与工具目录热刷新**：`GameServerMcpRegistry` 按 `game.mcp.servers.<serverId>` 懒连接对应区服 `/mcp`（AI 服务可先于游戏服启动），精准回查或修改玩家所在区服状态；游戏服滚动升级新增 `@McpTool` 后调 `POST /api/ai/admin/mcp/refresh` 即可热刷新目录。
 3. **JDBC 持久化会话记忆、代号落库与删号双端清理**：通过 `JdbcChatMemoryRepository` 持久化多轮记忆（支持 AI 服务多实例扩容），游戏服通过 `PlayerAiState` 持久化 `epoch`；删号时 `onRoleDelete` 同时清理本地状态与远端该角色全部历史会话。
-4. **SSE 流式对话、跨分片敏感词过滤与断线自动取消**：`ContentSafetyFilter.StreamFilter` 采用最长敏感词前缀驻留，正常分片零延迟透出、跨分片拆开的敏感词准确脱敏；玩家断线经 `GameRuntime.handOn` 自动取消在途流。
+4. **SSE 流式对话与断线清理**。`ContentSafetyFilter.StreamFilter` 过滤跨分片的敏感词。网关通过 `GameRuntime.handOn` 只取消断开会话的流。没有登录编号时，`onPlayerDisconnect` 清理整个角色。
 5. **单玩家配额/冷却、一键降级开关与决策兜底**：按 `GameTime` 自然日控制单玩家每日配额，同一 NPC 限制单在途请求；关闭 `aiEnabled` 时立即退回本地脚本台词；结构化决策超时或越界自动退回规则默认值。
 6. **GM 写工具 `opId` 幂等防重发、高额拦截与审计/Token 记账**：`grant_item` 按 `opId` 去重防止超时重试双倍发奖，超单次上限强制要求人工审批，并通过 `LogRepository` 将 `MCP_WRITE` 审计及 `NPC_CHAT` / `GM_ASK` Token 消耗异步批量写入 `ai_audit_log`。
 

@@ -83,6 +83,11 @@ ai.close();
 - **原始字符串、`byte[]` 直通与 64 位雪花 ID**：请求体为 `String` 或 `byte[]` 时原样发送，响应类型为 `String.class` 或 `byte[].class` 时原样返回；自定义 `AiCodec` 可覆盖 `encodeBytes` / `decodeBytes` 省去单次调用的中间 `String` 拷贝。内置 `AiCodec.basic()` 支持无损解析引号包裹的 64 位雪花 `long` ID，并原生支持 `UUID`、`URI`、`Duration` 与 `java.time.*` 类型。
 - **全阶段超时、流式背压、准入、体积上限与关闭**：默认随请求发送 `X-Ai-Timeout-Ms` 毫秒预算头（可通过 `.timeoutHeader(...)` 改名或禁用）；守护时间轮同时覆盖响应头与分块响应体读取阶段；SSE 流在业务路由积压时自动经 Netty `autoRead` 暂停底层读取形成 TCP 背压；超过 `maxInFlight` 以 `AI_OVERLOADED` 失败；单次响应超过 `maxResponseBytes`（默认 1 MiB）、单条 SSE 事件超过 `maxStreamEventChars`（默认 256 KiB）或单条流总流量超过 `maxStreamBytes`（默认 16 MiB）以 `AI_PROTOCOL_ERROR` 中止；SSE 流中途收到 `event: error` 自动以 `AI_UNAVAILABLE` 失败收敛；`close()` 后在途调用、流与单向通知均以 `AI_CLOSED` 中止。
 
+收到 HTTP 103 等临时响应后，客户端会继续等待最终响应。SSE 成功响应需要 `Content-Type: text/event-stream`，
+可以带 `charset` 等参数，缺失或不匹配时返回 `AI_PROTOCOL_ERROR`。达到 64 KiB 的普通文本和 JSON 成功响应、
+达到 65,536 个字符的类型化 SSE 事件交给虚拟线程解码。后续事件和结束回调保持原顺序，等待解码的事件也计入背压。
+收到最后一个分块后，空闲超时停止计时，总超时仍覆盖解码阶段。
+
 ## 通过注解把现有方法暴露为 MCP 工具（`@McpTool`）
 
 直接在现有的业务 Service 或 Handler 方法上添加注解即可成为标准 MCP 工具：

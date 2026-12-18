@@ -107,6 +107,33 @@ class RuntimeMetricsTest {
         assertEquals(1, backend.count("managame.runtime.tasks.refused", "domain", "1", "code", "RUNTIME_CLOSED"));
     }
 
+    @Test void timersCountEveryOverlapButWarnOnlyOnceInABurst() throws Exception {
+        Logger log = Logger.getLogger("cn.managame.runtime.timer");
+        List<String> warnings = new CopyOnWriteArrayList<>();
+        Handler capture = new Handler() {
+            @Override public void publish(LogRecord record) {
+                if (record.getLevel() == java.util.logging.Level.WARNING) warnings.add(record.getMessage());
+            }
+            @Override public void flush() {}
+            @Override public void close() {}
+        };
+        CountDownLatch release = new CountDownLatch(1);
+        log.addHandler(capture);
+        try (GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.striped(1)).metrics(backend).build();
+             GameTimer timer = new GameTimer(runtime)) {
+            try {
+                for (int key = 0; key < 20; key++)
+                    timer.every(GameContext.of(PLAYER, key), Duration.ofMillis(20), context -> release.await());
+                await(() -> backend.count("managame.runtime.timer.skipped", "domain", "1") >= 20);
+                assertEquals(1, warnings.size());
+            } finally {
+                release.countDown();
+            }
+        } finally {
+            log.removeHandler(capture);
+        }
+    }
+
     @Test void gaugesReadWhatTheExecutorsHoldUntilClosed() throws Exception {
         CountDownLatch running = new CountDownLatch(2), release = new CountDownLatch(1);
         GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads()).domain(WORLD, RouteExecutors.striped(1))

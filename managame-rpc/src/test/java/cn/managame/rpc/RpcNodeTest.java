@@ -414,15 +414,28 @@ class RpcNodeTest {
         assertEquals(WriteStatus.INACTIVE, peer.notify(RpcNotify.of(NOTE, text(""))));
     }
 
-    @Test void thePeerIsConnectedOnceEveryConnectionIsAndDisconnectedOnceNoneIs() throws Exception {
+    @Test void thePeerIsConnectedOnTheFirstConnectionAndDisconnectedOnTheLast() throws Exception {
         RpcPeer peer = connect(3);
-        assertEquals(List.of("game connected 1 with 3", "world connected 2 with 3"), sorted(next(events), next(events)));
+        assertEquals(List.of("game connected 1 with 1", "world connected 2 with 1"), sorted(next(events), next(events)));
         peer.call(RpcRequest.of(CLOSE, 0, text("")), recorder());
         next(answers);
         await(() -> peer.connectionCount() == 2);
         sleep(100);
         assertTrue(events.isEmpty(), "losing one connection of three is no event: " + events);
         world.close();
+        assertEquals(List.of("game disconnected 1", "world disconnected 2"), sorted(next(events), next(events)));
+    }
+
+    @Test void aPeerThatNeverFillsAllSlotsStillHasBothLifecycleEvents() throws Exception {
+        AtomicInteger admissions = new AtomicInteger();
+        world = start(node(1, "world").listen(LOOPBACK).authenticator((c, id, m) -> admissions.incrementAndGet() == 1));
+        game = start(node(2, "game"));
+        RpcPeer peer = game.createPeer(1, at(world), 2);
+        await(() -> admissions.get() >= 2 && peer.isConnected());
+        peer.call(RpcRequest.of(ECHO, text("hi")), recorder());
+        assertEquals("ok world got hi from 2", next(answers));
+        assertEquals(List.of("game connected 1 with 1", "world connected 2 with 1"), sorted(next(events), next(events)));
+        game.removePeer(1);
         assertEquals(List.of("game disconnected 1", "world disconnected 2"), sorted(next(events), next(events)));
     }
 
@@ -525,18 +538,27 @@ class RpcNodeTest {
     }
 
     @Test void aNewerInstanceReplacesTheConnectedOneAndAnOlderOneIsRefused() throws Exception {
-        world = start(node(1, "world").listen(LOOPBACK));
-        RpcNode older = start(node(2, "older").redialDelay(Duration.ofMillis(50), Duration.ofMillis(50)));
+        record Departure(long incarnation, int connections, Integer service) {}
+        BlockingQueue<Departure> departed = new LinkedBlockingQueue<>();
+        world = start(node(1, "world").listen(LOOPBACK).handler(new Handler("world") {
+            @Override public void onDisconnected(RpcPeer peer) {
+                departed.add(new Departure(peer.incarnation(), peer.connectionCount(), peer.metadata().get(SERVICE)));
+            }
+        }));
+        RpcNode older = start(node(2, "older").metadata(Metadata.empty().with(SERVICE, 10))
+                .redialDelay(Duration.ofMillis(50), Duration.ofMillis(50)));
         RpcPeer olderPeer = older.createPeer(1, at(world));
         await(() -> world.peer(2) != null && world.peer(2).incarnation() == older.incarnation() && world.peer(2).isConnected());
         world.peer(2).call(RpcRequest.of(HOLD, text("")), Duration.ofSeconds(10), recorder());
         next(held);
         sleep(2);
-        RpcNode newer = start(node(2, "newer"));
+        RpcNode newer = start(node(2, "newer").metadata(Metadata.empty().with(SERVICE, 20)));
         assertTrue(newer.incarnation() > older.incarnation());
         RpcPeer newerPeer = newer.createPeer(1, at(world));
         assertEquals("fail " + RPC_UNAVAILABLE, next(answers), "the older instance can no longer answer it");
+        assertEquals(new Departure(older.incarnation(), 0, 10), departed.poll(5, TimeUnit.SECONDS));
         await(() -> world.peer(2).incarnation() == newer.incarnation() && newerPeer.isConnected());
+        assertEquals(20, world.peer(2).metadata().get(SERVICE));
         sleep(300); // the older one keeps dialing and is refused
         assertEquals(newer.incarnation(), world.peer(2).incarnation());
         assertFalse(olderPeer.isConnected());

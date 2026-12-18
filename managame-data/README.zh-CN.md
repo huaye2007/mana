@@ -93,6 +93,7 @@ data.close();                                            // 写完剩下的修�
   `MapKeys.of(a, b)`，即各值用 `':'` 连接。多个 `@MapKey` 字段组成联合键时，`MK` 使用 `String`。
   `@MapKey` 的组内唯一性只由 `GroupRepository` 在内存中检查。同组插入重复键会抛出 `IllegalStateException`，
   加载时发现重复键会报 `DATA_LOAD_FAILED`。这个注解不要求数据库建立索引或唯一约束。
+  `delete(entity)` 在内存中核对该组、该 Map 键对应的主键。同一槽位换成另一件道具后，重复删除旧道具不会影响新道具。
 
 ## 读取和修改
 

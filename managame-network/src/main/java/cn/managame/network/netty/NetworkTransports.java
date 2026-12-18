@@ -3,9 +3,12 @@ package cn.managame.network.netty;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFactory;
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.IoEventLoop;
 import io.netty.channel.IoEventLoopGroup;
+import io.netty.channel.IoHandlerFactory;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.ServerChannel;
+import io.netty.channel.SingleThreadIoEventLoop;
 import io.netty.channel.epoll.Epoll;
 import io.netty.channel.epoll.EpollIoHandler;
 import io.netty.channel.epoll.EpollServerSocketChannel;
@@ -15,6 +18,7 @@ import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import java.util.Objects;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ThreadFactory;
 
 /**
@@ -29,7 +33,18 @@ public final class NetworkTransports {
         if (threads < 0) throw new IllegalArgumentException("threads must not be negative");
         Objects.requireNonNull(threadFactory, "threadFactory");
         return new MultiThreadIoEventLoopGroup(threads, threadFactory,
-                Epoll.isAvailable() ? EpollIoHandler.newFactory() : NioIoHandler.newFactory());
+                Epoll.isAvailable() ? EpollIoHandler.newFactory() : NioIoHandler.newFactory()) {
+            @Override protected IoEventLoop newChild(Executor executor, IoHandlerFactory factory, Object... args) {
+                return new SingleThreadIoEventLoop(this, executor, factory) {
+                    @Override protected void run() {
+                        super.run();
+                        // Netty 4.2.19 checks for shutdown before running tasks. Shutdown during a task
+                        // can skip closing the channels. Close them before the executor's final task drain.
+                        if (isShuttingDown() && getNumOfRegisteredChannels() != 0) ioHandler().prepareToDestroy();
+                    }
+                };
+            }
+        };
     }
 
     /** Threads are named {@code <name>-<n>-<m>}. */

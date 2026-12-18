@@ -81,6 +81,23 @@ class GroupRepositoryTest {
     }
 
     @Test
+    void repeatedDeleteCannotRemoveAnotherItemInTheSameSlot() {
+        GroupKeys key = GroupKeys.of(7L);
+        database.put(Item.class, new Item(101, 7, 1, 100, 1));
+        Item old = items.get(key, 1);
+        items.delete(old);
+        Item replacement = new Item(202, 7, 1, 200, 3);
+        items.insert(replacement);
+        items.delete(old);
+        assertSame(replacement, items.get(key, 1));
+        data.flush();
+        assertEquals(List.of(List.of(202L, 1, 3)), rows());
+        items.delete(new Item(202, 7, 1, 200, 3));
+        data.flush();
+        assertTrue(rows().isEmpty());
+    }
+
+    @Test
     void loadsAGroupWithOneQuery() {
         database.put(Item.class, new Item(1, 100, 0, 5001, 1));
         database.put(Item.class, new Item(2, 100, 1, 5002, 3));

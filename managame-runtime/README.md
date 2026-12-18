@@ -458,10 +458,9 @@ timer.close();
   there are, which suits a timer per player. A timer fires within one tick after it is due.
 - The wheel's thread only hands due tasks to the runtime; business logic runs on the route like any other task.
 - Delays use the monotonic clock and are unaffected by `GameTime`.
-- `every` keeps a fixed rate and fires first after one period. A firing whose last one has not finished is logged and
-  skipped, so a task slower than its period lags instead of filling its route: business code that ticks reads how much
-  time went by rather than counting firings. A firing the runtime refuses (a full route) is logged and skipped too;
-  once the runtime shuts down, the timer stops.
+- `every` keeps a fixed rate and fires first after one period. It skips a firing if the previous one is still
+  running or the runtime refuses it for load. Use elapsed time for ticks. Each wheel warns at most once every
+  five seconds and logs each skip at DEBUG. The timer stops when the runtime shuts down.
 - Each firing of `every` or `cron` set with a `GameContext` runs with a copy of it: a firing is a task of its own, so
   what one puts in its context, such as a trace id an interceptor gives it, is not the next one's.
 - `after` has no later firing to make up for one refused, so it runs however full its route is: what a task set a timer
@@ -533,7 +532,7 @@ timer.cron(GameContext.of(WORLD, 0), activity.cron(), context -> activity.open()
   just due; when the clock or zone has changed, it finds its next time again on the new one, so `setClock`, `setZone`
   and `resetClock` reschedule it within a second, with nothing to cancel or register again. A local time daylight
   saving skips does not fire and one it repeats fires once. A late firing runs once, times while the process was down
-  are not made up, and a firing whose last one has not finished, or that the runtime refuses, is logged and skipped.
+  are not made up, and overlaps and refusals follow the same rules as `every`.
 
 ## HTTP
 
@@ -682,7 +681,7 @@ Through `System.Logger`, so any backend can take it; see the workspace README.
 | `cn.managame.runtime.dispatch` | INFO: the Dispatcher's handlers and interceptors. DEBUG: each message's handler, each rejected message, each message an interceptor refused. ERROR: a handler that could not run. |
 | `cn.managame.runtime.event` | INFO: the event bus's subscribers. DEBUG: each event's subscribers. |
 | `cn.managame.runtime.http` | INFO: the HTTP endpoints. DEBUG: each endpoint, each bad request. ERROR: a request that could not run or be answered. |
-| `cn.managame.runtime.timer` | INFO: each `@Cron` method scheduled. DEBUG: each `timer.cron`. WARNING: a firing refused or skipped. ERROR: a firing that failed. |
+| `cn.managame.runtime.timer` | INFO records scheduled `@Cron` methods. DEBUG includes individual skips and refusals with route keys. Each wheel logs at most one WARNING every five seconds for these events. Failed firings log at ERROR. |
 
 ## Metrics
 
@@ -692,6 +691,7 @@ adds to a few counters. Business code does not change. By domain, tagged `domain
 
 | Metric | Kind | What it answers |
 | --- | --- | --- |
+| `managame.runtime.timer.skipped` | counter | Firings skipped because the previous firing has yet to finish, by domain. Admission refusals count under `tasks.refused`. |
 | `managame.runtime.tasks.refused` | counter | Is the server overloaded? Tasks not accepted, tagged `code`: `RUNTIME_CLOSED`, `ROUTE_EXECUTOR_OVERLOADED` or `ROUTE_EXECUTOR_CLOSED` |
 | `managame.runtime.tasks.failed` | counter | Is there a bug? Tasks that threw |
 | `managame.runtime.tasks.pending` | gauge | How much is waiting? Tasks accepted and not finished |

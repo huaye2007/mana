@@ -41,12 +41,14 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -79,7 +81,9 @@ import java.util.function.Supplier;
  * timing wheel covering full end-to-end deadlines (both response headers and response body) for unary calls, SSE
  * streams (with {@code autoRead} TCP backpressure tied to route consumption), and one-way notifications. Callbacks and
  * stream listeners never run on the calling thread or on I/O / timer threads: response decoding happens off the
- * business route before dispatching the decoded result through {@link AiDispatcher}.
+ * business route before dispatching the decoded result through {@link AiDispatcher}. Large text and JSON bodies
+ * (64 KiB) and typed SSE events (65,536 characters) decode on virtual threads. A successful SSE response must have
+ * media type {@code text/event-stream} or the stream fails with {@code AI_PROTOCOL_ERROR}.
  */
 public final class AiClient implements AutoCloseable {
     /** Default HTTP header carrying the caller's per-request timeout budget in milliseconds. */
@@ -93,6 +97,7 @@ public final class AiClient implements AutoCloseable {
     private static final long DEFAULT_MAX_STREAM_BYTES = 16L * 1024 * 1024;
     private static final int STREAM_HIGH_WATER = 64;
     private static final int STREAM_LOW_WATER = 16;
+    private static final int LARGE_PAYLOAD = 64 * 1024;
     private static final int MAX_ERROR_BODY_CHARS = 512;
     private static final byte[] EMPTY_BYTES = {};
 
@@ -635,10 +640,13 @@ public final class AiClient implements AutoCloseable {
 
         abstract void releaseSlotAndRecordLatency();
 
+        /** A timeout during decoding must never close the next exchange's connection. */
+        @Override public boolean releaseChannel() { return assignedChannel.getAndSet(null) != null; }
+
         void cancelTransport() {
             ChannelFuture cf = connectFuture.get();
             if (cf != null) cf.cancel(false);
-            Channel ch = assignedChannel.get();
+            Channel ch = assignedChannel.getAndSet(null);
             if (ch != null) ch.close();
         }
 
@@ -655,8 +663,8 @@ public final class AiClient implements AutoCloseable {
         private final Executor routeExecutor;
         private final AiCallback<T> callback;
         private int status;
-        private byte[] firstChunk;
-        private ByteArrayOutputStream multiChunk;
+        private byte[] buffer = EMPTY_BYTES;
+        private int declaredBytes;
         private int totalBytes;
 
         UnaryCall(long startNanos, String path, Type responseType, Executor routeExecutor, AiCallback<T> callback) {
@@ -684,6 +692,7 @@ public final class AiClient implements AutoCloseable {
                                 "AI response Content-Length (" + declared + ") exceeded maxResponseBytes (" + maxResponseBytes + ")");
                         return false;
                     }
+                    if (declared > 0) declaredBytes = (int) declared;
                 } catch (NumberFormatException ignored) {}
             }
             return true;
@@ -697,34 +706,31 @@ public final class AiClient implements AutoCloseable {
                 abort(AI_PROTOCOL_ERROR, status, "AI response body exceeded maxResponseBytes (" + maxResponseBytes + ")");
                 return false;
             }
-            totalBytes += readable;
-            if (firstChunk == null && multiChunk == null) {
-                byte[] chunk = new byte[readable];
-                content.getBytes(content.readerIndex(), chunk);
-                firstChunk = chunk;
-            } else {
-                if (multiChunk == null) {
-                    multiChunk = new ByteArrayOutputStream(Math.max(256, firstChunk.length + readable));
-                    multiChunk.write(firstChunk, 0, firstChunk.length);
-                    firstChunk = null;
-                }
-                if (content.hasArray()) {
-                    multiChunk.write(content.array(), content.arrayOffset() + content.readerIndex(), readable);
-                } else {
-                    byte[] tmp = new byte[readable];
-                    content.getBytes(content.readerIndex(), tmp);
-                    multiChunk.write(tmp, 0, readable);
-                }
+            int end = totalBytes + readable;
+            if (totalBytes == 0) {
+                // A large Content-Length alone must not reserve the whole response.
+                buffer = new byte[Math.max(readable, Math.min(declaredBytes, LARGE_PAYLOAD))];
+            } else if (end > buffer.length) {
+                int limit = declaredBytes > 0 ? declaredBytes : maxResponseBytes;
+                int grown = (int) Math.min(2L * buffer.length, limit);
+                buffer = Arrays.copyOf(buffer, last ? end : Math.max(end, grown));
             }
+            content.getBytes(content.readerIndex(), buffer, totalBytes, readable);
+            totalBytes = end;
             return true;
         }
 
         @Override public void onComplete() {
             if (isDone()) return;
-            byte[] body = totalBytes == 0 ? EMPTY_BYTES
-                    : (firstChunk != null ? firstChunk : multiChunk.toByteArray());
-            firstChunk = null;
-            multiChunk = null;
+            if (totalBytes >= LARGE_PAYLOAD && is2xx(status) && responseType != byte[].class && responseType != Void.class)
+                Thread.startVirtualThread(this::decodeResponse);
+            else decodeResponse();
+        }
+
+        private void decodeResponse() {
+            if (isDone()) return;
+            byte[] body = totalBytes == buffer.length ? buffer : Arrays.copyOf(buffer, totalBytes);
+            buffer = null;
             if (!is2xx(status)) {
                 int code = mapStatus(status);
                 if (code == AI_OVERLOADED || code == AI_TIMEOUT) {
@@ -778,6 +784,8 @@ public final class AiClient implements AutoCloseable {
         private final AtomicBoolean completedDelivered = new AtomicBoolean();
         private final AtomicReference<Timeout> idleTimerRef = new AtomicReference<>();
         private SseParser parser;
+        /** Only the EventLoop appends work. Later events and EOF stay behind a large decode. */
+        private CompletableFuture<Void> decoding;
         private ByteArrayOutputStream errorBody;
         private int errorBytes;
         private int status;
@@ -805,25 +813,23 @@ public final class AiClient implements AutoCloseable {
 
         void startIdleTimer(long idleNanos, Duration idleDuration) {
             lastActivityNanos = System.nanoTime();
-            scheduleIdleCheck(idleNanos, idleNanos, idleDuration);
+            scheduleIdleCheck(null, idleNanos, idleNanos, idleDuration);
         }
 
-        private void scheduleIdleCheck(long delayNanos, long idleNanos, Duration idleDuration) {
+        private void scheduleIdleCheck(Timeout previous, long delayNanos, long idleNanos, Duration idleDuration) {
             if (isDone() || closed) return;
             Timeout next = AiTimer.newTimeout(t -> {
-                if (isDone()) return;
+                if (isDone() || idleTimerRef.get() != t) return;
                 long remaining = idleNanos - (System.nanoTime() - lastActivityNanos);
                 if (remaining <= 0) {
                     if (abort(AI_TIMEOUT, 0, "AI stream idle timed out after " + idleDuration)) {
                         LOG.log(Level.WARNING, () -> "AI stream idle timed out: " + path);
                     }
                 } else {
-                    scheduleIdleCheck(remaining, idleNanos, idleDuration);
+                    scheduleIdleCheck(t, remaining, idleNanos, idleDuration);
                 }
             }, delayNanos);
-            Timeout previous = idleTimerRef.getAndSet(next);
-            if (previous != null) previous.cancel();
-            if (isDone()) next.cancel();
+            if (!idleTimerRef.compareAndSet(previous, next) || isDone()) next.cancel();
         }
 
         @Override public boolean onResponseHeaders(int status, HttpHeaders headers, Channel channel) {
@@ -834,6 +840,12 @@ public final class AiClient implements AutoCloseable {
                 this.non2xx = true;
                 this.errorBody = new ByteArrayOutputStream(128);
             } else {
+                String type = headers.get(HttpHeaderNames.CONTENT_TYPE);
+                int end = type == null ? -1 : type.indexOf(';');
+                if (type == null || !"text/event-stream".equalsIgnoreCase((end < 0 ? type : type.substring(0, end)).trim())) {
+                    abort(AI_PROTOCOL_ERROR, status, "Expected text/event-stream, received " + type);
+                    return false;
+                }
                 this.parser = new SseParser(this::handleParsedEvent, maxStreamEventChars);
             }
             return true;
@@ -888,9 +900,9 @@ public final class AiClient implements AutoCloseable {
             }
             try {
                 if (parser != null) parser.finish();
-                if (!isDone()) finish(AiResult.ok(status, null));
+                if (!isDone()) finishInOrder(AiResult.ok(status, null));
             } catch (IllegalArgumentException badSse) {
-                finish(AiResult.fail(AI_PROTOCOL_ERROR, status, badSse.getMessage()));
+                finishInOrder(AiResult.fail(AI_PROTOCOL_ERROR, status, badSse.getMessage()));
             }
         }
 
@@ -898,11 +910,37 @@ public final class AiClient implements AutoCloseable {
             if (isDone()) return;
             int code = mapThrowable(cause);
             if (code == AI_TIMEOUT) LOG.log(Level.WARNING, () -> "AI stream timed out: " + path);
-            finish(AiResult.fail(code, describeError(unwrap(cause))));
+            finishInOrder(AiResult.fail(code, describeError(unwrap(cause))));
+        }
+
+        private void finishInOrder(AiResult<Void> result) {
+            if (decoding == null || decoding.isDone()) {
+                finish(result);
+                return;
+            }
+            // No more chunks can arrive. The total deadline still covers decoding.
+            cancelIdleTimer();
+            decoding.thenRun(() -> finish(result));
+        }
+
+        private void handleParsedEvent(AiStreamEvent event) {
+            if (isDone() || decodedEventType != null && !"error".equals(event.event()) && isDoneSentinel(event)) return;
+            // Include events waiting to decode in the stream's existing backpressure budget.
+            if (queuedCount.incrementAndGet() >= STREAM_HIGH_WATER && !readPaused) {
+                readPaused = true;
+                Channel ch = channel();
+                if (ch != null) ch.config().setAutoRead(false);
+            }
+            if (decodedEventType != null && event.data().length() >= LARGE_PAYLOAD) {
+                decoding = decoding == null ? CompletableFuture.runAsync(() -> decodeEvent(event), Thread::startVirtualThread)
+                        : decoding.thenRunAsync(() -> decodeEvent(event), Thread::startVirtualThread);
+            } else if (decoding != null && !decoding.isDone()) {
+                decoding = decoding.thenRun(() -> decodeEvent(event));
+            } else decodeEvent(event);
         }
 
         @SuppressWarnings("unchecked")
-        private void handleParsedEvent(AiStreamEvent event) {
+        private void decodeEvent(AiStreamEvent event) {
             if (isDone()) return;
             if ("error".equals(event.event())) {
                 String errMsg = event.data().isBlank() ? "SSE error event" : event.data();
@@ -914,21 +952,16 @@ public final class AiClient implements AutoCloseable {
             if (decodedEventType == null) {
                 item = (E) event;
             } else {
-                if (isDoneSentinel(event)) return;
                 try {
-                    item = (E) decodeStreamPayload(event.data(), decodedEventType);
+                    item = (E) Objects.requireNonNull(decodeStreamPayload(event.data(), decodedEventType), "null SSE event");
                 } catch (Throwable decodeErr) {
                     LOG.log(Level.ERROR, "Failed to decode SSE event for " + path, decodeErr);
                     abort(AI_PROTOCOL_ERROR, status, describeError(decodeErr));
                     return;
                 }
             }
+            if (isDone()) return;
             eventQueue.offer(item);
-            if (queuedCount.incrementAndGet() >= STREAM_HIGH_WATER && !readPaused) {
-                readPaused = true;
-                Channel ch = channel();
-                if (ch != null) ch.config().setAutoRead(false);
-            }
             scheduleDrain();
         }
 
@@ -1024,7 +1057,7 @@ public final class AiClient implements AutoCloseable {
             Channel ch = channel();
             if (ch == null || !ch.isActive()) return;
             ch.eventLoop().execute(() -> {
-                if (!isDone() && readPaused && queuedCount.get() <= STREAM_LOW_WATER) {
+                if (channel() == ch && !isDone() && readPaused && queuedCount.get() <= STREAM_LOW_WATER) {
                     readPaused = false;
                     ch.config().setAutoRead(true);
                 }

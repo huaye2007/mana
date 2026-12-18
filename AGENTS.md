@@ -196,7 +196,9 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   when its peer is not there and `RPC_OVERLOADED` when it is but can take no more, since a caller answers the two
   differently; every node hears its peers connect and disconnect through its one `RpcHandler`, which also receives
   their messages, as network's `ConnectionHandler` hears a connection open, read and close: there is no separate
-  listener, and it is where an application clears what it kept for a peer that left.
+  listener, and it is where an application clears what it kept for a peer that left. The first completed handshake
+  fires onConnected and the last disconnection fires onDisconnected. On replacement the disconnect callback
+  sees the departing incarnation and metadata before the new instance becomes visible.
 - data names and decisions the maintainer made: `GameData` with `GameData.builder()`, `SingleRepository<ID, E>`
   (by `@Id`), `GroupRepository<MK, E>` (groups by `@GroupKey`, `GroupKeys.of(...)`, a map per group by `@MapKey`,
   `MapKeys.of(...)` for several), `LogRepository<E>`, repositories as empty subclasses the builder creates, registered
@@ -228,7 +230,9 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   shapes plus logs. At build time MySQL creates missing tables and ordinary columns by default. An existing table
   needs a primary or unique key on the full id alone. MySQL String ids and group keys use utf8mb4_0900_bin. Both MySQL and MongoDB
   create a non-unique index on the `@GroupKey` fields alone unless an existing index starts with all those fields.
-  `@MapKey` is the in-memory lookup key. Only GroupRepository checks for duplicates within a group. The mappers
+  `@MapKey` is the in-memory lookup key. Only GroupRepository checks for duplicates within a group. Its delete
+  checks that the slot still holds the supplied id. MySQL validates integer and string lookup column types for
+  `@Id` and `@GroupKey` at build, including with `createMissing(false)`. The mappers
   never drop or change existing indexes, and `createMissing(false)` leaves schema management to the application. Log
   tables stay the application's, but for MySQL log partitions created `LIKE` their base table. A MySQL column is the
   type of its field (a field kept as JSON is MEDIUMTEXT), `@Column` naming a type or a DEFAULT for one field, and a NULL

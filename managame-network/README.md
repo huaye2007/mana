@@ -315,9 +315,9 @@ client.close();         // stops reconnecting and closes the connection
 
   `NetworkServer.start(port, initializer)` is the same as a bootstrap with only the child handler set, everything
   else at defaults.
-- Threads the framework created are shut down by `close()`, which also closes the connections still on them;
-  their `onInActive` has run when `close()` returns. With the application's threads, `server.close()` closes only
-  the listening port: neither the threads nor the accepted connections, which the application closes.
+- With server-owned EventLoops, `close()` closes the remaining connections and waits for their `onInActive`
+  callbacks, even if shutdown begins while a worker is running a task. With application-owned EventLoops,
+  `server.close()` closes only the listener. The application closes its connections and EventLoops.
 - A `NetworkServer` is bound when `start` returns; there is no "not started" state. A bind failure throws
   `NetworkException` (and shuts down threads the framework created).
 - `close()` must not be called on one of the server's EventLoops: Netty refuses to wait on the listener's own

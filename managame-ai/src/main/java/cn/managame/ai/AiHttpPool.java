@@ -47,6 +47,7 @@ final class AiHttpPool implements AutoCloseable {
         boolean onChannelAssigned(Channel channel);
         boolean onResponseHeaders(int status, HttpHeaders headers, Channel channel);
         boolean onContent(ByteBuf content, boolean last, Channel channel);
+        boolean releaseChannel();
         void onComplete();
         void onFailure(Throwable cause);
     }
@@ -245,6 +246,7 @@ final class AiHttpPool implements AutoCloseable {
     private final class PoolChannelHandler extends ChannelInboundHandlerAdapter {
         private ExchangeListener current;
         private boolean keepAlive;
+        private boolean interim;
 
         boolean bind(ExchangeListener listener) {
             if (current != null) return false;
@@ -283,7 +285,8 @@ final class AiHttpPool implements AutoCloseable {
             }
             if (msg instanceof HttpResponse res) {
                 int code = res.status().code();
-                if (code >= 100 && code < 200 && code != 101) {
+                interim = code >= 100 && code < 200 && code != 101;
+                if (interim) {
                     ReferenceCountUtil.release(msg);
                     return;
                 }
@@ -303,6 +306,8 @@ final class AiHttpPool implements AutoCloseable {
             }
             if (msg instanceof HttpContent content) {
                 try {
+                    // HttpClientCodec also emits LastHttpContent for a 100 or 103.
+                    if (interim) return;
                     ExchangeListener active = current;
                     if (active == null) return;
                     boolean last = content instanceof LastHttpContent;
@@ -313,7 +318,7 @@ final class AiHttpPool implements AutoCloseable {
                     }
                     if (last && current == active) {
                         current = null;
-                        boolean reuse = keepAlive;
+                        boolean reuse = active.releaseChannel() && keepAlive;
                         keepAlive = false;
                         if (reuse) {
                             offerIdle(ctx.channel());

@@ -683,6 +683,96 @@ class AiClientTest {
         assertEquals("<absent>", seenTimeouts.get(2));
     }
 
+    @Test void waitsForTheFinalResponseAfterEarlyHints() throws Exception {
+        int port = startSseServer(new CountDownLatch(0), new CountDownLatch(0));
+        client = AiClient.builder("http://127.0.0.1:" + port).build();
+        AiResult<String> result = callSync("/hints", "{}", String.class);
+        assertEquals(200, result.status());
+        assertEquals("ok", result.data());
+    }
+
+    @Test void unaryCallsReturnOnlyReceivedBytesAndLimitChunkedBodies() throws Exception {
+        int port = startSseServer(new CountDownLatch(0), new CountDownLatch(0));
+        client = AiClient.builder("http://127.0.0.1:" + port).build();
+        String expected = "id: 1\nevent: token\ndata: 你\n\nid: 2\nevent: token\ndata: c2\n\n"
+                + "id: 3\nevent: token\ndata: c3\n\nid: 4\nevent: token\ndata: c4\n\n";
+        byte[] body = callSync("/trickle", "{}", byte[].class).data();
+        assertEquals(expected, new String(body, StandardCharsets.UTF_8));
+        client.close();
+        client = AiClient.builder("http://127.0.0.1:" + port).maxResponseBytes(32).build();
+        assertEquals(AI_PROTOCOL_ERROR, callSync("/stream", "{}", byte[].class).code());
+    }
+
+    @Test void streamRequiresAnEventStreamResponse() throws Exception {
+        httpServer = NetworkServer.start(new InetSocketAddress("127.0.0.1", 0),
+                HttpInitializer.http().handler(exchange -> respond(exchange, HttpResponseStatus.OK, "{\"error\":\"busy\"}")).build());
+        client = AiClient.builder("http://127.0.0.1:" + httpServer.port()).build();
+        CompletableFuture<AiResult<Void>> done = new CompletableFuture<>();
+        client.stream("/stream", "{}", ev -> {}, done::complete);
+        AiResult<Void> result = done.get(5, TimeUnit.SECONDS);
+        assertEquals(AI_PROTOCOL_ERROR, result.code());
+        assertEquals(200, result.status());
+    }
+
+    @Test void largeDecodesLeaveTheLoopFreeAndKeepStreamEventsInOrder() throws Exception {
+        CountDownLatch decoding = new CountDownLatch(1), release = new CountDownLatch(1);
+        List<Object> sockets = new CopyOnWriteArrayList<>();
+        String large = "{\"reply\":\"" + "x".repeat(80_000) + "\"}";
+        httpServer = NetworkServer.start(new InetSocketAddress("127.0.0.1", 0),
+                HttpInitializer.http().handler(exchange -> {
+                    sockets.add(exchange.remoteAddress());
+                    switch (exchange.path()) {
+                        case "/stream" -> {
+                            String sse = "data: " + large + "\n\ndata: {\"reply\":\"last\"}\n\n";
+                            FullHttpResponse response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK,
+                                    Unpooled.copiedBuffer(sse, StandardCharsets.UTF_8));
+                            response.headers().set(HttpHeaderNames.CONTENT_TYPE, "Text/Event-Stream; charset=utf-8");
+                            exchange.respond(response);
+                        }
+                        case "/large" -> respond(exchange, HttpResponseStatus.OK, large);
+                        default -> respond(exchange, HttpResponseStatus.OK, "ok");
+                    }
+                }).build());
+        sseGroup = NetworkTransports.newEventLoopGroup(1, "test-ai");
+        AiCodec tracking = new AiCodec() {
+            @Override public String encode(Object value) throws Exception { return JACKSON.encode(value); }
+            @Override public Object decode(String json, Type type) throws Exception {
+                if (json.length() > 65_536) {
+                    if (sseGroup.next().inEventLoop()) throw new AssertionError("large decode on EventLoop");
+                    if (release.getCount() == 0) {
+                        // SSE has already reached EOF. Only the total timeout applies to decoding.
+                        Thread.sleep(500);
+                    } else {
+                        decoding.countDown();
+                        if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("decode timed out");
+                    }
+                }
+                return JACKSON.decode(json, type);
+            }
+        };
+        client = AiClient.builder("http://127.0.0.1:" + httpServer.port())
+                .bootstrap(new Bootstrap().group(sseGroup)).codec(tracking).build();
+        CompletableFuture<AiResult<ChatRes>> first = new CompletableFuture<>();
+        AiCall pending = client.call("/large", "{}", ChatRes.class, first::complete);
+        try {
+            assertTrue(decoding.await(3, TimeUnit.SECONDS));
+            assertEquals("ok", callSync("/fast", "{}", String.class).data());
+            assertTrue(pending.cancel());
+            assertEquals(AI_CANCELLED, first.get(5, TimeUnit.SECONDS).code());
+            assertEquals("ok", callSync("/next", "{}", String.class).data());
+            assertEquals(1, sockets.stream().distinct().count());
+        } finally {
+            release.countDown();
+        }
+        assertEquals(large, callSync("/large", "{}", String.class).data());
+        List<Integer> lengths = new ArrayList<>();
+        CompletableFuture<AiResult<Void>> done = new CompletableFuture<>();
+        client.stream(AiRequest.of("/stream", "{}").withIdleTimeout(Duration.ofMillis(250)),
+                ChatRes.class, event -> lengths.add(event.reply().length()), done::complete);
+        assertEquals(SUCCESS, done.get(5, TimeUnit.SECONDS).code());
+        assertEquals(List.of(80_000, 4), lengths);
+    }
+
     @Test void resolvesHostPerNewConnectionInsteadOfCachingAtBuild() throws Exception {
         httpServer = NetworkServer.start(new InetSocketAddress("127.0.0.1", 0),
                 HttpInitializer.http().handler(exchange -> {
@@ -764,6 +854,14 @@ class AiClientTest {
                         ch.pipeline().addLast(new HttpServerCodec(), new HttpObjectAggregator(65536),
                                 new SimpleChannelInboundHandler<FullHttpRequest>() {
                                     @Override protected void channelRead0(ChannelHandlerContext ctx, FullHttpRequest req) {
+                                        if ("/hints".equals(req.uri())) {
+                                            ctx.write(new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.valueOf(103)));
+                                            FullHttpResponse reply = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK,
+                                                    Unpooled.copiedBuffer("ok", StandardCharsets.UTF_8));
+                                            reply.headers().setInt(HttpHeaderNames.CONTENT_LENGTH, 2);
+                                            ctx.writeAndFlush(reply);
+                                            return;
+                                        }
                                         if ("/rate-limit".equals(req.uri())) {
                                             FullHttpResponse res = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1,
                                                     HttpResponseStatus.TOO_MANY_REQUESTS,

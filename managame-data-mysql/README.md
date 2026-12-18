@@ -54,6 +54,10 @@ An existing table needs a primary or unique key on the full `@Id` column alone. 
 index on a string prefix is insufficient. Missing ids, missing uniqueness or unreadable index metadata fail the build with
 `DATA_LOAD_FAILED`, including with `createMissing(false)`. Populate unique ids and add the constraint before starting.
 
+The mapper also checks the SQL types of `@Id` and `@GroupKey` during startup, even with `createMissing(false)`.
+Integer fields require integer columns. A numeric lookup on a text column could otherwise match both `'1'`
+and `'01'`. An incompatible key fails the build with `DATA_LOAD_FAILED`. The mapper never converts existing columns.
+
 For String `@Id` and `@GroupKey` fields, the mapper creates variable-length columns with MySQL's
 `utf8mb4_0900_bin` collation. This preserves differences in case, accents and trailing spaces. The server must
 support this collation. Check existing String keys before upgrading. An incompatible column fails the build and

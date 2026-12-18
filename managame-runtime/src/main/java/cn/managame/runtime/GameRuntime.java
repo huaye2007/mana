@@ -212,6 +212,9 @@ public final class GameRuntime implements AutoCloseable {
     /** The kind of a task of class {@code type}, written by hand: the class that wrote it. Not API. */
     public TaskKind taskKind(Class<?> type) { return kindsOfClasses.get(type); }
 
+    /** Records a timer firing skipped on its wheel before submission. Not API. */
+    public void timerSkipped(int domain) { count(domains.get(domain).timerSkipped(), 1); }
+
     /** The class a lambda or an anonymous class was written in; a named class is its own. */
     private static String ownerName(Class<?> type) {
         return type.getName().replaceFirst("\\$\\$Lambda.*$", "").replaceFirst("(\\$\\d+)+$", "");
@@ -437,7 +440,7 @@ public final class GameRuntime implements AutoCloseable {
 
     /** What the runtime keeps per domain: who runs its tasks, how a message finds its key, and its meters. */
     private record RouteDomain(RouteExecutor executor, RouteKeyResolver resolver, Counter failed, Map<Integer, Counter> refusals,
-                               LatencyBuckets waits, List<Meter> gauges) {
+                               Counter timerSkipped, LatencyBuckets waits, List<Meter> gauges) {
         private static final String REFUSED = "managame.runtime.tasks.refused";
 
         static RouteDomain of(int domain, RouteExecutor executor, RouteKeyResolver resolver, Metrics metrics) {
@@ -451,7 +454,7 @@ public final class GameRuntime implements AutoCloseable {
                     Map.of(RUNTIME_CLOSED, metrics.counter(REFUSED, "domain", id, "code", "RUNTIME_CLOSED"),
                             ROUTE_EXECUTOR_OVERLOADED, metrics.counter(REFUSED, "domain", id, "code", "ROUTE_EXECUTOR_OVERLOADED"),
                             ROUTE_EXECUTOR_CLOSED, metrics.counter(REFUSED, "domain", id, "code", "ROUTE_EXECUTOR_CLOSED")),
-                    waits, gauges);
+                    metrics.counter("managame.runtime.timer.skipped", "domain", id), waits, gauges);
         }
 
         void refused(int errorCode) {

@@ -242,7 +242,7 @@ client.close();         // 停止重连并关闭当前连接
   ```
 
   `NetworkServer.start(port, initializer)` 等同于用一个只设置了 child handler 的 bootstrap，所有设置都取默认值。
-- 框架自建的线程组在 `close()` 时一并关闭，这会顺带关掉其上仍存在的连接，`close()` 返回时它们的 `onInActive` 已执行完。业务提供的线程组，`server.close()` 只关闭监听端口，不会关闭线程组，也不会关闭已接入的连接，这些连接由业务关闭。
+- 使用框架自建的线程组时，`close()` 会关闭仍在使用的连接，等待它们的 `onInActive` 执行完毕后返回。即使开始关服时工作线程正在执行任务，也遵守这个顺序。使用业务提供的线程组时，`server.close()` 只关闭监听端口，连接和线程组由业务关闭。
 - `NetworkServer` 返回时已绑定完成，没有"未启动"状态。绑定失败抛 `NetworkException`（框架自建的线程组随之关闭）。
 - `close()` 不能在该服务器的 EventLoop 线程中调用：在监听端口自己的线程上等待时 Netty 会直接报错，在自带的线程组里等待自身停止则会死锁，所以框架会拒绝。
 
