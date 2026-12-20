@@ -62,8 +62,8 @@ Every piece of business logic runs with a `Context`:
 
 ### Continuing on a route
 
-Player 1001 asks for player 1002's level. In player 1001's message handler, `request` is the `HandleContext`
-for this request.
+Player 1001 asks for player 1002's level. The game provides the lookup method `playerService.getLevel`.
+The handler receives player 1001's request context as `request`.
 
 ```java
 runtime.call(PLAYER, 1002L, playerService::getLevel)
@@ -87,31 +87,10 @@ Other tasks on that route may run between the two steps, so read the current sta
 waits for the other, on virtual or platform threads. If the target task throws or an interceptor refuses it, the
 callback is skipped and the request fails with `RUNTIME_EXECUTION_ERROR`.
 
-Use `runtime.execute` for a task that needs no return trip. For results from outside the runtime, such as a call to
-another server, return to the original route through `runtime.continuation()`.
+Use `runtime.execute(context, task)` when the result needs no further handling on the original route. On a virtual-thread
+route, a blocking call such as a database query holds up only its own key, so the task can call it directly.
 
-```java
-// Only reading another player: an answer may come from any thread, so there is no way back to take
-runtime.execute(GameContext.of(PLAYER, target), _ -> request.reply(profiles.get(target)));
-
-// Asking another server: its answer comes on a thread of its own, and goes on here through the task's continuation
-@HandleMethod void enterWorld(HandleContext request, EnterWorld enter) {
-    Continuation back = runtime.continuation();                       // taken in the task
-    world.join(request.businessId(), joined ->                        // the game's own call; its callback runs elsewhere
-            back.execute(_ -> {                                       // back on this player's route
-                players.get(request.businessId()).enter(joined);
-                request.reply(joined);
-            }));
-}
-```
-
-`runtime.continuation()` is for a game task that begins something outside the runtime, whose result comes on another
-thread: the task takes it, and whatever brings the result hands the rest to its `execute(task)`, from any thread and as
-often as results come, a failure in place of a result too. Decode the result before handing over, where a buffer is
-released when the callback returns. What goes on this way is the task's own work, not an entry, so a full route does
-not refuse it and what the first step did need not be put back. Only a runtime shut down refuses it, and closing what
-brings results before the runtime lets every one in first; see [Errors and shutdown](#errors-and-shutdown). Outside a
-game task `continuation()` throws `IllegalStateException`.
+### Handling disconnects and other external notifications
 
 `runtime.handOn(context, task)` is for what has already happened outside the runtime and has no second try, such as a
 player's connection closing or another server disconnecting, whose clearing up must run:
@@ -128,15 +107,6 @@ leave what the route keeps out of step with it, and a timer due once passes the 
 runtime shut down refuses it. It is not for requests: what a client can send again goes through `execute`, whose
 refusals are what keeps a route from filling without bound, while what comes through `handOn` is bounded by what
 causes it, as a connection closes once.
-
-The game supplies `playerService`, `profiles`, `world` and `players`. A task that does not use its context names it `_`.
-The continued task sees `Context.current()` as that context, answers its request once, and, if it throws or is refused, fails the
-request with a code: nothing more to remember. A task handing work on is never refused, for load or shutdown, so steps
-on two routes both run, and what comes back through a continuation is refused only by a runtime shut down. A callback
-that goes through `runtime.execute` instead is an entry, refused when its route is full. On a virtual-thread
-route, a blocking call such as a
-database query needs no callback at all, as it holds up only its own key; a callback is for waiting on another route,
-where waiting in place could leave two routes waiting on each other, or on an API that is asynchronous anyway.
 
 ## Domains, executors and route keys
 
@@ -657,6 +627,17 @@ public FullHttpResponse encodeFailure(int errorCode, String[] args) throws IOExc
 - During shutdown the runtime waits on each domain's `pending`. It sends continuations, explicit handoffs and work
   submitted by a game task directly to `RouteExecutor.handOn`. Once the executor itself shuts down, both `execute`
   and `handOn` refuse new tasks even for an existing key. Already accepted tasks finish.
+
+### Integrating an external asynchronous client
+
+Have the client adapter return callbacks to the original route so business handlers can use the results directly.
+If the client already does this, pass the callback through without queuing it again.
+
+The adapter captures the original context with `runtime.continuation()` in the game task starting the call.
+Outside a game task this throws `IllegalStateException`. When a result arrives on an external thread, the adapter
+uses `Continuation.execute(task)` to queue the task on the original route. This works for success, failure and
+multiple results. If the client releases a buffer when its callback returns, decode the result before queuing it.
+Calling `runtime.execute` from an external thread counts as a new entry and can be refused when the route is full.
 
 ## Game time
 
