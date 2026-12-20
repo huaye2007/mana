@@ -225,7 +225,8 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   own such as the name of the key field; the framework has no annotation or concept for it.
   Changes are recorded, not copied: the write thread reads the entity when it writes it, so business threads pay no
   copy and entity collections must be thread-safe. The caches are plain Caffeine, `Caffeine.newBuilder()
-  .expireAfterAccess(cacheExpire)` with no further tuning or wrapper: it loads a key once however many threads ask.
+  .expireAfterAccess(cacheExpire)` with no further tuning or wrapper. Read individual ids with `get(id)` so concurrent
+  readers share a load for each key. Keep `loadGroup` for groups and `loadTable` for preloading.
   What reads return is handed over as is, without unmodifiable wrappers: it is for reading. Game data has only these two
   shapes plus logs. At build time MySQL creates missing tables and ordinary columns by default. An existing table
   needs a primary or unique key on the full id alone. MySQL String ids and group keys use utf8mb4_0900_bin. Both MySQL and MongoDB
@@ -241,7 +242,7 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   A table kept whole in memory registers with `preloadedRepositories` (read at build by `loadTable`, never leaves
   memory, listed by `all()`). The framework wraps no database API: the application queries its own `DataSource` or
   `MongoDatabase`, calls `flush()` first to read the newest, and changes the rows repositories hold only through them,
-  so there is no reload or evictAll. Game servers trade strong consistency for speed: data is eventually consistent,
+  so repositories expose no reload or manual eviction. Game servers trade strong consistency for speed: data is eventually consistent,
   with no atomicity across entities or types, by design. Entities are got by id in each task and never kept across
   tasks; the framework does not guard against a kept instance. `errorHandler` is required, since logging a failure
   loses it. Entity writes and log writes never affect each other: each has its own writer, rounds and thread

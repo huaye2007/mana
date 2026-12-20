@@ -117,7 +117,9 @@ final class MysqlServer implements AutoCloseable {
     final GameData data;
 
     /** The tables made afresh, and a GameData over them that writes only on {@code flush()}, on the calling thread. */
-    MysqlServer() throws SQLException {
+    MysqlServer() throws SQLException { this(Duration.ofHours(2)); }
+
+    MysqlServer(Duration cacheExpire) throws SQLException {
         String url = System.getenv("MANAGAME_DATA_MYSQL_URL");
         if (url == null || url.isBlank()) throw new IllegalStateException("set MANAGAME_DATA_MYSQL_URL, _USER and _PASSWORD");
         HikariConfig config = new HikariConfig();
@@ -137,7 +139,7 @@ final class MysqlServer implements AutoCloseable {
         }
         data = GameData.builder().errorHandler(failure -> {})
                 .repositories(new MysqlEntityMapper(pool, new Json()), List.of(Players.class, Bags.class, Items.class))
-                .writeThreads(1).flushInterval(Duration.ofHours(1)).cacheExpire(Duration.ofHours(2)).build();
+                .writeThreads(1).flushInterval(Duration.ofHours(1)).cacheExpire(cacheExpire).build();
     }
 
     @Override public void close() {

@@ -50,8 +50,7 @@ MongoEntityMapper mapper = MongoEntityMapper.builder(database).createMissing(fal
 
 ## 读取
 
-`load` 按 `_id` 查文档，`loadGroup` 按分组字段查，`loadAll`（`getAll` 用它）按每批最多 500 个 id 用 `_id $in` 查询，`loadTable`（整表常驻的
-Repository 用它）读出全部文档。
+`load` 按 `_id` 查文档，`loadGroup` 按分组字段查。整表常驻的 Repository 用 `loadTable` 读出全部文档。
 
 ## 写入
 

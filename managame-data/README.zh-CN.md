@@ -74,7 +74,6 @@ Players players = data.repository(Players.class);
 
 Player player = players.getOrCreate(id, Player::new);    // 数据库里没有时创建并插入
 players.update(id, p -> p.levelUp());                    // 修改和登记一步完成
-Map<Long, Player> friends = players.getAll(friendIds);   // 不在内存的一次加载
 Map<Integer, Item> bag = data.repository(Items.class).getGroup(GroupKeys.of(id));
 data.repository(ItemLogs.class).insert(new ItemLog(id, 5001, -1));
 ...
@@ -101,9 +100,8 @@ data.close();                                            // 写完剩下的修�
   同一批实例。请求的线程在等待数据库返回时会阻塞：在虚拟线程上没有问题（managame-runtime 的 Route 默认就是虚拟线程），绝不能
   在 Netty EventLoop 上调用。一组数据总是整组加载，读和写都一样。读取返回的数据是实时的，只用于读；修改实体和组要通过
   Repository。
-- **一次读多个。** `getAll(ids)` 返回这些 id 中存在的实体，按传入顺序以 id 为 key。不在内存的那些通过 Mapper 的一次
-  `loadAll` 读出（MySQL 里每一百个 id 一条 `WHERE id IN (...)`）。这期间对其中某个 id 的 `get` 也可能去读它；谁先存进内存，
-  两边返回的就是谁的实例。
+- **读取多个 id 时逐个调用 `get(id)`。** 同一仓库内并发读取同一个 id 时共用一次成功的加载。不同的 id 如果都没命中缓存，
+  可能各查一次数据库。加载失败后，下次读取可以重试。
 - **修改实体后要登记**：`update(entity)`，或通过 `update(id, change)` / `update(groupKey, mapKey, change)` 修改，这样不会
   忘记登记。写入的是写入那一刻实体的状态，由写入线程在那时读取。
 - **实体的集合字段要线程安全**（ConcurrentHashMap、CopyOnWriteArrayList），因为写入线程可能在业务代码修改它们时读取。集合
@@ -115,25 +113,24 @@ data.close();                                            // 写完剩下的修�
 - **内存知道哪些行存在。** 对内存中已有的 id 调用 `insert` 会抛 `IllegalStateException`；对已知不存在的 id 调用 `update`
   会抛异常，调用 `delete` 则什么都不做。`get` 一个数据库里没有的 id 时会记住这一点，再次询问不会再查数据库。修改不在内存里的
   id 从不读取数据库。
-- **离开内存。** 超过 `cacheExpire`（30 分钟）没有用到的实体或组会离开内存，被 `evict` 的也一样。之后再读会重新加载，并把
+- **离开内存。** 实体或组在 `cacheExpire`（默认 30 分钟）内无人访问就会自动过期。之后再读会重新加载，并把
   还没写入的修改叠加在数据库返回的结果上：用的是同一批实例，所以重新加载永远不会比内存里的数据旧。
 - **整表常驻。** 能放进内存又一直要读的表（例如公会）用 `preloadedRepositories(mapper, types)` 注册：build 时通过 Mapper 的
   `loadTable` 整表读入，之后什么都不离开内存。内存里没有的 id 或组就是不存在，所以读取从不查库；`all()` 列出全部实体（或组）。
-  修改照常写入；`evict` 会抛异常，因为丢掉一个实体会让它看起来像被删除了。
+  修改照常写入。
 
 ## 新数据免查库
 
 开服时，几分钟内会创建成千上万个角色，每个角色都要向几十个 Repository 要自己的数据，而这些表里还没有它的任何一行。
-不管是 SingleRepository 还是 GroupRepository，读数据库都只经过 `EntityMapper` 的三个方法，而且每个都带着 `EntityType`：
-`load`、`loadAll` 和 `loadGroup`。所以想省掉这些查询的应用，在真正的 Mapper 外面包一层自己的 Mapper，由它替新角色直接
-回答，不去问数据库。`DelegatingEntityMapper`（在 `cn.managame.data.spi` 包里）把每个调用原样转给交给它的 Mapper，应用只需
-覆写加载的几个方法；不需要这个功能的应用直接用真正的 Mapper 即可。Repository 按数据库里没有数据继续：`get` 返回 null 并
-记住，组从空开始，之后插入的数据照常写入。
+按需读取时，SingleRepository 调用 `EntityMapper.load`，GroupRepository 调用 `EntityMapper.loadGroup`，两者都传入
+`EntityType`。应用可以在真正的 Mapper 外面包一层自己的 Mapper，直接回答新角色的查询，省去这些数据库访问。
+`DelegatingEntityMapper`（在 `cn.managame.data.spi` 包里）默认将所有调用转发给底层 Mapper。应用只需覆写 `load` 和
+`loadGroup`。对于新角色，`get` 返回 null 并记住该 id 不存在，组从空开始，之后插入的数据照常写入。
 
 ```java
 /** 按应用自己的约定：角色 id 的字段一律命名为 roleId。 */
 final class NewRoleMapper extends DelegatingEntityMapper {
-    private final Set<Long> newRoles;   // 创角时加入；十分钟后移除，或者在淘汰它的数据时移除
+    private final Set<Long> newRoles;   // 创角时加入，十分钟后移除
     /** 按角色存的类型，build 时判定一次：@Id 名为 roleId 的记 -1，否则记 roleId 在 @GroupKey 字段里的位置。 */
     private final Map<EntityType, Integer> roleKey = new ConcurrentHashMap<>();
 
@@ -156,13 +153,6 @@ final class NewRoleMapper extends DelegatingEntityMapper {
         return roleKey.containsKey(type) && newRoles.contains(id) ? null : super.load(type, id);
     }
 
-    @Override public List<Object> loadAll(EntityType type, Collection<?> ids) throws Exception {
-        if (!roleKey.containsKey(type)) return super.loadAll(type, ids);
-        List<Object> stored = new ArrayList<>(ids);
-        stored.removeIf(newRoles::contains);
-        return stored.isEmpty() ? List.of() : super.loadAll(type, stored);
-    }
-
     @Override public List<Object> loadGroup(EntityType type, GroupKeys key) throws Exception {
         Integer place = roleKey.get(type);
         return place != null && newRoles.contains(key.valueAt(place)) ? List.of() : super.loadGroup(type, key);
@@ -178,10 +168,9 @@ GameData data = GameData.builder()
 - **一个类型是什么，在 `prepare` 里判定一次。** GameData 在 build 时对每个实体类型调用它一次，所以每次加载只多一次查找，
   不用遍历字段。示例按 key 字段的名字判定，不需要注解；想用注解的应用可以从 `EntityField.field()` 读自己的注解。按别的
   key 存的类型原样透传。
-- **只有确定数据库里没有这个 key 的数据时才回答"没有"。** 这个 key 的数据一旦离开内存（超过 `cacheExpire` 没用到，或被
-  `evict`），再回答"没有"就会让它以空的状态回来，之后的写入会和数据库里已有的行冲突。所以把一个角色算作新角色的时间要
-  短于 `cacheExpire`（从创角算起），并且应用一淘汰它的数据就把它移出。这期间该角色的行也只能由本进程写：别的进程直接
-  写进数据库的行会被漏掉。
+- **只有确定数据库里没有这个 key 的数据时才回答"没有"。** 角色数据过期后，如果仍回答“没有”，重新加载的角色就会是空的，
+  后续写入可能与数据库里已有的行冲突。新角色标记的有效期从创角时算起，必须短于 `cacheExpire`。
+  这期间该角色的行只能由本进程写，否则会漏掉其他进程写入的行。
 - 还有未写入修改的 key 会带着这些修改回来：Repository 把它们叠加在 Mapper 返回的结果上。
 - 加载在请求的线程上执行，这期间要同一个 key 的其他线程都在等，所以覆写的方法要么用内存里的信息回答，要么把调用转下去。
 
@@ -282,8 +271,8 @@ for (EntityStats stats : data.stats().entities())
 | `managame.data.changes.dropped` | counter | 被放弃并交给 `DataErrorHandler` 的修改：处理器不保存就丢了 |
 | `managame.data.cache.entries` | gauge | 内存里的实体数（GroupRepository 为组数），含记住"不存在"的 id |
 | `managame.data.cache.hits`、`managame.data.cache.misses` | counter | 从内存读到的次数，和没读到的次数 |
-| `managame.data.cache.loads`、`managame.data.cache.load_failures` | counter | 从数据库加载成功和抛异常的次数；`getAll` 的读取不计在内 |
-| `managame.data.cache.load_nanos` | counter | 加载花的时间：除以 `loads` 就是业务线程等数据库的平均时长 |
+| `managame.data.cache.loads`、`managame.data.cache.load_failures` | counter | 缓存加载成功和抛异常的次数，包含无需访问数据库的加载 |
+| `managame.data.cache.load_nanos` | counter | 缓存加载的总耗时，包含加载失败的耗时 |
 | `managame.data.cache.evictions` | counter | 因为没人用而离开内存的实体或组 |
 
 按日志 Repository 上报，标签 `log` 是日志类的类名：
@@ -299,9 +288,8 @@ for (EntityStats stats : data.stats().entities())
 ## 自己的 EntityMapper
 
 一个 `EntityMapper`（在 `cn.managame.data.spi` 包里）服务注册给它的所有实体类型：build 时每种类型调用一次
-`prepare(EntityType)`，之后是 `load`、`loadAll`（默认逐个 `load`；能一条查询读完的覆盖它）、`loadTable`（只用于整表常驻的
-Repository；默认抛异常，让 build 失败）、`loadGroup` 和
-`write(type, operation, batch)`，批里的每个 `Change` 给出实体的 id 和
+`prepare(EntityType)`，整表常驻的 Repository 还会调用 `loadTable`（默认抛异常，让 build 失败）。按需读取用 `load` 或
+`loadGroup`。写入用 `write(type, operation, batch)`，批里的每个 `Change` 给出实体的 id 和
 要读取的实体。`EntityType` 列出要保存的字段（`EntityField`：名字、类型、`valueType`、读、写，以及用于读注解的 Java 字段）、
 key 字段，并能创建新实例。失败后重写同一批必须无害：一批在一个事务里写，或者每个实体都幂等地写。更新一个数据库里已没有的
 实体时，可以把这一行重新写入（MySQL 的 Mapper 是这样），也可以失败（MongoDB 的是这样）。`isRetryable` 的默认规则是
@@ -356,16 +344,15 @@ mvn -o clean install "-DargLine=-Djdk.net.unixdomain.tmpdir=D:\tmp"
 不写，拒绝重复 id 和更新不存在的行），并能模拟连不上、确认丢失和拒绝坏数据。覆盖：
 - 写入插入、更新和删除；只加载一次并保留实体；记住不存在的 id；
 - 一行改多次只写一次，插入后删除不写，删除后插入被替换；
-- 分组：加载、修改、多字段的 key，被淘汰的组带着未写入的修改回来，带着原 id 挪到另一个槽位或另一个组的物品回到它现在
+- 分组：加载、修改、多字段的 key，过期的组带着未写入的修改回来，带着原 id 挪到另一个槽位或另一个组的物品回到它现在
   所在的位置，同组替换按批次上限拆分，明确拒绝时逐条保存；
-- 多个线程同时要同一个 id 或组时只加载一次；不用的条目离开内存，被淘汰的实体以同一个实例带着未写入的修改回来；
-- `getAll`：既不在内存也没有修改的 id 一次加载，`get` 和 `getAll` 同时加载同一个 id 时最后只有一个实例，失败的 `getAll`
-  不在内存留下任何东西；
+- 多个线程同时要同一个 id 或组时只加载一次；不用的条目离开内存，过期的实体以同一个实例带着未写入的修改回来；
+- 加载失败后，下次读取同一 id 时重新加载。
 - 统计：等待、写入、失败和放弃的修改，缓存的命中、未命中和加载，日志的排队、拒绝和写入；
-- 整表常驻：build 时读入整表、之后读取从不查库，`all()`，修改照常写入，拒绝 `evict`，没有 `loadTable` 的 Mapper 让 build 失败；
+- 整表常驻：build 时读入整表、之后读取从不查库，`all()`，修改照常写入，不受 `cacheExpire` 影响，没有 `loadTable` 的 Mapper 让 build 失败；
 - 日志写入顺序、重试时的队列容量、队列满时拒绝、日志故障期间实体照常写入。
 - 临时故障立即重试、坏行隔离、提交结果未知、插入过程中的新修改，以及主动刷新和关闭时的失败上报。
-- 包在 Mapper 外面的 Mapper（`DelegatingEntityMapper`）：新角色的 `get`、`getOrCreate`、`getAll` 和组都不读数据库，其他
-  角色、不按角色存的类型照常读库，角色不再算新之后重新读库，过早淘汰时未写入的修改不丢，没有覆写的调用原样转下去；
+- 包在 Mapper 外面的 Mapper（`DelegatingEntityMapper`）：新角色的 `get`、`getOrCreate` 和组都不读数据库，其他
+  角色、不按角色存的类型照常读库，角色不再算新之后重新读库，缓存过期时未写入的修改不丢，没有覆写的调用原样转下去；
 - 构建时拒绝不合适的类和注册，原样抛出 Mapper 的异常，以集合传入 Repository；
 - 业务线程修改玩家和物品的同时，每隔几毫秒写入一轮。

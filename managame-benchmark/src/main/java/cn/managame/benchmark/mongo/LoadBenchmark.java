@@ -5,8 +5,7 @@ import cn.managame.benchmark.mongo.MongoServer.Items;
 import cn.managame.benchmark.mongo.MongoServer.Player;
 import cn.managame.benchmark.mongo.MongoServer.Players;
 import cn.managame.data.GroupKeys;
-import java.util.ArrayList;
-import java.util.List;
+import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.openjdk.jmh.annotations.Benchmark;
@@ -26,9 +25,8 @@ import org.openjdk.jmh.annotations.Warmup;
 import org.openjdk.jmh.infra.ThreadParams;
 
 /**
- * Entities loaded per second from a real MongoDB by {@value #THREADS} threads at once, each dropping what it loads
- * from memory first, as players logging in find nothing cached: a player by id (one find), {@value #BATCH} players
- * by {@code getAll} (one {@code $in}), and a group of {@value #GROUP_SIZE} items. Each thread loads ids of its own.
+ * Entities loaded per second from a real MongoDB by {@value #THREADS} threads at once. Entries expire
+ * between reads. Each thread loads its own players by id and groups of {@value #GROUP_SIZE} items.
  */
 @BenchmarkMode(Mode.Throughput)
 @OutputTimeUnit(TimeUnit.SECONDS)
@@ -37,7 +35,7 @@ import org.openjdk.jmh.infra.ThreadParams;
 @Warmup(iterations = 3, time = 2)
 @Measurement(iterations = 5, time = 2)
 public class LoadBenchmark {
-    static final int THREADS = 8, PLAYERS = 8000, GROUPS = 800, GROUP_SIZE = 20, BATCH = 100;
+    static final int THREADS = 8, PLAYERS = 8000, GROUPS = 800, GROUP_SIZE = 20;
 
     @State(Scope.Benchmark)
     public static class Server {
@@ -46,7 +44,7 @@ public class LoadBenchmark {
         Items items;
 
         @Setup(Level.Trial) public void start() {
-            server = new MongoServer();
+            server = new MongoServer(Duration.ofNanos(1));
             players = server.data.repository(Players.class);
             items = server.data.repository(Items.class);
             for (long id = 0; id < PLAYERS; id++) players.insert(new Player(id));
@@ -61,7 +59,6 @@ public class LoadBenchmark {
     @State(Scope.Thread)
     public static class Ids {
         long firstPlayer, players, firstGroup, groups, nextPlayer, nextGroup;
-        final List<Long> batch = new ArrayList<>(BATCH);
 
         @Setup(Level.Trial) public void start(ThreadParams thread) {
             players = PLAYERS / thread.getThreadCount();
@@ -76,24 +73,10 @@ public class LoadBenchmark {
     }
 
     @Benchmark public Player get(Server server, Ids ids) {
-        long id = ids.player();
-        server.players.evict(id);
-        return server.players.get(id);
-    }
-
-    @Benchmark @OperationsPerInvocation(BATCH) public Map<Long, Player> getAll(Server server, Ids ids) {
-        ids.batch.clear();
-        for (int i = 0; i < BATCH; i++) {
-            long id = ids.player();
-            server.players.evict(id);
-            ids.batch.add(id);
-        }
-        return server.players.getAll(ids.batch);
+        return server.players.get(ids.player());
     }
 
     @Benchmark @OperationsPerInvocation(GROUP_SIZE) public Map<Integer, Item> getGroup(Server server, Ids ids) {
-        GroupKeys group = GroupKeys.of(ids.group());
-        server.items.evict(group);
-        return server.items.getGroup(group);
+        return server.items.getGroup(GroupKeys.of(ids.group()));
     }
 }

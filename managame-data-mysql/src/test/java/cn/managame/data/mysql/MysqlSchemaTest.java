@@ -74,9 +74,10 @@ class MysqlSchemaTest {
 
     static final class Pets extends GroupRepository<Integer, Pet> {}
 
+    /** Expire between calls so reads after a flush go back to the database. */
     private GameData build(EntityMapper mapper, Collection<Class<?>> repositories) {
         return GameData.builder().errorHandler(new ReportedFailures()).repositories(mapper, repositories)
-                .flushInterval(Duration.ofMinutes(1)).cacheExpire(Duration.ofMinutes(2)).build();
+                .flushInterval(Duration.ofMinutes(1)).cacheExpire(Duration.ofNanos(1)).build();
     }
 
     @Test
@@ -121,7 +122,6 @@ class MysqlSchemaTest {
             hero.avatar = new byte[] {1, 2};
             heroes.insert(hero);
             data.flush();
-            heroes.evict(1L);
 
             Hero loaded = heroes.get(1L);
             assertEquals("kay", loaded.name);
@@ -162,7 +162,6 @@ class MysqlSchemaTest {
             pets.update(group, 1, pet -> pet.kind = 4);
             data.flush();
             assertTrue(database.prepared.contains("UPDATE `pet` SET `kind` = ? WHERE `uid` = ?"));
-            pets.evict(group);
             assertEquals(2, pets.getGroup(group).size());
             assertEquals(4, pets.get(group, 1).kind);
             assertThrows(IllegalStateException.class, () -> pets.insert(new Pet(3, 100, 0)));
@@ -282,7 +281,6 @@ class MysqlSchemaTest {
             knight.joined = Instant.ofEpochMilli(1234);
             knights.insert(knight);
             data.flush();
-            knights.evict(1L);
 
             Knight loaded = knights.get(1L);
             assertEquals(Grade.MASTER, loaded.grade);

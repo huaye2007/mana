@@ -79,11 +79,11 @@ class StatsTest {
         players.get(7L);
         players.get(7L);
         players.get(8L);
-        players.getAll(List.of(7L, 9L));
+        players.get(8L);
         var cache = players().cache();
-        assertEquals(2, cache.hitCount(), "7 the second time, then in getAll");
-        assertEquals(3, cache.missCount(), "7 the first time, 8, then 9 in getAll");
-        assertEquals(2, cache.loadSuccessCount(), "7 and 8; getAll reads 9 itself");
+        assertEquals(2, cache.hitCount(), "both the player and the missing id are remembered");
+        assertEquals(2, cache.missCount());
+        assertEquals(2, cache.loadSuccessCount());
     }
 
     @Test

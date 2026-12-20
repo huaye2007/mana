@@ -88,7 +88,9 @@ final class MongoServer implements AutoCloseable {
     final GameData data;
 
     /** The database made afresh, and a GameData over it that writes only on {@code flush()}, on the calling thread. */
-    MongoServer() {
+    MongoServer() { this(Duration.ofHours(2)); }
+
+    MongoServer(Duration cacheExpire) {
         String uri = System.getenv("MANAGAME_DATA_MONGO_URI");
         if (uri == null || uri.isBlank()) throw new IllegalStateException("set MANAGAME_DATA_MONGO_URI");
         client = MongoClients.create(uri);
@@ -96,7 +98,7 @@ final class MongoServer implements AutoCloseable {
         database.drop();
         data = GameData.builder().errorHandler(failure -> {})
                 .repositories(new MongoEntityMapper(database), List.of(Players.class, Bags.class, Items.class))
-                .writeThreads(1).flushInterval(Duration.ofHours(1)).cacheExpire(Duration.ofHours(2)).build();
+                .writeThreads(1).flushInterval(Duration.ofHours(1)).cacheExpire(cacheExpire).build();
     }
 
     @Override public void close() {

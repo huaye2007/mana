@@ -16,8 +16,6 @@ import cn.managame.data.spi.DelegatingEntityMapper;
 import cn.managame.data.spi.EntityMapper;
 import cn.managame.data.spi.EntityType;
 import java.time.Duration;
-import java.util.ArrayList;
-import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -62,7 +60,7 @@ class DelegatingEntityMapperTest {
 
     /** By the application's rule that a role's id is always a field named roleId. */
     static final class NewRoleMapper extends DelegatingEntityMapper {
-        /** The roles created a moment ago; the application takes one out some minutes later, or when it evicts its data. */
+        /** The roles created a moment ago; the application removes each before its data expires. */
         private final Set<Long> newRoles;
         /** The types kept by role, found once at build: -1 for an @Id named roleId, or else its place among the @GroupKey fields. */
         private final Map<EntityType, Integer> roleKey = new ConcurrentHashMap<>();
@@ -86,13 +84,6 @@ class DelegatingEntityMapperTest {
             return roleKey.containsKey(type) && newRoles.contains(id) ? null : super.load(type, id);
         }
 
-        @Override public List<Object> loadAll(EntityType type, Collection<?> ids) throws Exception {
-            if (!roleKey.containsKey(type)) return super.loadAll(type, ids);
-            List<Object> stored = new ArrayList<>(ids);
-            stored.removeIf(newRoles::contains);
-            return stored.isEmpty() ? List.of() : super.loadAll(type, stored);
-        }
-
         @Override public List<Object> loadGroup(EntityType type, GroupKeys key) throws Exception {
             Integer place = roleKey.get(type);
             return place != null && newRoles.contains(key.valueAt(place)) ? List.of() : super.loadGroup(type, key);
@@ -103,7 +94,7 @@ class DelegatingEntityMapperTest {
     private final Set<Long> newRoles = ConcurrentHashMap.newKeySet();
     private final GameData data = GameData.builder().errorHandler(new ReportedFailures())
             .repositories(new NewRoleMapper(database, newRoles), List.of(Roles.class, Equips.class, Players.class))
-            .flushInterval(Duration.ofMinutes(1)).cacheExpire(Duration.ofMinutes(2)).build();
+            .flushInterval(Duration.ofMinutes(1)).cacheExpire(Duration.ofNanos(1)).build();
     private final Roles roles = data.repository(Roles.class);
     private final Equips equips = data.repository(Equips.class);
 
@@ -144,33 +135,18 @@ class DelegatingEntityMapperTest {
         roles.getOrCreate(1L, id -> new Role(id, "ann"));
         equips.insert(new Equip(10, 1, 0));
         data.flush();
-        newRoles.remove(1L);   // as the application does before it evicts the role's data
-        roles.evict(1L);
-        equips.evict(GroupKeys.of(1L));
+        newRoles.remove(1L);
         assertEquals("ann", roles.get(1L).name);
         assertEquals(1, equips.getGroup(GroupKeys.of(1L)).size());
         assertEquals(2, database.loads.get());
     }
 
     @Test
-    void getAllReadsOnlyTheIdsThatMayBeStored() {
-        database.put(Role.class, new Role(2, "bob"));
-        newRoles.add(1L);
-        Map<Long, Role> found = roles.getAll(List.of(1L, 2L, 3L));
-        assertEquals(Set.of(2L), found.keySet());
-        assertEquals(Set.of(2L, 3L), Set.copyOf(database.lastBulkIds), "the new role's id is not asked for");
-        assertNull(roles.get(1L));
-        assertEquals(0, database.loads.get(), "remembered as missing, as an id the database does not have is");
-    }
-
-    @Test
-    void keepsTheUnwrittenChangesOfANewRoleEvictedTooSoon() {
+    void keepsTheUnwrittenChangesOfANewRoleAfterExpiration() {
         newRoles.add(1L);
         Role created = roles.getOrCreate(1L, id -> new Role(id, "ann"));
         Equip equip = new Equip(10, 1, 0);
         equips.insert(equip);
-        roles.evict(1L);
-        equips.evict(GroupKeys.of(1L));   // still new, and nothing written yet: what was changed is not lost
         assertSame(created, roles.get(1L));
         assertSame(equip, equips.get(GroupKeys.of(1L), 0));
         assertEquals(0, database.loads.get());

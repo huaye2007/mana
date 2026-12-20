@@ -57,8 +57,8 @@ MongoEntityMapper mapper = MongoEntityMapper.builder(database).createMissing(fal
 
 ## Reading
 
-`load` finds a document by `_id`, `loadGroup` by the group fields and `loadAll` with `_id $in` queries of up to
-500 ids each. `loadTable` reads every document of a preloaded collection.
+`load` finds a document by `_id` and `loadGroup` by the group fields. `loadTable` reads every document of a
+preloaded collection.
 
 ## Writing
 

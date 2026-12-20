@@ -260,10 +260,15 @@ class FailureTest {
 
     @Test
     void refusesAChangeThatCannotFollowTheWaitingOne() {
-        database.put(Player.class, new Player(1, "ann"));
-        Player player = players.get(1L);
-        players.delete(1L);
-        players.evict(1L);   // memory no longer knows the row is gone, but its waiting delete does
-        assertThrows(IllegalStateException.class, () -> players.update(player));
+        MemoryMapper stored = new MemoryMapper();
+        try (GameData expiring = GameData.builder().repositories(stored, List.of(Players.class)).errorHandler(reported)
+                .flushInterval(Duration.ofMinutes(1)).cacheExpire(Duration.ofNanos(1)).build()) {
+            Players accounts = expiring.repository(Players.class);
+            stored.put(Player.class, new Player(1, "ann"));
+            Player player = accounts.get(1L);
+            accounts.delete(1L);
+            // The cached absence expires, but the pending delete still rules out an update.
+            assertThrows(IllegalStateException.class, () -> accounts.update(player));
+        }
     }
 }

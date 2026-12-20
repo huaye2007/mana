@@ -33,7 +33,7 @@ import java.util.function.Consumer;
  * ask for it, and they block while the database answers. Changes go to memory at once, checked against the group, and
  * to the database in the next round, which reads the entities then: after changing an entity call
  * {@link #update(Object)}, and keep its collections thread-safe. A group unused for the builder's {@code cacheExpire}
- * leaves memory, as does one {@link #evict}ed; loaded again, it has its unwritten entities, the very same instances.
+ * leaves memory. A later load recovers its unwritten entities as the same instances.
  *
  * <p>A repository registered with {@code preloadedRepositories} reads its whole table while GameData is built and
  * keeps every group in memory for good: a group not in memory has no entities, so no read asks the database, and
@@ -171,16 +171,6 @@ public abstract class GroupRepository<MK, E> {
         for (MK mapKey : new ArrayList<>(group.keySet())) delete(group, groupKey, mapKey, null);
     }
 
-    /**
-     * Drops the group from memory; its changes not yet written are written all the same. IllegalStateException for a
-     * preloaded repository, where a group not in memory has no entities.
-     */
-    public final void evict(GroupKeys groupKey) {
-        GroupKeys checked = keys().checkGroupKey(groupKey);
-        if (preloaded) throw new IllegalStateException(getClass().getName() + " is preloaded and keeps every group in memory");
-        groups.invalidate(checked);
-    }
-
     /** Drops what expired now rather than at the next use; GameData calls it every flush interval. */
     final void cleanUp() { groups.cleanUp(); }
 
@@ -203,7 +193,7 @@ public abstract class GroupRepository<MK, E> {
 
     /**
      * The group, from memory or loaded on this thread; null for a group a preloaded repository does not have, which is
-     * kept nowhere. Changes are made only to a group in memory, after loading it, so a group evicted while one is made
+     * kept nowhere. Changes are made only to a group in memory, after loading it, so a group that expires during a change
      * gets the change from the change set when it is loaded again.
      */
     private ConcurrentHashMap<MK, E> group(GroupKeys groupKey) { return preloaded ? groups.getIfPresent(groupKey) : groups.get(groupKey); }

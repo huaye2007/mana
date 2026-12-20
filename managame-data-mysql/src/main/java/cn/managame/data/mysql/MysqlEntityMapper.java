@@ -14,7 +14,6 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -43,7 +42,7 @@ import javax.sql.DataSource;
  * rows in the same transaction. Rebuild the mapper after changing a table's indexes.
  */
 public final class MysqlEntityMapper implements EntityMapper {
-    /** Fixed widths let the connection cache the SQL for batch reads, updates and deletes. */
+    /** Fixed widths let the connection cache the SQL for batch updates and deletes. */
     private static final int SMALL_BATCH = 32, LARGE_BATCH = 100;
     // A short batch is cheaper as individual updates than padding a full VALUES table.
     private static final int MIN_JOIN_ROWS = 8;
@@ -150,24 +149,6 @@ public final class MysqlEntityMapper implements EntityMapper {
         }
     }
 
-    /** Batch SELECTs on one connection, repeating the final id to fill the statement. */
-    @Override public List<Object> loadAll(EntityType type, Collection<?> ids) throws SQLException {
-        TableMapping mapping = mappingOf(type);
-        List<?> idList = List.copyOf(ids);
-        List<Object> entities = new ArrayList<>(idList.size());
-        if (idList.isEmpty()) return entities;
-        BatchSql sql = mapping.sqlFor(idList.size());
-        try (Connection connection = dataSource.getConnection(); PreparedStatement statement = connection.prepareStatement(sql.select)) {
-            for (int from = 0; from < idList.size(); from += sql.width) {
-                for (int i = 0; i < sql.width; i++) statement.setObject(i + 1, idList.get(Math.min(from + i, idList.size() - 1)));
-                try (ResultSet resultSet = statement.executeQuery()) {
-                    while (resultSet.next()) entities.add(mapping.readEntity(resultSet));
-                }
-            }
-        }
-        return entities;
-    }
-
     /** One SELECT of the whole table. */
     @Override public List<Object> loadTable(EntityType type) throws SQLException {
         TableMapping mapping = mappingOf(type);
@@ -214,7 +195,7 @@ public final class MysqlEntityMapper implements EntityMapper {
         return mapping;
     }
 
-    private record BatchSql(int width, String select, String delete, String existingIds, String join) {}
+    private record BatchSql(int width, String delete, String existingIds, String join) {}
 
     /** One entity type's table: its columns and statements. */
     private final class TableMapping {
@@ -266,7 +247,7 @@ public final class MysqlEntityMapper implements EntityMapper {
             String from = " FROM " + MysqlColumn.quote(table) + byIds;
             String existing = mode == MysqlSchema.UpdateMode.UPSERT ? null : "SELECT " + idColumn.quotedName() + from;
             String join = mode == MysqlSchema.UpdateMode.JOIN && update != null ? joinSql(width) : null;
-            return new BatchSql(width, selectFrom + byIds, "DELETE" + from, existing, join);
+            return new BatchSql(width, "DELETE" + from, existing, join);
         }
 
         Object readEntity(ResultSet resultSet) throws SQLException {

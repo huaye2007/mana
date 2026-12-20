@@ -26,7 +26,6 @@ import java.sql.BatchUpdateException;
 import java.sql.SQLException;
 import java.sql.SQLTransientConnectionException;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -142,19 +141,6 @@ class MysqlEntityMapperTest {
     }
 
     @Test
-    void getsMoreIdsThanOneSelectNames() {
-        for (long id = 1; id <= 1500; id++) players.insert(new Player(id, "p" + id));
-        data.flush();
-        for (long id = 1; id <= 1500; id++) players.evict(id);
-        List<Long> asked = new ArrayList<>();
-        for (long id = 1600; id >= 1; id--) asked.add(id);
-        Map<Long, Player> found = players.getAll(asked);
-        assertEquals(1500, found.size(), "two SELECTs, without the ids above 1500");
-        assertEquals(1500L, found.keySet().iterator().next());
-        assertEquals("p2", found.get(2L).name);
-    }
-
-    @Test
     void preloadsAWholeTable() {
         database.execute("INSERT INTO player VALUES (7, 'bob', 3, 50, '{\"1001\":2}')");
         database.execute("INSERT INTO player VALUES (8, 'cid', 1, 0, '{}')");
@@ -185,19 +171,13 @@ class MysqlEntityMapperTest {
     }
 
     @Test
-    void readsAndDeletesAnyNumberOfRowsWithTheStatementsBuiltForTheTable() {
+    void deletesMoreRowsThanOneStatementHolds() {
         StringBuilder values = new StringBuilder();
         for (long id = 1; id <= 250; id++) values.append(id == 1 ? "" : ", ").append("(").append(id).append(", 'p', 1, 0, '{}')");
         database.execute("INSERT INTO player VALUES " + values);
-        assertEquals(3, players.getAll(List.of(1L, 2L, 2L, 3L)).size(), "a repeated id once");
-        List<Long> rest = new ArrayList<>();
-        for (long id = 4; id <= 250; id++) rest.add(id);
-        assertEquals(247, players.getAll(rest).size(), "three hundreds, the last filled by repeating an id");
         for (long id = 1; id <= 120; id++) players.delete(id);
         data.flush();
         assertEquals(List.of(List.of(130L)), database.rows("SELECT COUNT(*) FROM player"));
-        Set<String> batchReads = database.prepared.stream().filter(sql -> sql.startsWith("SELECT") && sql.contains(" IN (")).collect(Collectors.toSet());
-        assertEquals(Set.of(32L, 100L), batchReads.stream().map(sql -> sql.chars().filter(c -> c == '?').count()).collect(Collectors.toSet()));
         assertEquals(1, database.prepared.stream().filter(sql -> sql.startsWith("DELETE")).count(), "one DELETE, batched");
     }
 

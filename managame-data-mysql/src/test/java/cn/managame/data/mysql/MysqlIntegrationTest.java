@@ -114,7 +114,7 @@ class MysqlIntegrationTest {
 
     private static GameData namedItems(MysqlEntityMapper mapper, Fixtures.ReportedFailures failures) {
         return GameData.builder().repositories(mapper, List.of(NamedItems.class)).errorHandler(failures)
-                .batchSize(2).flushInterval(Duration.ofMinutes(1)).build();
+                .batchSize(2).flushInterval(Duration.ofMinutes(1)).cacheExpire(Duration.ofNanos(1)).build();
     }
 
     @Test
@@ -127,11 +127,7 @@ class MysqlIntegrationTest {
             for (String owner : names) items.insert(new NamedItem(owner, owner, 1, "ok"));
             for (int slot = 1; slot <= 6; slot++) items.insert(new NamedItem("b" + slot, "Bob", slot, "old"));
             data.flush();
-            for (String owner : names) {
-                GroupKeys group = GroupKeys.of(owner);
-                items.evict(group);
-                assertEquals(owner, items.get(group, 1).uid);
-            }
+            for (String owner : names) assertEquals(owner, items.get(GroupKeys.of(owner), 1).uid);
             items.update(GroupKeys.of("alice"), 1, item -> item.label = "new");
             data.flush();
             assertEquals(1, count(source, "SELECT COUNT(*) FROM managame_it_string WHERE label = 'new' AND uid = 'alice'"));
@@ -145,7 +141,6 @@ class MysqlIntegrationTest {
             assertThrows(DataException.class, data::flush);
             assertEquals(1, failures.all().size());
             assertEquals("b4", ((NamedItem) failures.all().getFirst().value()).uid);
-            items.evict(bob);
             for (int slot = 1; slot <= 6; slot++) assertEquals(slot == 4 ? "old" : "new", items.get(bob, slot).label);
         } finally {
             execute(source, "DROP TABLE IF EXISTS managame_it_string");
@@ -209,12 +204,14 @@ class MysqlIntegrationTest {
             data.flush();
             data.flushLogs();
 
-            players.evict(3L);
-            assertEquals(Map.of(5001, 9L), players.get(3L).items);
-            assertNull(players.get(250L));
+            try (GameData reader = GameData.builder().errorHandler(new Fixtures.ReportedFailures())
+                    .repositories(new MysqlEntityMapper(source, new Fixtures.Json()), List.of(Players.class, Items.class)).build()) {
+                Players stored = reader.repository(Players.class);
+                assertEquals(Map.of(5001, 9L), stored.get(3L).items);
+                assertNull(stored.get(250L));
+                assertEquals(7, reader.repository(Items.class).get(GroupKeys.of(1L), 0).amount);
+            }
             assertEquals(498L, count(source, "SELECT level FROM managame_it_player WHERE id = 249"));
-            items.evict(GroupKeys.of(1L));
-            assertEquals(7, items.get(GroupKeys.of(1L), 0).amount);
             assertEquals(1L, count(source, "SELECT COUNT(*) FROM managame_it_log_20261031"));
         } finally {
             for (String table : List.of("managame_it_player", "managame_it_item", "managame_it_log", "managame_it_log_20261031"))
@@ -277,7 +274,7 @@ class MysqlIntegrationTest {
             execute(source, "INSERT INTO managame_it_made VALUES (7, 'old')");
             try (GameData data = GameData.builder().errorHandler(new Fixtures.ReportedFailures())
                     .repositories(new MysqlEntityMapper(source, new Fixtures.Json()), List.of(Mades.class, MadeItems.class))
-                    .flushInterval(Duration.ofMinutes(1)).build()) {
+                    .flushInterval(Duration.ofMinutes(1)).cacheExpire(Duration.ofNanos(1)).build()) {
                 Made stored = data.repository(Mades.class).get(7L);
                 assertEquals("old", stored.name);
                 assertEquals(1, stored.level, "the column added for it defaults to what the constructor gives the field");
@@ -287,7 +284,6 @@ class MysqlIntegrationTest {
                 items.insert(new MadeItem(1, 100, 0));
                 items.insert(new MadeItem(2, 100, 1));
                 data.flush();
-                items.evict(GroupKeys.of(100L));
                 assertEquals(2, items.getGroup(GroupKeys.of(100L)).size());
             }
             execute(source, "INSERT INTO managame_it_made_item (uid, player_id, slot) VALUES (3, 100, 0)");

@@ -15,12 +15,8 @@ import cn.managame.metrics.Metrics;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -39,7 +35,7 @@ import java.util.function.Function;
  *
  * <p>Memory knows which ids exist: {@code insert} of an id in memory throws, {@code update} of an id known not to
  * exist throws, and {@code delete} of one does nothing. Changes of ids not in memory never read the database. An
- * entity unused for the builder's {@code cacheExpire} leaves memory, as does one {@link #evict}ed; a later {@code get}
+ * entity unused for the builder's {@code cacheExpire} leaves memory. A later {@code get}
  * returns its unwritten state if it has one, the very same instance.
  *
  * <p>A repository registered with {@code preloadedRepositories} reads its whole table while GameData is built and
@@ -86,42 +82,6 @@ public abstract class SingleRepository<ID, E> {
     public final E get(ID id) {
         Object key = keys().checkKeyType(id);
         return entityOf(preloaded ? entities.getIfPresent(key) : entities.get(key));
-    }
-
-    /**
-     * The entities of these ids that the database has, by id in the order given, for reading. Those not in memory are
-     * read with one call of the mapper's {@code loadAll} on this thread; one another thread loads meanwhile keeps the
-     * instance that thread stored first. Ids the database has not are left out, and remembered as {@code get}
-     * remembers them.
-     */
-    @SuppressWarnings("unchecked")
-    public final Map<ID, E> getAll(Collection<? extends ID> ids) {
-        Map<Object, Object> found = LinkedHashMap.newLinkedHashMap(ids.size());
-        List<Object> missing = null;
-        boolean omitted = false;
-        for (ID id : ids) {
-            Object key = keys().checkKeyType(id);
-            if (found.containsKey(key)) continue;
-            Object entity = entities.getIfPresent(key);
-            found.put(key, entity);
-            if (entity == null && !preloaded) {
-                if (missing == null) missing = new ArrayList<>();
-                missing.add(key);
-            } else if (entity == null || entity == NOT_FOUND) omitted = true;
-        }
-        // Preserve an instance another thread stored while the mapper was reading.
-        if (missing != null) {
-            Map<Object, Object> loaded = loadAll(missing);
-            for (Object id : missing) {
-                Object value = loaded.getOrDefault(id, NOT_FOUND);
-                Object stored = entities.asMap().putIfAbsent(id, value);
-                Object entity = stored != null ? stored : value;
-                if (entity == NOT_FOUND) found.remove(id);
-                else found.put(id, entity);
-            }
-        }
-        if (omitted) found.values().removeIf(entity -> entity == null || entity == NOT_FOUND);
-        return (Map<ID, E>) (Map<?, ?>) found;
     }
 
     /**
@@ -205,17 +165,7 @@ public abstract class SingleRepository<ID, E> {
         });
     }
 
-    /**
-     * Drops the entity from memory; its changes not yet written are written all the same. IllegalStateException for a
-     * preloaded repository, where an id not in memory does not exist.
-     */
-    public final void evict(ID id) {
-        Object key = keys().checkKeyType(id);
-        if (preloaded) throw new IllegalStateException(getClass().getName() + " is preloaded and keeps every entity in memory");
-        entities.invalidate(key);
-    }
-
-    /** Drops what expired or overflowed now rather than at the next use; GameData calls it every flush interval. */
+    /** Drops expired entries. GameData calls it every flush interval. */
     final void cleanUp() { entities.cleanUp(); }
 
     final EntityStats stats() {
@@ -240,26 +190,6 @@ public abstract class SingleRepository<ID, E> {
             throw new DataException(DATA_LOAD_FAILED, "cannot load " + entityName() + " " + id, e);
         }
         return loaded == null ? NOT_FOUND : loaded;
-    }
-
-    /** Each id's newest state as {@link #load} gives it, those without a change not yet written read in one call. */
-    private Map<Object, Object> loadAll(List<Object> ids) {
-        Map<Object, Object> loaded = HashMap.newHashMap(ids.size());
-        List<Object> unchanged = new ArrayList<>(ids.size());
-        for (Object id : ids) {
-            PendingChange change = changes.find(id);
-            if (change == null) unchanged.add(id);
-            else loaded.put(id, change.operation() == DELETE ? NOT_FOUND : change.entity());
-        }
-        if (unchanged.isEmpty()) return loaded;
-        List<Object> rows;
-        try {
-            rows = mapper.loadAll(entityType, unchanged);
-        } catch (Exception e) {
-            throw new DataException(DATA_LOAD_FAILED, "cannot load " + unchanged.size() + " of " + entityName(), e);
-        }
-        for (Object row : rows) loaded.putIfAbsent(keys.idOf(row), row);
-        return loaded;
     }
 
     private List<Object> loadTable() {
