@@ -110,6 +110,14 @@ public class ExecuteThroughputBenchmark {
         runtime.execute(players[id], context -> runtime.call(players[(id + 1) & (PLAYERS - 1)], () -> id, done -> inFlight.release()));
     }
 
+    /** The same three tasks using call(domain, key, task).then(...), including the new target context. */
+    @Benchmark public void executeAndCallThen(Player player) throws InterruptedException {
+        inFlight.acquire();
+        int id = player.next();
+        runtime.execute(players[id], context -> runtime.call(PLAYER, (id + 1) & (PLAYERS - 1), key -> id)
+                .then(done -> inFlight.release()));
+    }
+
     /**
      * What comes back to a player's route through its {@code Continuation}, from threads that are no game tasks, as the
      * answers of calls to another server do: the same tasks as {@code execute}, handed over past the limits on load.

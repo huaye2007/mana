@@ -62,24 +62,35 @@ Every piece of business logic runs with a `Context`:
 
 ### Continuing on a route
 
-A callback runs on whatever thread delivers it, not on the route of the task that started the work, so touching a
-player's state there would break the one-at-a-time rule. Where the result comes from says how the rest gets back:
-**from another route, through `runtime.call`, or `runtime.execute(context, task)` with the context to continue on**,
-the task's own or its request; **from outside the runtime, such as a call to another server, through the task's
-`runtime.continuation()`**.
+Player 1001 asks for player 1002's level. In player 1001's message handler, `request` is the `HandleContext`
+for this request.
 
 ```java
-// A trade: take from the other player on their route, then give to this player back on its own
-@HandleMethod void trade(HandleContext request, Trade trade) {
-    runtime.call(GameContext.of(PLAYER, trade.with()),
-            () -> bags.get(trade.with()).take(trade.item()),          // on the other player's route
-            taken -> {                                                // back on this player's route
-                if (!taken) { request.fail(NOT_ENOUGH); return; }
-                bags.get(request.businessId()).add(trade.item());
-                request.reply("traded");
-            });
-}
+runtime.call(PLAYER, 1002L, playerService::getLevel)
+       .then(request::reply);
+```
 
+The call uses two `GameTask`s.
+
+1. `call` runs `playerService.getLevel(1002L)` on player 1002's route. The target player's ID serves as both
+   the route key and the method argument.
+2. `then` returns to player 1001's route and calls `request.reply(level)` to send the level to player 1001.
+
+Submit the call with `.then(...)` in the game task that prepared it. Without `.then(...)`, neither step runs.
+Submitting the call twice or from another context throws `IllegalStateException`.
+
+The target task uses `GameContext.of(domain, key)`. To supply a business identity or metadata, use
+`runtime.call(target, task, onResult)` with a full `Context` and a no-argument `Callable`. Both forms queue the
+callback on the original route with the original context.
+
+Other tasks on that route may run between the two steps, so read the current state in the callback. Neither step
+waits for the other, on virtual or platform threads. If the target task throws or an interceptor refuses it, the
+callback is skipped and the request fails with `RUNTIME_EXECUTION_ERROR`.
+
+Use `runtime.execute` for a task that needs no return trip. For results from outside the runtime, such as a call to
+another server, return to the original route through `runtime.continuation()`.
+
+```java
 // Only reading another player: an answer may come from any thread, so there is no way back to take
 runtime.execute(GameContext.of(PLAYER, target), _ -> request.reply(profiles.get(target)));
 
@@ -93,12 +104,6 @@ runtime.execute(GameContext.of(PLAYER, target), _ -> request.reply(profiles.get(
             }));
 }
 ```
-
-`runtime.call(target, work, then)` is for a game task that needs a result from another route: `work` runs there, and
-`then` gets its result back in this task's route queue. Neither step waits for the other, so it works alike on virtual
-and platform threads and two routes calling each other cannot deadlock. The steps of one call run in order, but other
-tasks of this route may run between them, so `then` goes by the state as it is by then. If `work` throws or an
-interceptor refuses it, `then` does not run and the request fails with `RUNTIME_EXECUTION_ERROR`.
 
 `runtime.continuation()` is for a game task that begins something outside the runtime, whose result comes on another
 thread: the task takes it, and whatever brings the result hands the rest to its `execute(task)`, from any thread and as
@@ -124,10 +129,8 @@ runtime shut down refuses it. It is not for requests: what a client can send aga
 refusals are what keeps a route from filling without bound, while what comes through `handOn` is bounded by what
 causes it, as a connection closes once.
 
-The framework's part is `runtime.execute`, `runtime.call`, `runtime.continuation`, `GameContext.of` and the request's
-`reply` and `fail`; `Trade`, `bags`, `profiles`, `world`, `players` and `NOT_ENOUGH` are the game's own, and a task that
-does not use its context names it `_`. The continued
-task sees `Context.current()` as that context, answers its request once, and, if it throws or is refused, fails the
+The game supplies `playerService`, `profiles`, `world` and `players`. A task that does not use its context names it `_`.
+The continued task sees `Context.current()` as that context, answers its request once, and, if it throws or is refused, fails the
 request with a code: nothing more to remember. A task handing work on is never refused, for load or shutdown, so steps
 on two routes both run, and what comes back through a continuation is refused only by a runtime shut down. A callback
 that goes through `runtime.execute` instead is an entry, refused when its route is full. On a virtual-thread
