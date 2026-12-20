@@ -58,7 +58,6 @@ import org.bson.codecs.configuration.CodecRegistry;
  * removes the documents.
  */
 public final class MongoEntityMapper implements EntityMapper {
-    private static final int IDS_PER_QUERY = 500;
     private static final Pattern NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
     private static final ReplaceOptions REPLACE_EXISTING = new ReplaceOptions(), REPLACE_OR_CREATE = new ReplaceOptions().upsert(true);
     private static final System.Logger LOG = System.getLogger("cn.managame.data.mongo");
@@ -158,21 +157,6 @@ public final class MongoEntityMapper implements EntityMapper {
     @Override public Object load(EntityType type, Object id) {
         CollectionMapping mapping = mappingOf(type);
         return mapping.decode(mapping.collection.find(new BsonDocument("_id", mapping.idField.codec.encode(id))).first());
-    }
-
-    /** Bounded queries by {@code _id $in}, even for a bulk load with many cold ids. */
-    @Override public List<Object> loadAll(EntityType type, java.util.Collection<?> ids) {
-        CollectionMapping mapping = mappingOf(type);
-        BsonArray encoded = new BsonArray();
-        List<Object> entities = new ArrayList<>(ids.size());
-        var remaining = ids.iterator();
-        while (remaining.hasNext()) {
-            encoded.clear();
-            while (encoded.size() < IDS_PER_QUERY && remaining.hasNext()) encoded.add(mapping.idField.codec.encode(remaining.next()));
-            for (BsonDocument document : mapping.collection.find(new BsonDocument("_id", new BsonDocument("$in", encoded))))
-                entities.add(mapping.decode(document));
-        }
-        return entities;
     }
 
     /** Every document of the collection. */

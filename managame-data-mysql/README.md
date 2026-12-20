@@ -134,10 +134,9 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
 
 ## Reading entities
 
-The mapper prepares SQL once per table. `load` and `loadGroup` each use one SELECT. `loadAll` reads up to
-100 ids per SELECT on one connection, repeating the last id to fill the final statement. Batch reads, deletes,
-existence checks and joined updates reuse two SQL widths. Batches of up to 32 rows use the shorter statement,
-larger batches use up to 100 rows per statement. `loadTable` reads a preloaded table with one SELECT.
+The mapper prepares SQL once per table. `load` and `loadGroup` each use one SELECT. `loadTable` reads a preloaded
+table with one SELECT. Batch deletes, existence checks and joined updates reuse two SQL widths. Batches of up to 32
+rows use the shorter statement. Larger batches use up to 100 rows per statement.
 
 ## Writing entities
 
@@ -186,8 +185,7 @@ and 21,000 bags of a 50-entry JSON column.
   inside them: MySQL parses and converts every value written to a `JSON` column. Updating a 50-entry document ran at
   about 21,000 rows a second in `JSON` and 30,000 to 38,000 in `TEXT`.
 - **Reads** are a round trip each: a cold `get` cost about 40 µs of client CPU and 14 KB, about what the driver alone
-  spends on one SELECT. Load many at once with `getAll`, which read 1.1 million players a second from 8 threads in
-  queries of 100.
+  spends on one SELECT.
 - **TLS.** The driver uses TLS when the server offers it (`sslMode=PREFERRED`), which cost about 8 µs a query; on a
   network that needs no encryption, `sslMode=DISABLED` saves it.
 
@@ -224,9 +222,7 @@ mvn -o clean install "-DargLine=-Djdk.net.unixdomain.tmpdir=D:\tmp"
 
 Install managame-common and managame-data first. The tests run against H2 in MySQL mode, a real database in memory,
 through GameData, covering rows with JSON columns, loading JSON into the initialized collection, a preloaded table,
-`getAll` of more ids
-than one SELECT names, updates of many rows
-in one batch, group loads, slot swaps across batches with a plain group index, rollback on a unique constraint
+batch deletes and updates, group loads, slot swaps across batches with a plain group index, rollback on a unique constraint
 violation, a bad row dropped and the others written,
 immediate retries after connection failures, final failure reporting, no replay after an uncertain commit,
 an updated row no longer stored written again, mappings refused at build, a table created for an entity

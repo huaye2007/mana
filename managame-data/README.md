@@ -77,7 +77,6 @@ Players players = data.repository(Players.class);
 
 Player player = players.getOrCreate(id, Player::new);    // inserted when the database has none
 players.update(id, p -> p.levelUp());                    // change and record in one call
-Map<Long, Player> friends = players.getAll(friendIds);   // those not in memory read in one load
 Map<Integer, Item> bag = data.repository(Items.class).getGroup(GroupKeys.of(id));
 data.repository(ItemLogs.class).insert(new ItemLog(id, 5001, -1));
 ...
@@ -109,9 +108,8 @@ data.close();                                            // writes what is left
   while the database answers: fine on a virtual thread, as managame-runtime's Routes are by default, never on a Netty
   EventLoop. A group is always loaded whole, by reads and changes alike. What reads return is live and for reading:
   change entities and groups through the repository.
-- **Several at once.** `getAll(ids)` returns those of the ids that exist, by id in the order asked. Those not in memory
-  are read with one call of the mapper's `loadAll` (in MySQL a `WHERE id IN (...)` per hundred ids). A `get` of one of
-  them meanwhile may read it too; whichever stores it first is the instance both return.
+- **Read multiple ids with `get(id)` for each one.** Concurrent reads of the same id share a successful load in that
+  repository. Each distinct id missing from memory may require its own query. A failed load can be retried.
 - **After changing an entity, record it**: `update(entity)`, or change it through `update(id, change)` /
   `update(groupKey, mapKey, change)`, which cannot forget. A change is written with the state the entity has when its
   round writes it, read then by a write thread.
@@ -126,29 +124,27 @@ data.close();                                            // writes what is left
 - **Memory knows which rows exist.** `insert` of an id in memory throws `IllegalStateException`; `update` of an id known
   not to exist throws; `delete` of one does nothing. `get` of an id the database does not have remembers that, so asking
   again does not ask the database. Changes of ids not in memory never read the database.
-- **Leaving memory.** An entity or group unused for `cacheExpire` (30 minutes) leaves memory, as does one `evict`ed. A
+- **Leaving memory.** An entity or group expires after `cacheExpire` (30 minutes by default) without access. A
   later read loads it again, with its changes not yet written laid over what the database returns: the very same
   instances, so a reload never returns older data than memory had.
 - **Whole tables.** A table that fits in memory and is read all the time, such as guilds, registers with
   `preloadedRepositories(mapper, types)`: build reads it whole through the mapper's `loadTable`, and nothing leaves
   memory after. An id or group not in memory does not exist, so no read asks the database, and `all()` lists every
-  entity, or group. Changes are written as usual; `evict` throws, since dropping an entity would make it look deleted.
+  entity, or group. Changes are written as usual.
 
 ## Skipping loads of new data
 
 When a server opens, thousands of roles are created within minutes, and each asks dozens of repositories for its data:
-reads of rows no table has yet. Every read of the database, by a SingleRepository or a GroupRepository alike, goes
-through three methods of the `EntityMapper`, each with the `EntityType`: `load`, `loadAll` and `loadGroup`. So an
-application that wants to spare those reads puts a mapper of its own around the real one, which answers for a new role
-without asking. `DelegatingEntityMapper` (in `cn.managame.data.spi`) hands every call to the mapper it is given, so the
-application overrides only the loads; an application that needs none of this uses the real mapper as it is. The
-repositories go on as when the database has nothing: `get` returns null and remembers it, a group starts empty, and what
-is inserted is written as usual.
+reads of rows no table has yet. For on-demand reads, SingleRepository calls `EntityMapper.load` and
+GroupRepository calls `EntityMapper.loadGroup`. Both pass the `EntityType`. To skip these queries for new roles,
+wrap the database mapper in a `DelegatingEntityMapper` (in `cn.managame.data.spi`). It forwards every call by default,
+so the application only needs to override `load` and `loadGroup`. For a new role, `get` returns null and remembers the
+absence, a group starts empty, and inserts are written as usual.
 
 ```java
 /** By the application's rule that a role's id is always a field named roleId. */
 final class NewRoleMapper extends DelegatingEntityMapper {
-    private final Set<Long> newRoles;   // added when a role is created; removed ten minutes later, or when its data is evicted
+    private final Set<Long> newRoles;   // added at creation and removed ten minutes later
     /** The types kept by role, found once at build: -1 for an @Id named roleId, or else its place among the @GroupKey fields. */
     private final Map<EntityType, Integer> roleKey = new ConcurrentHashMap<>();
 
@@ -171,13 +167,6 @@ final class NewRoleMapper extends DelegatingEntityMapper {
         return roleKey.containsKey(type) && newRoles.contains(id) ? null : super.load(type, id);
     }
 
-    @Override public List<Object> loadAll(EntityType type, Collection<?> ids) throws Exception {
-        if (!roleKey.containsKey(type)) return super.loadAll(type, ids);
-        List<Object> stored = new ArrayList<>(ids);
-        stored.removeIf(newRoles::contains);
-        return stored.isEmpty() ? List.of() : super.loadAll(type, stored);
-    }
-
     @Override public List<Object> loadGroup(EntityType type, GroupKeys key) throws Exception {
         Integer place = roleKey.get(type);
         return place != null && newRoles.contains(key.valueAt(place)) ? List.of() : super.loadGroup(type, key);
@@ -193,11 +182,10 @@ GameData data = GameData.builder()
 - **Decide what a type is once, in `prepare`.** GameData calls it for each entity type at build, so a load pays one
   lookup and no walk over the fields. The example goes by the name of the key field, which needs no annotation; an
   application that prefers one reads its own from `EntityField.field()`. Types kept by another key pass through.
-- **Answer nothing only while the database is sure to have nothing for the key.** Once what the key got has left
-  memory, unused for `cacheExpire` or evicted, answering nothing would bring it back empty, and later writes would go
-  against the rows the database has. So take a role out of the new ones after a time shorter than `cacheExpire` from its
-  creation, and as soon as the application evicts its data. And only this process may write the role's rows meanwhile:
-  rows another one writes straight to the database would be missed.
+- **Answer nothing only while the database is sure to have nothing for the key.** After a role's cached data expires,
+  answering nothing would bring it back empty and later writes could conflict with stored rows. Remove the role from
+  the new roles set within a period shorter than `cacheExpire`, measured from creation. Only this process may write
+  the role's rows during that period, since the mapper would miss rows written by other processes.
 - A key whose changes are not written yet comes back with them: the repository lays them over what the mapper returns.
 - Loads run on the asking thread while the others asking for the same key wait, so an override answers from memory or
   hands the call on.
@@ -318,8 +306,8 @@ By entity repository, with the tag `entity` for the entity class's name:
 | `managame.data.changes.dropped` | counter | Changes given up on and handed to the `DataErrorHandler`: data lost unless the handler keeps it |
 | `managame.data.cache.entries` | gauge | Entities in memory, or groups for a GroupRepository, ids remembered as missing among them |
 | `managame.data.cache.hits`, `managame.data.cache.misses` | counter | Reads answered from memory, and those that were not |
-| `managame.data.cache.loads`, `managame.data.cache.load_failures` | counter | Loads from the database that returned, and those that threw; `getAll`'s reads are not among them |
-| `managame.data.cache.load_nanos` | counter | Time spent loading: over `loads`, how long a business thread waits for the database |
+| `managame.data.cache.loads`, `managame.data.cache.load_failures` | counter | Successful and failed cache loads, including loads answered without a database query |
+| `managame.data.cache.load_nanos` | counter | Total time spent loading cache entries, including failed loads |
 | `managame.data.cache.evictions` | counter | Entities or groups that left memory unused |
 
 By log repository, with the tag `log` for the log class's name:
@@ -335,9 +323,8 @@ By log repository, with the tag `log` for the log class's name:
 ## Your own EntityMapper
 
 An `EntityMapper` (in `cn.managame.data.spi`) serves the entity types registered with it: `prepare(EntityType)` once
-per type at build, then `load`, `loadAll` (by default a `load` per id; override it to read them in one query),
-`loadTable` (for preloaded repositories only; by default it throws, failing the build),
-`loadGroup` and `write(type, operation, batch)`, each `Change` of the batch giving the
+per type at build, `load` by id or `loadGroup` by group on demand, and `loadTable` at build for preloaded repositories
+(the default implementation throws and fails the build). In `write(type, operation, batch)`, each `Change` gives the
 entity's id and the entity to read. `EntityType` lists the saved fields (`EntityField`: name, type, `valueType`, get,
 set, and the Java field for annotations), the key fields, and makes new instances. Writing a batch again after it
 failed must do no harm: write a batch in one transaction, or every entity idempotently. An UPDATE of an entity whose row
@@ -400,22 +387,21 @@ Install managame-common first. The tests run against an in-memory `EntityMapper`
 acknowledgement or refuse bad rows. They cover:
 - writing inserts, updates and deletes; loading once and keeping the entity; remembering ids that do not exist;
 - a row changed many times written once, inserted and deleted written not at all, deleted and inserted replaced;
-- groups: loading, changing, keys of several fields, an evicted group coming back with its unwritten changes, an item
+- groups: loading, changing, keys of several fields, an expired group coming back with its unwritten changes, an item
   moved to another slot or to another group with its id coming back where it is now, replacements split at
   the batch limit and retried individually on rejection;
-- one load for threads asking for the same id or group at once; unused entries leaving memory, and an evicted entity
+- one load for threads asking for the same id or group at once; unused entries leaving memory, and an expired entity
   coming back unwritten as the same instance;
-- `getAll`: one load of the ids neither in memory nor changed, a `get` and a `getAll` loading one id at once ending with
-  one instance, a failed `getAll` keeping nothing;
+- retrying a failed load on the next read.
 - stats: changes waiting, written, failed and dropped, cache hits, misses and loads, logs queued, refused and written;
 - preloaded repositories: the whole table read at build and no read asking the database after, `all()`, changes as
-  usual, `evict` refused, a mapper without `loadTable` failing the build;
+  usual, no expiration, a mapper without `loadTable` failing the build;
 - log order, capacity during retries, refusal of excess logs and independent entity writes during a log outage
 - immediate retries, isolation of rejected rows, uncertain commits, changes made during an insert,
   and failure reporting during flush and close
-- a mapper around the mapper (`DelegatingEntityMapper`): nothing read for a new role, by `get`, `getOrCreate`, `getAll`
+- a mapper around the mapper (`DelegatingEntityMapper`): nothing read for a new role, by `get`, `getOrCreate`
   or a group, the database read for other roles, for types not kept by role and again once the role is no longer new,
-  unwritten changes kept through an early evict, everything not overridden handed on;
+  unwritten changes kept through cache expiration, everything not overridden handed on;
 - the build refusing classes and registrations that do not fit, passing on what a mapper throws, and taking
   repositories as a collection;
 - business threads changing players and their items while rounds write every few milliseconds.

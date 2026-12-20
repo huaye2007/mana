@@ -119,9 +119,8 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
 
 ## 读实体
 
-每张表的 SQL 在 prepare 时生成。`load` 和 `loadGroup` 各用一条 SELECT。`loadAll` 在同一连接上每次查询至多 100 个 id，
-最后一批用重复的最后一个 id 补齐。批量查询、删除、检查 id 和关联更新复用两种长度的 SQL。
-不超过 32 行的批次使用短语句，更大的批次每条语句最多处理 100 行。`loadTable` 用一条 SELECT 读取整张常驻表。
+每张表的 SQL 在 prepare 时生成。`load` 和 `loadGroup` 各用一条 SELECT。`loadTable` 用一条 SELECT 读取整张常驻表。
+批量删除、检查 id 和关联更新复用两种长度的 SQL。不超过 32 行的批次使用短语句，更大的批次每条语句最多处理 100 行。
 
 ## 写实体
 
@@ -161,8 +160,7 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
 
 - **JSON 字段的列类型。** 除非要在数据库里查询 JSON 内部，优先用 `TEXT`（或 `MEDIUMTEXT`），不用 MySQL 的 `JSON` 类型：
   写入 `JSON` 列的每个值 MySQL 都要解析并转换。更新一个 50 项的文档，`JSON` 列约每秒 21,000 行，`TEXT` 列 30,000 到 38,000 行。
-- **读取**每次一个往返：冷加载一次 `get` 约耗客户端 40 µs CPU、14 KB，和驱动单独执行一条 SELECT 的开销相当。一次读多个
-  用 `getAll`：8 个线程、每次查 100 个，每秒读出 110 万个玩家。
+- **读取**每次一个往返：冷加载一次 `get` 约耗客户端 40 µs CPU、14 KB，和驱动单独执行一条 SELECT 的开销相当。
 - **TLS。** 服务器支持时驱动会用 TLS（`sslMode=PREFERRED`），每次查询约多 8 µs；在不需要加密的网络里，`sslMode=DISABLED`
   可以省掉这部分。
 
@@ -197,7 +195,7 @@ mvn -o clean install "-DargLine=-Djdk.net.unixdomain.tmpdir=D:\tmp"
 ```
 
 先安装 managame-common 和 managame-data。测试通过 GameData 运行在 MySQL 模式的 H2 上，这是一个真正的内存数据库，覆盖：带
-JSON 列的行，JSON 加载成初始化时的集合，整表常驻，超过一条 SELECT 上限的 `getAll`，在一批里更新大量行，分组以及先删后插使唯一的格子
+JSON 列的行，JSON 加载成初始化时的集合，整表常驻，批量删除和更新，分组以及先删后插使唯一的格子
 可以复用，普通组键索引下的跨批次换位，唯一键冲突时回滚，坏行丢弃而其他照常写入，
 数据库拒绝连接后立即重试，最终失败逐条上报，提交结果未知时避免重复写入，更新已不存在的行时把它重新写入，构建时拒绝不合适的映射，
 为没有表的实体建表，为之后新增的字段加列、之前存的行读出构造器的值，只为组键列建普通索引、表上已有的组键索引保持原样，

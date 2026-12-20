@@ -31,10 +31,19 @@ import org.junit.jupiter.api.Test;
 
 class GroupRepositoryTest {
     private final MemoryMapper database = new MemoryMapper();
-    private final GameData data = GameData.builder().errorHandler(new ReportedFailures()).repositories(database, List.of(Items.class, Quests.class))
-            .flushInterval(Duration.ofMinutes(1)).cacheExpire(Duration.ofMinutes(2)).build();
-    private final Items items = data.repository(Items.class);
-    private final Quests quests = data.repository(Quests.class);
+    private GameData data = start(Duration.ofMinutes(2));
+    private Items items = data.repository(Items.class);
+
+    private GameData start(Duration expire) {
+        return GameData.builder().errorHandler(new ReportedFailures()).repositories(database, List.of(Items.class, Quests.class))
+                .flushInterval(Duration.ofMinutes(1)).cacheExpire(expire).build();
+    }
+
+    private void restart(Duration expire) {
+        data.close();
+        data = start(expire);
+        items = data.repository(Items.class);
+    }
 
     @AfterEach
     void close() { data.close(); }
@@ -61,7 +70,7 @@ class GroupRepositoryTest {
         };
         ReportedFailures failures = new ReportedFailures();
         try (GameData other = GameData.builder().repositories(storage, List.of(Items.class)).errorHandler(failures)
-                .flushInterval(Duration.ofMinutes(1)).build()) {
+                .flushInterval(Duration.ofMinutes(1)).cacheExpire(Duration.ofNanos(1)).build()) {
             Items bag = other.repository(Items.class);
             storage.put(Item.class, new Item(1, 7, 1, 100, 1));
             bag.delete(bag.get(GroupKeys.of(7L), 1));
@@ -75,7 +84,6 @@ class GroupRepositoryTest {
             other.flush();
             assertEquals(2, failures.all().size());
             GroupKeys group = GroupKeys.of(7L);
-            bag.evict(group);
             assertThrows(DataException.class, () -> bag.getGroup(group));
         }
     }
@@ -151,7 +159,8 @@ class GroupRepositoryTest {
     }
 
     @Test
-    void anEvictedGroupComesBackWithItsUnwrittenChanges() {
+    void anExpiredGroupComesBackWithItsUnwrittenChanges() {
+        restart(Duration.ofNanos(1));
         database.put(Item.class, new Item(1, 100, 0, 5001, 1));
         database.put(Item.class, new Item(2, 100, 1, 5002, 1));
         Item updated = items.get(GroupKeys.of(100L), 1);
@@ -160,9 +169,10 @@ class GroupRepositoryTest {
         items.delete(items.get(GroupKeys.of(100L), 0));
         Item inserted = new Item(3, 100, 0, 5003, 1);
         items.insert(inserted);
-        items.evict(GroupKeys.of(100L));
 
+        int loads = database.loads.get();
         Map<Integer, Item> bag = items.getGroup(GroupKeys.of(100L));
+        assertEquals(loads + 1, database.loads.get());
         assertSame(inserted, bag.get(0));
         assertSame(updated, bag.get(1));
         data.flush();
@@ -171,12 +181,12 @@ class GroupRepositoryTest {
 
     @Test
     void anItemMovedToAnotherSlotComesBackAtItsNewSlot() {
+        restart(Duration.ofNanos(1));
         database.put(Item.class, new Item(1, 100, 0, 5001, 1));
         Item item = items.get(GroupKeys.of(100L), 0);
         items.delete(item);
         item.slot = 3;
         items.insert(item);   // the same uid at another slot, before a round wrote either change
-        items.evict(GroupKeys.of(100L));
 
         Map<Integer, Item> bag = items.getGroup(GroupKeys.of(100L));
         assertEquals(Set.of(3), bag.keySet(), "at its new slot only, not where the database still has it");
@@ -187,13 +197,12 @@ class GroupRepositoryTest {
 
     @Test
     void anItemMovedToAnotherGroupWithItsIdIsInThatGroupOnly() {
+        restart(Duration.ofNanos(1));
         database.put(Item.class, new Item(1, 100, 0, 5001, 1));
         Item item = items.get(GroupKeys.of(100L), 0);
         items.delete(item);
         Item copy = new Item(item.uid, 200, item.slot, item.configId, item.amount);
         items.insert(copy);
-        items.evict(GroupKeys.of(100L));
-        items.evict(GroupKeys.of(200L));
 
         assertTrue(items.getGroup(GroupKeys.of(100L)).isEmpty());
         assertSame(copy, items.get(GroupKeys.of(200L), 0));
@@ -231,8 +240,7 @@ class GroupRepositoryTest {
         assertEquals(Set.of(1L, 2L, 4L, 7L, 8L), database.rows(Item.class).stream()
                 .map(row -> row.get("uid")).collect(java.util.stream.Collectors.toSet()));
         data.flush();
-        items.evict(from);
-        items.evict(to);
+        restart(Duration.ofMinutes(2));
         assertTrue(items.getGroup(from).isEmpty());
         assertEquals(1, items.get(to, 0).uid);
         assertEquals(5, items.get(to, 1).uid);
@@ -262,7 +270,7 @@ class GroupRepositoryTest {
         };
         ReportedFailures failures = new ReportedFailures();
         try (GameData small = GameData.builder().errorHandler(failures).repositories(stored, List.of(Items.class))
-                .flushInterval(Duration.ofMinutes(1)).batchSize(2).build()) {
+                .flushInterval(Duration.ofMinutes(1)).batchSize(2).cacheExpire(Duration.ofNanos(1)).build()) {
             Items bag = small.repository(Items.class);
             GroupKeys key = GroupKeys.of(100L);
             for (int i = 1; i <= 6; i++) stored.put(Item.class, new Item(i, 100, i, 1, 1));
@@ -275,7 +283,6 @@ class GroupRepositoryTest {
             assertEquals(List.of(1, 1, 2, 2, 2), sizes.stream().sorted().toList());
             assertEquals(1, failures.all().size());
             assertEquals(4, ((Item) failures.all().getFirst().value()).uid);
-            bag.evict(key);
             for (int i = 1; i <= 6; i++) assertEquals(i == 4 ? 1 : 2, bag.get(key, i).amount);
         }
     }
@@ -322,6 +329,7 @@ class GroupRepositoryTest {
 
     @Test
     void keysGroupsAndEntitiesBySeveralFields() {
+        Quests quests = data.repository(Quests.class);
         Quest done = new Quest(1, 100, 1, 7, 1);
         done.progress = 10;
         database.put(Quest.class, done);
@@ -358,7 +366,7 @@ class GroupRepositoryTest {
         };
         ReportedFailures failures = new ReportedFailures();
         try (GameData other = GameData.builder().repositories(storage, List.of(Items.class)).errorHandler(failures)
-                .flushInterval(Duration.ofMinutes(1)).build()) {
+                .flushInterval(Duration.ofMinutes(1)).cacheExpire(Duration.ofNanos(1)).build()) {
             Items bag = other.repository(Items.class);
             GroupKeys group = GroupKeys.of(7L);
             storage.put(Item.class, new Item(1, 7, 1, 100, 1));
@@ -368,7 +376,6 @@ class GroupRepositoryTest {
             other.flush();
             assertEquals(List.of(DataOperation.DELETE, DataOperation.DELETE, DataOperation.INSERT), operations);
             assertEquals(List.of(), failures.all());
-            bag.evict(group);
             assertEquals(2, bag.get(group, 1).uid);
             assertEquals(3, bag.get(group, 2).uid);
         }

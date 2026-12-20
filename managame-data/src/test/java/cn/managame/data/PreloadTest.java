@@ -3,7 +3,9 @@ package cn.managame.data;
 import static cn.managame.FrameworkErrorCodes.DATA_LOAD_FAILED;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import cn.managame.data.Fixtures.Item;
@@ -39,7 +41,7 @@ class PreloadTest {
             earlier.repository(Items.class).insert(new Item(12, 1, 1, 5002, 1));
         }
         data = GameData.builder().errorHandler(new ReportedFailures()).preloadedRepositories(database, List.of(Players.class, Items.class))
-                .flushInterval(Duration.ofMinutes(1)).build();
+                .flushInterval(Duration.ofMinutes(1)).cacheExpire(Duration.ofNanos(1)).build();
         players = data.repository(Players.class);
         items = data.repository(Items.class);
     }
@@ -64,13 +66,12 @@ class PreloadTest {
     @Test
     void loadsTheWholeTableAtBuildAndNeverAsksAgain() {
         assertEquals(2, database.tableLoads.get());
-        int askedBefore = database.loads.get() + database.bulkLoads.get();   // by the server that ran before
+        int askedBefore = database.loads.get();   // by the server that ran before
         assertEquals("ann", players.get(1L).name);
         assertNull(players.get(3L));
-        assertEquals(Set.of(1L), players.getAll(List.of(1L, 3L)).keySet());
         assertEquals(2, items.getGroup(GroupKeys.of(1L)).size());
         assertEquals(0, items.getGroup(GroupKeys.of(2L)).size());
-        assertEquals(askedBefore, database.loads.get() + database.bulkLoads.get(), "the database is never asked");
+        assertEquals(askedBefore, database.loads.get(), "the database is never asked");
         assertEquals(2, data.stats().entities().getFirst().cached(), "ids that do not exist leave nothing in memory");
     }
 
@@ -95,8 +96,14 @@ class PreloadTest {
 
     @Test
     void keepsEverythingInMemory() {
-        assertThrows(IllegalStateException.class, () -> players.evict(1L));
-        assertThrows(IllegalStateException.class, () -> items.evict(GroupKeys.of(1L)));
+        Player player = players.get(1L);
+        Item item = items.get(GroupKeys.of(1L), 0);
+        assertNotNull(player);
+        assertNotNull(item);
+        players.cleanUp();
+        items.cleanUp();
+        assertSame(player, players.get(1L));
+        assertSame(item, items.get(GroupKeys.of(1L), 0));
         data.close();
         data = GameData.builder().errorHandler(new ReportedFailures()).repositories(database, List.of(Players.class)).flushInterval(Duration.ofMinutes(1)).build();
         assertThrows(IllegalStateException.class, () -> data.repository(Players.class).all(), "memory holds only some");

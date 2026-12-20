@@ -69,31 +69,21 @@ class MongoIntegrationTest {
         try (MongoClient client = MongoClients.create(System.getenv("MANAGAME_DATA_MONGO_URI"))) {
             MongoDatabase database = client.getDatabase("managame_it_" + UUID.randomUUID().toString().replace("-", ""));
             try (GameData data = GameData.builder().errorHandler(failure -> {}).repositories(new MongoEntityMapper(database), List.of(Players.class))
-                    .flushInterval(Duration.ofMinutes(1)).build()) {
+                    .flushInterval(Duration.ofMinutes(1)).cacheExpire(Duration.ofNanos(1)).build()) {
                 Players players = data.repository(Players.class);
                 for (long id = 1; id <= 50; id++) players.insert(new Player(id, "p" + id));
                 data.flush();
                 players.update(7L, player -> player.items.put(5001, 3L));
                 players.delete(8L);
                 data.flush();
-                players.evict(7L);
                 assertEquals(Map.of(5001, 3L), players.get(7L).items);
                 assertNull(players.get(8L));
-                for (long id = 10; id <= 20; id++) players.evict(id);
-                assertEquals(List.of(10L, 12L, 14L), List.copyOf(players.getAll(List.of(10L, 12L, 99L, 14L)).keySet()));
                 assertEquals(49, database.getCollection("player").countDocuments());
-                players.evict(7L);
-                players.evict(50L);
-                List<Long> ids = new ArrayList<>();
-                for (long id = 100; id < 1200; id++) ids.add(id);
-                ids.add(7L);
-                ids.add(50L);
-                assertEquals(List.of(7L, 50L), List.copyOf(players.getAll(ids).keySet()));
                 try (GameData preloaded = GameData.builder().errorHandler(failure -> {}).preloadedRepositories(new MongoEntityMapper(database), List.of(Players.class)).build()) {
                     assertEquals(49, preloaded.repository(Players.class).all().size());
                 }
-                database.getCollection("player").deleteOne(new Document("_id", 9L));
                 players.update(9L, player -> player.level = 2);
+                database.getCollection("player").deleteOne(new Document("_id", 9L));
                 players.update(10L, player -> player.level = 2);
                 assertThrows(DataException.class, data::flush, "an update of a document no longer stored fails, and is given up as the other is written");
                 assertEquals(48, database.getCollection("player").countDocuments());
@@ -120,6 +110,13 @@ class MongoIntegrationTest {
 
     static final class Items extends GroupRepository<Integer, Item> {}
 
+    private static Map<Integer, Item> storedItems(MongoDatabase database, GroupKeys group) {
+        try (GameData reader = GameData.builder().errorHandler(failure -> {})
+                .repositories(new MongoEntityMapper(database), List.of(Items.class)).build()) {
+            return reader.repository(Items.class).getGroup(group);
+        }
+    }
+
     @Test
     void indexesOnlyGroupFieldsAndSwapsSlotsWithoutTransactions() {
         try (MongoClient client = MongoClients.create(System.getenv("MANAGAME_DATA_MONGO_URI"))) {
@@ -141,9 +138,9 @@ class MongoIntegrationTest {
                     items.insert(new Item(1, 100, 1));
                     items.insert(new Item(2, 100, 0));
                     data.flush();
-                    items.evict(group);
-                    assertEquals(2L, items.get(group, 0).uid);
-                    assertEquals(1L, items.get(group, 1).uid);
+                    var stored = storedItems(database, group);
+                    assertEquals(2L, stored.get(0).uid);
+                    assertEquals(1L, stored.get(1).uid);
                     assertThrows(IllegalStateException.class, () -> items.insert(new Item(3, 100, 1)));
                 }
                 List<Document> indexes = database.getCollection("item").listIndexes().into(new ArrayList<>());
@@ -235,10 +232,10 @@ class MongoIntegrationTest {
                 assertEquals(List.of(conflict), rejected);
                 assertEquals(0, data.stats().entities().getFirst().waiting());
                 assertEquals(5, collection.countDocuments());
-                items.evict(GroupKeys.of(100L));
-                assertEquals(9L, items.get(GroupKeys.of(100L), 4).uid);
-                assertEquals(3L, items.get(GroupKeys.of(100L), 3).uid);
-                assertEquals(5L, items.get(GroupKeys.of(100L), 5).uid);
+                var stored = storedItems(db, GroupKeys.of(100L));
+                assertEquals(9L, stored.get(4).uid);
+                assertEquals(3L, stored.get(3).uid);
+                assertEquals(5L, stored.get(5).uid);
             } finally {
                 db.drop();
             }
@@ -270,24 +267,24 @@ class MongoIntegrationTest {
                 if (batchSize == 1) {
                     assertThrows(DataException.class, data::flush);
                     assertEquals(2, rejected.size());
-                    items.evict(group);
-                    assertEquals(1, items.get(group, 0).uid);
-                    assertEquals(2, items.get(group, 1).uid);
+                    var stored = storedItems(database, group);
+                    assertEquals(1, stored.get(0).uid);
+                    assertEquals(2, stored.get(1).uid);
                     return;
                 }
                 data.flush();
-                items.evict(group);
-                assertEquals(2, items.get(group, 0).uid);
-                assertEquals(1, items.get(group, 1).uid);
+                var stored = storedItems(database, group);
+                assertEquals(2, stored.get(0).uid);
+                assertEquals(1, stored.get(1).uid);
 
                 EntityType type = EntityType.of(Item.class);
                 mapper.prepare(type);
                 assertThrows(MongoException.class, () -> mapper.write(type, DataOperation.DELETE_INSERT, List.of(
                         new Replacement(1L, new Item(1, 100, 0)), new Replacement(2L, new Item(2, 100, 2)))));
-                items.evict(group);
-                assertEquals(2, items.get(group, 0).uid);
-                assertEquals(1, items.get(group, 1).uid);
-                assertEquals(3, items.get(group, 2).uid);
+                stored = storedItems(database, group);
+                assertEquals(2, stored.get(0).uid);
+                assertEquals(1, stored.get(1).uid);
+                assertEquals(3, stored.get(2).uid);
             } finally {
                 database.drop();
             }
