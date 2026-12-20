@@ -51,23 +51,27 @@ runtime.execute(GameContext.of(PLAYER, 1001, ROLE, 1001), context -> players.get
 
 ### 回到原路由继续执行
 
-回调在投递它的那个线程上运行，而不是在发起工作的任务所在的路由上，在回调里直接改玩家状态会破坏"同一路由串行"的保证。剩下的
-工作怎么回来，看结果从哪里来：**从别的路由回来，用 `runtime.call`，或者把剩下的工作交给 `runtime.execute(context, task)`，
-传入想继续执行的那个 context**，也就是任务自己的或它的请求；**从 runtime 之外回来，比如对别的服务器的调用，用任务自己的
-`runtime.continuation()`**。
+假设玩家 1001 查询玩家 1002 的等级。在玩家 1001 的消息处理方法里，`request` 是这次请求的 `HandleContext`。
 
 ```java
-// 交易：先在对方的路由上扣对方的物品，再回到自己的路由上加给自己
-@HandleMethod void trade(HandleContext request, Trade trade) {
-    runtime.call(GameContext.of(PLAYER, trade.with()),
-            () -> bags.get(trade.with()).take(trade.item()),          // 在对方的路由上
-            taken -> {                                                // 回到自己的路由上
-                if (!taken) { request.fail(NOT_ENOUGH); return; }
-                bags.get(request.businessId()).add(trade.item());
-                request.reply("traded");
-            });
-}
+runtime.call(PLAYER, 1002L, playerService::getLevel)
+       .then(request::reply);
+```
 
+runtime 把这次调用分成两个 `GameTask`。
+
+1. `call` 在玩家 1002 的路由上调用 `playerService.getLevel(1002L)`。目标玩家 ID 既是路由键，也是方法参数。
+2. `then` 回到玩家 1001 的路由，调用 `request.reply(level)` 把查到的等级发给玩家 1001。
+
+在发起调用的游戏任务里调用一次 `.then(...)` 才会提交。只写 `call(...)` 不执行，重复提交或换一个上下文提交会抛出 `IllegalStateException`。
+
+目标任务使用 `GameContext.of(domain, key)`。要指定业务身份或传递 metadata，仍可用 `runtime.call(target, task, onResult)`，传入完整的 `Context` 和无参的 `Callable`。两种写法都会将结果排回原路由，并恢复原上下文。
+
+两步之间原路由可能先执行其他任务，处理结果时要重新读取当前状态。两个任务互不等待，虚拟线程和普通线程都适用。目标任务抛异常或被拦截器拒绝时，回调不执行，请求以 `RUNTIME_EXECUTION_ERROR` 失败。
+
+如果只需要在另一条路由上执行任务，可以直接用 `runtime.execute`。如果结果来自 runtime 外部，例如另一台服务器，用 `runtime.continuation()` 回到原路由。
+
+```java
 // 只读别的玩家：应答可以在任意线程上发出，不用再回来
 runtime.execute(GameContext.of(PLAYER, target), _ -> request.reply(profiles.get(target)));
 
@@ -81,8 +85,6 @@ runtime.execute(GameContext.of(PLAYER, target), _ -> request.reply(profiles.get(
             }));
 }
 ```
-
-`runtime.call(target, work, then)` 用于游戏任务需要从别的路由拿结果的情况：`work` 在目标路由上执行，`then` 带着结果排回当前任务的路由队列。两段互不等待，所以虚拟线程和普通线程上行为一样，两条路由互相调用也不会死锁。一次调用的两段按顺序执行，但两段之间这条路由的其他任务可能插进来，所以 `then` 要以当时的状态为准。`work` 抛异常或被拦截器拒绝时，`then` 不执行，请求以 `RUNTIME_EXECUTION_ERROR` 失败。
 
 `runtime.continuation()` 用于游戏任务在 runtime 之外发起了工作、结果在别的线程上回来的情况：任务先取得它，带回结果的一方再把
 剩下的工作交给它的 `execute(task)`，可以在任意线程调用，来几个结果就调用几次，失败也一样交回来。回调返回时缓冲区就释放的
@@ -101,8 +103,7 @@ runtime 才会拒绝它；先关闭带回结果的一方，再关闭 runtime，�
 
 不管这条路由有多满，任务都会排进去：拒绝它并不能让已经发生的事不发生，只会让路由上保存的状态和事实对不上；只触发一次的定时器不受过载限制，也是这个道理。只有已关闭的 runtime 才会拒绝它。它不是给请求用的：客户端可以重发的东西走 `execute`，正是 `execute` 的拒绝让路由不会无限堆积；而经 `handOn` 进来的量受它的来源限制，一条连接只会断开一次。
 
-框架提供的只有 `runtime.execute`、`runtime.call`、`runtime.continuation`、`GameContext.of` 和请求的 `reply`、`fail`；`Trade`、
-`bags`、`profiles`、`world`、`players`、`NOT_ENOUGH` 都是游戏自己的，任务用不到的 context 写成 `_`。继续执行的任务里
+示例中的 `playerService`、`profiles`、`world` 和 `players` 由游戏提供。任务用不到的 context 写成 `_`。继续执行的任务里
 `Context.current()` 就是这个 context，请求只应答一次，任务
 抛异常或被拒绝时请求会以错误码失败：不需要再记别的。任务里交出去的工作不会因为过载或关闭被拒绝，所以两条路由上的两步都会执行；经 continuation 回来的工作只会被已关闭的 runtime 拒绝。回调如果改走
 `runtime.execute`，就算入口，路由满时会被拒绝。在虚拟线程路由上，查数据库这类阻塞调用不需要回调，它只会卡住自己的键；回调只用于等待别的路由（原地等待可能让两条路由

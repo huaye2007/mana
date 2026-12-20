@@ -3,6 +3,7 @@ package cn.managame.runtime;
 import static cn.managame.FrameworkErrorCodes.RUNTIME_EXECUTION_ERROR;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -27,7 +28,7 @@ class GameRuntimeCallTest {
     private static final int PLAYER = 1, NOT_ENOUGH = 10_001;
     private static final GameContext ME = GameContext.of(PLAYER, 1, (byte) 1, 1), OTHER = GameContext.of(PLAYER, 2, (byte) 1, 2);
 
-    record Trade(boolean has) {}
+    record Trade(long with, boolean has) {}
     record Broken() {}
     record BrokenAfter() {}
 
@@ -40,19 +41,25 @@ class GameRuntimeCallTest {
     @Domain(PLAYER)
     class Trades {
         @HandleMethod void trade(HandleContext request, Trade trade) {
-            runtime.call(OTHER, () -> {
-                assertEquals(2, Context.current().routeKey(), "on the other route");
-                return trade.has();
-            }, taken -> {
-                assertEquals(1, Context.current().routeKey(), "back on this route");
-                assertEquals(request, Context.current(), "with the calling task's context");
-                if (!taken) request.fail(NOT_ENOUGH);
-                else request.reply("traded");
-            });
+            runtime.call(PLAYER, trade.with(), id -> takeItem(id, trade))
+                    .then(taken -> finishTrade(request, taken));
+        }
+
+        private boolean takeItem(long id, Trade trade) {
+            assertEquals(trade.with(), id);
+            assertEquals(GameContext.of(PLAYER, id), Context.current());
+            return trade.has();
+        }
+
+        private void finishTrade(HandleContext request, boolean taken) {
+            assertSame(request, Context.current());
+            if (!taken) request.fail(NOT_ENOUGH);
+            else request.reply("traded");
         }
 
         @HandleMethod void broken(HandleContext request, Broken broken) {
-            runtime.call(OTHER, () -> { throw new IllegalStateException("on the other route"); }, value -> ran.add("then"));
+            runtime.call(PLAYER, 2, id -> { throw new IllegalStateException("on the other route"); })
+                    .then(value -> ran.add("then"));
         }
 
         @HandleMethod void brokenAfter(HandleContext request, BrokenAfter broken) {
@@ -75,27 +82,84 @@ class GameRuntimeCallTest {
 
     @Test void theResultComesBackOnTheCallersRouteOnAVirtualThreadRoute() throws Exception {
         Dispatcher dispatcher = start(RouteExecutors.virtualThreads(), List.of());
-        dispatcher.dispatch(ME, new Trade(true), answers::add);
+        dispatcher.dispatch(ME, new Trade(2, true), answers::add);
         assertEquals("traded", answer().data());
-        dispatcher.dispatch(ME, new Trade(false), answers::add);
+        dispatcher.dispatch(ME, new Trade(2, false), answers::add);
         assertEquals(NOT_ENOUGH, answer().code());
         assertTrue(errors.isEmpty(), errors.toString());
     }
 
     @Test void itIsTheSameOnPlatformThreads() throws Exception {
         Dispatcher dispatcher = start(RouteExecutors.striped(2), List.of());
-        dispatcher.dispatch(ME, new Trade(true), answers::add);
+        dispatcher.dispatch(ME, new Trade(2, true), answers::add);
         assertEquals("traded", answer().data());
         assertTrue(errors.isEmpty(), errors.toString());
     }
 
     @Test void onOneThreadTheStepsDoNotWaitForEachOther() throws Exception {
         Dispatcher dispatcher = start(RouteExecutors.striped(1), List.of());
-        dispatcher.dispatch(ME, new Trade(true), answers::add);
+        dispatcher.dispatch(ME, new Trade(2, true), answers::add);
         assertEquals("traded", answer().data(), "a blocking wait here would never end");
     }
 
-    @Test void workThatThrowsFailsTheRequestAndSkipsTheRest() throws Exception {
+    @Test void theOriginalCallStillUsesTheSuppliedContext() {
+        start(RouteExecutors.striped(1), List.of());
+        runtime.execute(ME, context -> runtime.call(OTHER, () -> {
+            assertSame(OTHER, Context.current());
+            return Context.current().businessId();
+        }, id -> {
+            assertSame(ME, Context.current());
+            ran.add("visited " + id);
+        }));
+        runtime.close();
+        assertEquals(List.of("visited 2"), ran);
+        assertTrue(errors.isEmpty(), errors.toString());
+    }
+
+    @Test void thenSubmitsTheCallOnlyOnce() {
+        start(RouteExecutors.striped(1), List.of());
+        runtime.execute(ME, context -> {
+            assertThrows(IllegalArgumentException.class, () -> runtime.call(99, 2, id -> id));
+            assertThrows(NullPointerException.class, () -> runtime.call(PLAYER, 2, null));
+            runtime.call(PLAYER, 2, id -> ran.add("unused"));
+            var call = runtime.call(PLAYER, 2, id -> ran.add("take"));
+            assertThrows(NullPointerException.class, () -> call.then(null));
+            call.then(taken -> ran.add("finish"));
+            assertThrows(IllegalStateException.class, () -> call.then(taken -> ran.add("again")));
+        });
+        runtime.close();
+        assertEquals(List.of("take", "finish"), ran);
+        assertTrue(errors.isEmpty(), errors.toString());
+    }
+
+    @Test void evenOnTheSameRouteBothTasksJoinTheQueueInOrder() {
+        start(RouteExecutors.striped(1), List.of());
+        runtime.execute(ME, context -> {
+            runtime.call(PLAYER, context.routeKey(), id -> ran.add("take"))
+                    .then(taken -> ran.add("finish"));
+            runtime.execute(ME, next -> ran.add("already queued"));
+            ran.add("caller");
+        });
+        runtime.close();
+        assertEquals(List.of("caller", "take", "already queued", "finish"), ran);
+        assertTrue(errors.isEmpty(), errors.toString());
+    }
+
+    @Test void anotherContextCannotSubmitTheCall() {
+        start(RouteExecutors.striped(1), List.of());
+        runtime.execute(ME, context -> {
+            var call = runtime.call(PLAYER, 2, id -> ran.add("take"));
+            runtime.execute(OTHER, other -> {
+                assertThrows(IllegalStateException.class, () -> call.then(taken -> ran.add("finish")));
+                ran.add("refused");
+            });
+        });
+        runtime.close();
+        assertEquals(List.of("refused"), ran);
+        assertTrue(errors.isEmpty(), errors.toString());
+    }
+
+    @Test void anExceptionOnTheTargetRouteFailsTheRequestAndSkipsTheCallback() throws Exception {
         Dispatcher dispatcher = start(RouteExecutors.virtualThreads(), List.of());
         dispatcher.dispatch(ME, new Broken(), answers::add);
         assertEquals(RUNTIME_EXECUTION_ERROR, answer().code());
@@ -110,12 +174,12 @@ class GameRuntimeCallTest {
         assertEquals(RUNTIME_EXECUTION_ERROR, answer().code());
     }
 
-    @Test void workAnInterceptorRefusesFailsTheRequest() throws Exception {
+    @Test void refusalOnTheTargetRouteFailsTheRequest() throws Exception {
         TaskInterceptor notOnTheOtherRoute = new TaskInterceptor() {
             @Override public boolean before(Context context) { return context.routeKey() != 2; }
         };
         Dispatcher dispatcher = start(RouteExecutors.virtualThreads(), List.of(notOnTheOtherRoute));
-        dispatcher.dispatch(ME, new Trade(true), answers::add);
+        dispatcher.dispatch(ME, new Trade(2, true), answers::add);
         assertEquals(RUNTIME_EXECUTION_ERROR, answer().code());
     }
 
@@ -129,7 +193,7 @@ class GameRuntimeCallTest {
         assertTrue(running.await(5, TimeUnit.SECONDS));
         runtime.execute(OTHER, context -> {});   // the other route is now full
         assertThrows(GameRuntimeException.class, () -> runtime.execute(OTHER, context -> {}));
-        dispatcher.dispatch(ME, new Trade(true), answers::add);
+        dispatcher.dispatch(ME, new Trade(2, true), answers::add);
         release.countDown();
         assertEquals("traded", answer().data());
     }
@@ -150,5 +214,6 @@ class GameRuntimeCallTest {
     @Test void itIsForGameTasks() {
         start(RouteExecutors.virtualThreads(), List.of());
         assertThrows(IllegalStateException.class, () -> runtime.call(OTHER, () -> 1, value -> {}));
+        assertThrows(IllegalStateException.class, () -> runtime.call(PLAYER, 2, id -> id));
     }
 }

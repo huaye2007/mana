@@ -335,6 +335,15 @@ class RuntimeMetricsTest {
         assertEquals(3, count("calls", RuntimeMetricsTest.class.getName() + "$Visitor#visit"), "the handler and its two steps");
     }
 
+    @Test void aCallByKeyCountsUnderTheCallingClass() {
+        GameRuntime runtime = observed();
+        List<Long> visited = new CopyOnWriteArrayList<>();
+        runtime.execute(PLAYER_ONE, context -> runtime.call(PLAYER, 2, id -> id).then(visited::add));
+        runtime.close();
+        assertEquals(List.of(2L), visited);
+        assertEquals(3, count("calls", getClass().getName()));
+    }
+
     @Domain(PLAYER)
     static class Subscriber {
         @EventMethod void on(Buy event) {}

@@ -120,9 +120,10 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   (through the application's own RpcHandler) RPC all run through `GameRuntime.execute`. Tasks with the same `(domain, routeKey)` run one at a time in submission order.
   Work that comes back from another route (a visit to another player's route) goes on
   through `GameRuntime.execute(context, task)` with the context to continue on; a game task that needs a result from
-  another route uses `GameRuntime.call(target, work, then)`, which is the same two steps and never waits, as business
-  code must not depend on the kind of thread under it. Called from a
-  game task it is never refused, for load or shutdown, so what was accepted finishes what it began. Work that comes
+  another route uses `runtime.call(domain, key, task).then(onResult)`. Submit once with `then` in the original task.
+  The target task receives the route key. For an explicit target context use `runtime.call(target, task, onResult)`.
+  Both forms run two `GameTask`s, one on the target route and one back on the caller's route with its original context.
+  Neither waits or is refused for load or shutdown, so what was accepted finishes what it began. Work that comes
   back from outside the runtime (an RPC callback) goes on through the `Continuation` its task took with
   `GameRuntime.continuation()`: it is the task's own work going on, so no load refuses it, only a runtime shut down,
   and it holds the runtime and the context and counts nothing. Any other caller is

@@ -26,6 +26,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.LongFunction;
 
 /**
  * The single entry for business logic. {@link #execute} runs a GameTask on its context's route: tasks with the
@@ -151,36 +152,92 @@ public final class GameRuntime implements AutoCloseable {
     }
 
     /**
-     * Runs {@code work} on the route of {@code target}, then {@code then} with its result back on the route of the task
-     * calling this, whose context stays {@link Context#current()} there:
+     * Prepares a call to another route. Invoke {@link RouteCall#then} in this task to submit it.
+     * The first {@link GameTask} calls {@code task} with the key on {@code GameContext.of(domain, routeKey)}.
+     * The second delivers the result on the calling task's route.
      *
      * <pre>{@code
-     * runtime.call(GameContext.of(PLAYER, other), () -> bags.get(other).take(item), taken -> request.reply(taken));
+     * // Player 1001 asks for player 1002's level.
+     * runtime.call(PLAYER, 1002L, playerService::getLevel)
+     *        .then(request::reply);
+     * }</pre>
+     *
+     * Use {@link #call(Context, Callable, Consumer)} to supply a context with business identity or metadata.
+     *
+     * @throws IllegalStateException outside a game task
+     * @throws IllegalArgumentException for an unregistered domain
+     */
+    public <R> RouteCall<R> call(int domain, long routeKey, LongFunction<R> task) {
+        Objects.requireNonNull(task, "task");
+        Context back = Context.current();
+        checkDomain(domain);
+        return new RouteCall<>(back, GameContext.of(domain, routeKey), task);
+    }
+
+    /** A call prepared and submitted in the same game task. */
+    public final class RouteCall<R> {
+        private final Context back;
+        private final GameContext target;
+        private LongFunction<R> task;
+
+        private RouteCall(Context back, GameContext target, LongFunction<R> task) {
+            this.back = back;
+            this.target = target;
+            this.task = task;
+        }
+
+        /**
+         * Queues the call and returns immediately. Its result goes to {@code onResult} on the original route, with
+         * the ordering and failure handling of {@link GameRuntime#call(Context, Callable, Consumer)}.
+         *
+         * @throws IllegalStateException outside the original context or if already submitted
+         */
+        public void then(Consumer<? super R> onResult) {
+            Objects.requireNonNull(onResult, "onResult");
+            if (Context.current() != back) throw new IllegalStateException("Submit the call in its original context");
+            LongFunction<R> task = this.task;
+            if (task == null) throw new IllegalStateException("Call already submitted");
+            this.task = null;
+            long key = target.routeKey();
+            submitCall(back, target, kindOf(back, task), () -> task.apply(key), onResult);
+        }
+    }
+
+    /**
+     * Runs {@code task} on the target route and passes its result to {@code onResult} back on the calling route.
+     * The original task's context is {@link Context#current()} again in the callback.
+     *
+     * <pre>{@code
+     * GameContext target = GameContext.of(PLAYER, 1002L);
+     * runtime.call(target, () -> playerService.getLevel(target.routeKey()), request::reply);
      * }</pre>
      *
      * Neither step waits for the other, so it works alike on every executor and two routes calling each other cannot
-     * deadlock. Other tasks of this route may run between the steps, so {@code then} goes by the state as it is by then.
-     * Both steps are handed on from a game task, so neither is refused for load or shutdown. When {@code work} throws or
-     * an interceptor refuses it, {@code then} does not run and a request of the calling task fails with
-     * RUNTIME_EXECUTION_ERROR; what it threw goes to the error handler. Both steps count as the calling task's kind.
+     * deadlock. Other tasks of this route may run between the steps, so {@code onResult} goes by the state as it is by then.
+     * Both steps are handed on from a game task, so neither is refused for load or shutdown. When {@code task} throws or
+     * an interceptor refuses it, {@code onResult} does not run and a request of the calling task fails with
+     * RUNTIME_EXECUTION_ERROR. Exceptions go to the error handler. Both steps count as the calling task's kind.
      *
      * @throws IllegalStateException outside a game task
      */
-    public <R> void call(Context target, Callable<R> work, Consumer<? super R> then) {
-        Objects.requireNonNull(work, "work");
-        Objects.requireNonNull(then, "then");
+    public <R> void call(Context target, Callable<R> task, Consumer<? super R> onResult) {
+        Objects.requireNonNull(task, "task");
+        Objects.requireNonNull(onResult, "onResult");
         Context back = Context.current();
-        TaskKind kind = kindOf(back, work);
+        submitCall(back, target, kindOf(back, task), task, onResult);
+    }
+
+    private <R> void submitCall(Context back, Context target, TaskKind kind, Callable<R> task, Consumer<? super R> onResult) {
         execute(kind, target, new GameTask<Context>() {
             @Override public void run(Context context) throws Exception {
                 R result;
                 try {
-                    result = work.call();
+                    result = task.call();
                 } catch (Throwable cause) {
                     failRequest(back);
                     throw cause;
                 }
-                execute(kind, back, _ -> then.accept(result));
+                execute(kind, back, _ -> onResult.accept(result));
             }
 
             @Override public void refused(Context context) { failRequest(back); }

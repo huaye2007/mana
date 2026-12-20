@@ -23,7 +23,11 @@ The network echo benchmarks put the same load on the transport as the rpc ones, 
 what RPC adds. Each runs twice: with both sides in one benchmark JVM, and, as its `…ProcessBenchmark`, with the
 server in a process of its own; see [Two processes](#two-processes).
 
-For runtime, `RouteLoadBenchmark` uses one producer. `hotKey` and `snowflake` run the same CPU work in bursts of
+For runtime, `executeAndCall` and `executeAndCallThen` each measure three tasks per cross-route call, including the
+caller. The former reuses a target context. The latter creates one with `call(domain, key, task).then(onResult)`.
+Both run with and without metrics.
+
+`RouteLoadBenchmark` uses one producer. `hotKey` and `snowflake` run the same CPU work in bursts of
 1,024 tasks on one key or on distinct IDs from one generator in one tick. Compare both sizes of work
 (`Blackhole.consumeCPU` with 512 and 8,192 tokens). For very short tasks, waking more threads can cost more
 than the parallel work saves. `newKeys` creates fresh contexts and
