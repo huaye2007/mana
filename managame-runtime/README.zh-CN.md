@@ -51,7 +51,7 @@ runtime.execute(GameContext.of(PLAYER, 1001, ROLE, 1001), context -> players.get
 
 ### 回到原路由继续执行
 
-假设玩家 1001 查询玩家 1002 的等级。在玩家 1001 的消息处理方法里，`request` 是这次请求的 `HandleContext`。
+玩家 1001 想查询玩家 1002 的等级。`playerService.getLevel` 是游戏提供的查询方法，`request` 是玩家 1001 的请求上下文。
 
 ```java
 runtime.call(PLAYER, 1002L, playerService::getLevel)
@@ -69,28 +69,9 @@ runtime 把这次调用分成两个 `GameTask`。
 
 两步之间原路由可能先执行其他任务，处理结果时要重新读取当前状态。两个任务互不等待，虚拟线程和普通线程都适用。目标任务抛异常或被拦截器拒绝时，回调不执行，请求以 `RUNTIME_EXECUTION_ERROR` 失败。
 
-如果只需要在另一条路由上执行任务，可以直接用 `runtime.execute`。如果结果来自 runtime 外部，例如另一台服务器，用 `runtime.continuation()` 回到原路由。
+如果无需回到原路由处理结果，直接使用 `runtime.execute(context, task)` 即可。在虚拟线程路由上，查数据库这类阻塞调用只会卡住自己的键，可以直接调用。
 
-```java
-// 只读别的玩家：应答可以在任意线程上发出，不用再回来
-runtime.execute(GameContext.of(PLAYER, target), _ -> request.reply(profiles.get(target)));
-
-// 问别的服务器：应答在它自己的线程上回来，经任务的 continuation 回到这里继续
-@HandleMethod void enterWorld(HandleContext request, EnterWorld enter) {
-    Continuation back = runtime.continuation();                       // 在任务里取得
-    world.join(request.businessId(), joined ->                        // 游戏自己的调用，回调在别的线程上执行
-            back.execute(_ -> {                                       // 回到这个玩家的路由上
-                players.get(request.businessId()).enter(joined);
-                request.reply(joined);
-            }));
-}
-```
-
-`runtime.continuation()` 用于游戏任务在 runtime 之外发起了工作、结果在别的线程上回来的情况：任务先取得它，带回结果的一方再把
-剩下的工作交给它的 `execute(task)`，可以在任意线程调用，来几个结果就调用几次，失败也一样交回来。回调返回时缓冲区就释放的
-地方，先把结果解析完再交。这样继续的是任务自己的工作，不算入口，所以路由满了也不会被拒绝，第一步做完的事不用还原。只有已关闭的
-runtime 才会拒绝它；先关闭带回结果的一方，再关闭 runtime，它们就都能先进来，见[错误与关闭](#错误与关闭)。在游戏任务之外调用
-`continuation()` 抛 `IllegalStateException`。
+### 处理连接断开等外部通知
 
 `runtime.handOn(context, task)` 用于 runtime 之外已经发生、没有第二次机会的事，比如玩家的连接断开、别的服务器断开，它们的清理必须执行：
 
@@ -102,12 +83,6 @@ runtime 才会拒绝它；先关闭带回结果的一方，再关闭 runtime，�
 ```
 
 不管这条路由有多满，任务都会排进去：拒绝它并不能让已经发生的事不发生，只会让路由上保存的状态和事实对不上；只触发一次的定时器不受过载限制，也是这个道理。只有已关闭的 runtime 才会拒绝它。它不是给请求用的：客户端可以重发的东西走 `execute`，正是 `execute` 的拒绝让路由不会无限堆积；而经 `handOn` 进来的量受它的来源限制，一条连接只会断开一次。
-
-示例中的 `playerService`、`profiles`、`world` 和 `players` 由游戏提供。任务用不到的 context 写成 `_`。继续执行的任务里
-`Context.current()` 就是这个 context，请求只应答一次，任务
-抛异常或被拒绝时请求会以错误码失败：不需要再记别的。任务里交出去的工作不会因为过载或关闭被拒绝，所以两条路由上的两步都会执行；经 continuation 回来的工作只会被已关闭的 runtime 拒绝。回调如果改走
-`runtime.execute`，就算入口，路由满时会被拒绝。在虚拟线程路由上，查数据库这类阻塞调用不需要回调，它只会卡住自己的键；回调只用于等待别的路由（原地等待可能让两条路由
-互相等待），或者本来就是异步的 API。
 
 ## Domain、执行器与路由键
 
@@ -488,6 +463,14 @@ public FullHttpResponse encodeFailure(int errorCode, String[] args) throws IOExc
 - 限流和关闭只针对从外部进来的工作。在游戏任务里调用 `execute` 不会因为过载或关闭被拒绝，已接受的工作能把开始的事做完。任务在 runtime 之外发起的工作经它的 `continuation()` 回来，同样不会因为过载被拒绝：一条路由超出上限的量，最多是正在回来路上的结果数；只有已关闭的 runtime 会以 `RUNTIME_CLOSED` 拒绝它。其它调用方都算入口，它们的任务可能被拒绝；例外是用 `handOn` 交进来的、已经发生且没有第二次机会的事，它同样只会被已关闭的 runtime 拒绝。任务不断给自己交工作时同样会越过所有限制，可以从 `routes.max_pending` 发现。
 - `shutdown()` 拒绝来自外部的任务，并立即返回。已接受的任务继续执行，也可以继续交出工作，所有 domain 都没有工作后执行器才关闭；`awaitTermination(timeout)` 等到这一步，`close()` 两者都做，不能在任务中调用。先关闭各入口（服务器、RPC、定时器等），再关闭 runtime，这样 RPC 回调带回来的工作进来时 runtime 还能接受。
 - runtime 关闭时等待各 domain 的 `pending` 归零。游戏任务内部交出的工作、continuation 和显式的 `handOn` 直接交给 `RouteExecutor.handOn`。执行器自身关闭后，即使键已经有队列，`execute` 和 `handOn` 也都会拒绝新任务，已接受的任务继续执行完。
+
+### 接入外部异步客户端
+
+由客户端接入层负责把回调排回原路由，业务处理器直接使用返回的结果。如果客户端已提供这个保证，就无需再次排队。
+
+接入层在发起调用的游戏任务里用 `runtime.continuation()` 保存原上下文。在游戏任务之外获取会抛出 `IllegalStateException`。
+外部线程收到结果后，用 `Continuation.execute(task)` 将任务排回原路由。成功、失败和多次返回的结果都可以这样处理。
+如果底层缓冲区在回调返回时释放，要先解析出独立的结果再交给任务。直接从外部线程调用 `runtime.execute` 会被当作新请求，路由满时可能被拒绝。
 
 ## 游戏时间
 
