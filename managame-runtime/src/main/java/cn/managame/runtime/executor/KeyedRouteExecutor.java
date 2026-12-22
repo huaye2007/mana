@@ -5,24 +5,20 @@ import static cn.managame.FrameworkErrorCodes.ROUTE_EXECUTOR_OVERLOADED;
 
 import cn.managame.runtime.GameRuntimeException;
 import java.lang.System.Logger.Level;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.time.Duration;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * One queue per route key, drained by a virtual thread while it has tasks, so a task that blocks holds up only its
- * own key. Adding a task to a key's queue takes no lock: a compare-and-set counts it in. A drained queue stays for its
- * key and is reused when the key gets work again; a sweeper retires queues idle for {@code idleTimeout}, so memory
- * follows the keys used lately, and a new key is refused while {@code maxKeys} queues exist, which costs a look at the
- * map only when a queue is made. Virtual threads are not reused: they are cheap to create and are not meant to be
- * pooled. Once shut down it makes no new queue and retires each one as it drains, so it has terminated when no queue is
- * left: the queues themselves say whether work remains.
+ * One cached entry per recently used key. A virtual thread runs the first task directly, then drains any
+ * tasks that arrived while the key was busy. The sweeper and producers compete for an idle entry by CAS.
+ * Only executors with a key limit serialize the creation of new entries.
  */
 final class KeyedRouteExecutor implements RouteExecutor {
     /** A long-busy key yields this often, since virtual threads are not time-sliced. */
@@ -55,27 +51,39 @@ final class KeyedRouteExecutor implements RouteExecutor {
      */
     private void add(long routeKey, Runnable task, int maxWaiting, int mostKeys) {
         Objects.requireNonNull(task, "task");
-        KeyQueue queue = queues.get(routeKey);
-        int pending = RETIRED;
-        while (pending == RETIRED) {
+        KeyQueue queue;
+        int pending;
+        do {
             if (shutdown) throw new GameRuntimeException(ROUTE_EXECUTOR_CLOSED, "the executor is shut down");
+            queue = queues.get(routeKey);
             if (queue == null) {
-                if (queues.size() >= mostKeys) throw new GameRuntimeException(ROUTE_EXECUTOR_OVERLOADED, "already " + mostKeys + " route keys");
-                queue = queues.computeIfAbsent(routeKey, key -> new KeyQueue());
-                // Termination may have seen an empty map before this queue was published.
-                if (shutdown && queue.pending.compareAndSet(0, RETIRED)) queues.remove(routeKey, queue);
+                queue = maxKeys == RouteExecutors.DEFAULT_MAX_KEYS
+                        ? queues.computeIfAbsent(routeKey, key -> new KeyQueue())
+                        : registerLimited(routeKey, mostKeys);
+                // Termination may have seen an empty map before this entry was published.
+                if (shutdown && queue.retire()) queues.remove(routeKey, queue);
             }
             pending = queue.countIn(routeKey, maxWaiting);
-            if (pending == RETIRED) {
-                queues.remove(routeKey, queue);
-                queue = null;
-            }
-        }
+            if (pending == RETIRED) queues.remove(routeKey, queue);
+        } while (pending == RETIRED);
         if (pending == 0) {
             queue.first = task;
             threads.newThread(queue).start();
         } else {
-            queue.tasks.offer(task);
+            queue.waiting().offer(task);
+        }
+    }
+
+    /** All new keys in a bounded executor share this check, even when handOn bypasses the limit. */
+    private KeyQueue registerLimited(Long key, int mostKeys) {
+        synchronized (queues) {
+            KeyQueue queue = queues.get(key);
+            if (queue != null) return queue;
+            if (queues.size() >= mostKeys)
+                throw new GameRuntimeException(ROUTE_EXECUTOR_OVERLOADED, "already " + mostKeys + " route keys");
+            queue = new KeyQueue();
+            queues.put(key, queue);
+            return queue;
         }
     }
 
@@ -89,16 +97,11 @@ final class KeyedRouteExecutor implements RouteExecutor {
                 return;
             }
             long now = System.nanoTime();
-            int retired = 0;
-            for (Map.Entry<Long, KeyQueue> entry : queues.entrySet()) {
-                KeyQueue queue = entry.getValue();
-                if (queue.isIdle() && now - queue.idleSince >= idleTimeoutNanos && queue.pending.compareAndSet(0, RETIRED)) {
-                    queues.remove(entry.getKey(), queue);
-                    retired++;
-                }
-            }
-            int count = retired;
-            if (count > 0) LOG.log(Level.DEBUG, () -> "Retired " + count + " idle route queues; " + queues.size() + " remain");
+            queues.forEach((key, queue) -> {
+                if (queue.isIdle() && now - queue.idleSince >= idleTimeoutNanos && queue.retire())
+                    queues.remove(key, queue);
+            });
+            LOG.log(Level.DEBUG, () -> "Idle route sweep finished; " + queues.mappingCount() + " keys remain");
         }
     }
 
@@ -121,20 +124,20 @@ final class KeyedRouteExecutor implements RouteExecutor {
     /** Retires every drained queue, a compare-and-set leaving alone any at work; whether none is left. */
     private boolean retireDrained() {
         queues.forEach((key, queue) -> {
-            if (queue.pending.compareAndSet(0, RETIRED)) queues.remove(key, queue);
+            if (queue.retire()) queues.remove(key, queue);
         });
         return queues.isEmpty();
     }
 
     @Override public long pending() {
         long pending = 0;
-        for (KeyQueue queue : queues.values()) pending += Math.max(0, queue.pending.get());
+        for (KeyQueue queue : queues.values()) pending += Math.max(0, queue.pending);
         return pending;
     }
 
     @Override public long maxPending() {
         long most = 0;
-        for (KeyQueue queue : queues.values()) most = Math.max(most, queue.pending.get());
+        for (KeyQueue queue : queues.values()) most = Math.max(most, queue.pending);
         return most;
     }
 
@@ -142,7 +145,7 @@ final class KeyedRouteExecutor implements RouteExecutor {
 
     @Override public String toString() {
         return "virtualThreads(maxPendingPerKey=" + maxPendingPerKey + ", idleTimeout=" + Duration.ofNanos(idleTimeoutNanos)
-                + ", maxKeys=" + maxKeys + ")";
+                + (maxKeys == RouteExecutors.DEFAULT_MAX_KEYS ? "" : ", maxKeys=" + maxKeys) + ")";
     }
 
     /** Queues in the map, busy or idle. */
@@ -151,13 +154,32 @@ final class KeyedRouteExecutor implements RouteExecutor {
     KeyQueue queue(long key) { return queues.get(key); }
 
     static final class KeyQueue implements Runnable {
+        private static final VarHandle PENDING, TASKS;
+        static {
+            try {
+                MethodHandles.Lookup lookup = MethodHandles.lookup();
+                PENDING = lookup.findVarHandle(KeyQueue.class, "pending", int.class);
+                TASKS = lookup.findVarHandle(KeyQueue.class, "tasks", Queue.class);
+            } catch (ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+
         /** Only the producer that changed pending from zero to one writes this. Thread.start publishes it. */
         private Runnable first;
-        final Queue<Runnable> tasks = new ConcurrentLinkedQueue<>();
+        volatile Queue<Runnable> tasks;
         /** Tasks counted in and not yet run to the end, the running one included; RETIRED once retired. */
-        final AtomicInteger pending = new AtomicInteger();
+        private volatile int pending;
         /** When the queue last went idle; written by its drain, read by the sweeper after the count. */
         volatile long idleSince = System.nanoTime();
+
+        /** Concurrent producers can be the first to queue a task on this key. */
+        private Queue<Runnable> waiting() {
+            Queue<Runnable> queue = tasks;
+            if (queue != null) return queue;
+            queue = new ConcurrentLinkedQueue<>();
+            return TASKS.compareAndSet(this, null, queue) ? queue : tasks;
+        }
 
         @Override public void run() {
             Runnable task = first;
@@ -169,10 +191,12 @@ final class KeyedRouteExecutor implements RouteExecutor {
                 } catch (Throwable failure) {
                     LOG.log(Level.ERROR, "Route task escaped the runtime", failure);
                 }
-                if (pending.get() == 1) idleSince = System.nanoTime();
-                if (pending.decrementAndGet() == 0) return;
+                if (pending == 1) idleSince = System.nanoTime();
+                if ((int) PENDING.getAndAdd(this, -1) == 1) return;
+                Thread.interrupted(); // The next task on this virtual thread starts with a clear interrupt status.
                 if (++ran % YIELD_EVERY == 0) Thread.yield();
-                while ((task = tasks.poll()) == null) Thread.onSpinWait(); // counted in, queued a moment later
+                Queue<Runnable> queue = waiting();
+                while ((task = queue.poll()) == null) Thread.onSpinWait(); // counted in, queued a moment later
             }
         }
 
@@ -183,15 +207,17 @@ final class KeyedRouteExecutor implements RouteExecutor {
         int countIn(long routeKey, int maxWaiting) {
             int count;
             do {
-                count = pending.get();
+                count = pending;
                 if (count == RETIRED) return RETIRED;
                 if (count > maxWaiting)
                     throw new GameRuntimeException(ROUTE_EXECUTOR_OVERLOADED, "route key " + routeKey + " already has " + maxWaiting + " tasks waiting");
-            } while (!pending.compareAndSet(count, count + 1));
+            } while (!PENDING.compareAndSet(this, count, count + 1));
             return count;
         }
 
         /** Idle: in the map with nothing counted in. */
-        boolean isIdle() { return pending.get() == 0; }
+        boolean isIdle() { return pending == 0; }
+
+        boolean retire() { return PENDING.compareAndSet(this, 0, RETIRED); }
     }
 }

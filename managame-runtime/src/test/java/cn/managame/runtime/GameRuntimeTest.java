@@ -81,6 +81,18 @@ class GameRuntimeTest {
     }
 
     @ParameterizedTest(name = "{0}") @MethodSource("executors")
+    void aTaskCannotInterruptTheNextTaskOnItsRoute(String name, Supplier<RouteExecutor> executor) throws Exception {
+        BlockingQueue<Boolean> interrupted = new LinkedBlockingQueue<>();
+        try (GameRuntime runtime = runtime(executor)) {
+            runtime.execute(GameContext.of(PLAYER, 7), context -> {
+                runtime.execute(GameContext.of(PLAYER, 7), next -> interrupted.add(Thread.currentThread().isInterrupted()));
+                Thread.currentThread().interrupt();
+            });
+            assertEquals(Boolean.FALSE, interrupted.poll(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @ParameterizedTest(name = "{0}") @MethodSource("executors")
     void otherRouteKeysAndDomainsAreNotBlocked(String name, Supplier<RouteExecutor> executor) throws Exception {
         CountDownLatch release = new CountDownLatch(1), otherKey = new CountDownLatch(1), otherDomain = new CountDownLatch(1);
         try (GameRuntime runtime = runtime(executor)) {

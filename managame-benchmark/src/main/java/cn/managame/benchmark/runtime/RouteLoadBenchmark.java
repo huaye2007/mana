@@ -9,6 +9,7 @@ import cn.managame.runtime.timer.GameTimer;
 import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
 import org.openjdk.jmh.annotations.Fork;
@@ -25,7 +26,7 @@ import org.openjdk.jmh.annotations.Threads;
 import org.openjdk.jmh.annotations.Warmup;
 import org.openjdk.jmh.infra.Blackhole;
 
-/** One producer waits for each burst to finish. Throughput counts tasks, latency counts whole round trips or bursts. */
+/** Each producer waits for its burst to finish. Throughput counts tasks, latency counts whole round trips or bursts. */
 @State(Scope.Benchmark)
 @BenchmarkMode(Mode.Throughput)
 @OutputTimeUnit(TimeUnit.SECONDS)
@@ -41,7 +42,7 @@ public class RouteLoadBenchmark {
     private final GameContext[] players = new GameContext[BATCH];
     private GameRuntime runtime;
     private GameTimer timer;
-    private long next;
+    private final AtomicLong next = new AtomicLong();
 
     @Setup public void start() {
         int threads = Runtime.getRuntime().availableProcessors();
@@ -88,11 +89,16 @@ public class RouteLoadBenchmark {
     /** One task per previously unseen route, including context creation and concurrent removal of idle queues. */
     @Benchmark @OperationsPerInvocation(BATCH)
     public void newKeys() throws InterruptedException {
+        long first = next.getAndAdd(BATCH);
         CountDownLatch done = new CountDownLatch(BATCH);
         GameTask<GameContext> task = context -> done.countDown();
-        for (int i = 0; i < BATCH; i++) runtime.execute(GameContext.of(PLAYER, next++), task);
+        for (int i = 0; i < BATCH; i++) runtime.execute(GameContext.of(PLAYER, first + i), task);
         finish(done);
     }
+
+    /** Four producers concurrently register distinct keys on the same domain. */
+    @Benchmark @Threads(4) @OperationsPerInvocation(BATCH)
+    public void concurrentNewKeys() throws InterruptedException { newKeys(); }
 
     /** One blocked task and one waiting fill the route before the handoffs arrive. */
     @Benchmark @OperationsPerInvocation(BATCH)

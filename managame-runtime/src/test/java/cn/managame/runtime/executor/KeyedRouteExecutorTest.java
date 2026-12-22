@@ -4,6 +4,8 @@ import static cn.managame.FrameworkErrorCodes.ROUTE_EXECUTOR_CLOSED;
 import static cn.managame.FrameworkErrorCodes.ROUTE_EXECUTOR_OVERLOADED;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -14,8 +16,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
@@ -33,6 +37,28 @@ class KeyedRouteExecutorTest {
         assertTrue(done.await(5, TimeUnit.SECONDS));
     }
 
+    @Test void concurrentNewKeysOnlyAllocateWaitingQueuesOnContention() throws Exception {
+        int producers = 8, keys = 1024;
+        KeyedRouteExecutor executor = (KeyedRouteExecutor) RouteExecutors.virtualThreads(1, Duration.ofMinutes(1));
+        CountDownLatch done = new CountDownLatch(producers * keys);
+        try (ExecutorService pool = Executors.newFixedThreadPool(producers)) {
+            List<Future<?>> submissions = new ArrayList<>();
+            for (int p = 0; p < producers; p++) {
+                int first = p * keys;
+                submissions.add(pool.submit(() -> {
+                    for (int i = 0; i < keys; i++) executor.execute(first + i, done::countDown);
+                }));
+            }
+            for (Future<?> submission : submissions) submission.get(5, TimeUnit.SECONDS);
+            assertTrue(done.await(5, TimeUnit.SECONDS));
+            assertEquals(producers * keys, executor.routes());
+            for (int i = 0; i < producers * keys; i++) assertNull(executor.queue(i).tasks);
+        } finally {
+            executor.shutdown();
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        }
+    }
+
     @Test void aNewKeyOverTheLimitIsRefusedUntilAnIdleQueueGoes() throws Exception {
         KeyedRouteExecutor executor = new KeyedRouteExecutor("test", 16, Duration.ofMillis(500), 2);
         try {
@@ -44,6 +70,56 @@ class KeyedRouteExecutorTest {
             runAndWait(executor, 1);
             eventually(() -> executor.routes() == 0, "idle queues go");
             runAndWait(executor, 3);
+        } finally {
+            executor.shutdown();
+        }
+    }
+
+    @Test void concurrentFirstSubmissionsAdmitOneKeyAndAllItsTasks() throws Exception {
+        int keys = 8, callers = 2 * keys;
+        try (ExecutorService pool = Executors.newFixedThreadPool(callers)) {
+            for (int round = 0; round < 50; round++) {
+                KeyedRouteExecutor executor = new KeyedRouteExecutor("test", callers, Duration.ofMinutes(1), 1);
+                CyclicBarrier start = new CyclicBarrier(callers);
+                List<Future<Boolean>> submissions = new ArrayList<>();
+                AtomicInteger ran = new AtomicInteger();
+                try {
+                    for (int i = 0; i < callers; i++) {
+                        int key = i % keys;
+                        submissions.add(pool.submit(() -> {
+                            start.await(5, TimeUnit.SECONDS);
+                            try {
+                                executor.execute(key, ran::incrementAndGet);
+                                return true;
+                            } catch (GameRuntimeException refused) {
+                                assertEquals(ROUTE_EXECUTOR_OVERLOADED, refused.errorCode());
+                                return false;
+                            }
+                        }));
+                    }
+                    int accepted = 0;
+                    for (Future<Boolean> submission : submissions) if (submission.get(5, TimeUnit.SECONDS)) accepted++;
+                    assertEquals(1, executor.routes());
+                    assertEquals(2, accepted, "both callers of the admitted key get in");
+                } finally {
+                    executor.shutdown();
+                    assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+                }
+                assertEquals(2, ran.get());
+            }
+        }
+    }
+
+    @Test void handOnCanStartANewRouteEvenWhenAllKeysAreTaken() throws Exception {
+        KeyedRouteExecutor executor = new KeyedRouteExecutor("test", 16, Duration.ofMinutes(1), 1);
+        CountDownLatch handedOn = new CountDownLatch(1);
+        try {
+            runAndWait(executor, 1);
+            executor.handOn(2, handedOn::countDown);
+            assertTrue(handedOn.await(5, TimeUnit.SECONDS));
+            runAndWait(executor, 2);
+            GameRuntimeException refused = assertThrows(GameRuntimeException.class, () -> executor.execute(3, () -> {}));
+            assertEquals(ROUTE_EXECUTOR_OVERLOADED, refused.errorCode());
         } finally {
             executor.shutdown();
         }
@@ -78,6 +154,7 @@ class KeyedRouteExecutorTest {
                         order.add(first);
                     });
                     executor.execute(7, () -> order.add(first + 1));
+                    assertNotNull(executor.queue(7).tasks);
                     executor.handOn(7, () -> order.add(first + 2));
                 } finally {
                     release.countDown();

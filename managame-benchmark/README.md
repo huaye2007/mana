@@ -29,12 +29,13 @@ For runtime, `executeAndCall` and `executeAndCallThen` each measure three tasks 
 caller. The former reuses a target context. The latter creates one with `call(domain, key, task).then(onResult)`.
 Both run with and without metrics.
 
-`RouteLoadBenchmark` uses one producer. `hotKey` and `snowflake` run the same CPU work in bursts of
+`RouteLoadBenchmark` uses one producer except for `concurrentNewKeys`. `hotKey` and `snowflake` run the same CPU work in bursts of
 1,024 tasks on one key or on distinct IDs from one generator in one tick. Compare both sizes of work
 (`Blackhole.consumeCPU` with 512 and 8,192 tokens). For very short tasks, waking more threads can cost more
 than the parallel work saves. `newKeys` creates fresh contexts and
-keys with a 50 ms idle timeout for virtual queues. `handOnFull` holds a route with one task waiting while submitting
-1,024 handoffs. All four report tasks per second. `roundTrip` measures a single task including the caller waking up,
+keys with a 50 ms idle timeout for virtual queues. `concurrentNewKeys` does the same with four producers submitting
+distinct keys to one domain. `handOnFull` holds a route with one task waiting while submitting
+1,024 handoffs. All five report tasks per second. `roundTrip` measures a single task including the caller waking up,
 and `timerBurst` measures the entire burst of 1,024 immediately due timers including the wheel tick. Both sample
 latency in microseconds. The metered variants of the throughput benchmarks enable counters on the intercepted
 runtime too. Older results for `ExecuteThroughputMeteredBenchmark.executeIntercepted` omitted those counters.
