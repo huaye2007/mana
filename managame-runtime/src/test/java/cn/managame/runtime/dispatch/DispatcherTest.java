@@ -110,6 +110,25 @@ class DispatcherTest {
                 : "fail:" + result.code() + (result.args().length == 0 ? "" : ":" + String.join(",", result.args()))));
     }
 
+    @Test void oneRegisteredHandlerKeepsConcurrentMessagesAndRepliesSeparate() throws Exception {
+        Dispatcher dispatcher = Dispatcher.builder(runtime).register(List.of(new Shop())).build();
+        int requests = 512;
+        CountDownLatch done = new CountDownLatch(requests);
+        Set<Integer> received = ConcurrentHashMap.newKeySet();
+        for (int i = 0; i < requests; i++) {
+            int item = i;
+            long player = 1000L + i % 8;
+            dispatcher.dispatch(GameContext.of(PLAYER, player, ROLE, player), new Buy(item), result -> {
+                if (("bought " + item + " by " + player + " on " + PLAYER + ":" + player).equals(result.data()))
+                    received.add(item);
+                done.countDown();
+            });
+        }
+        assertTrue(done.await(5, TimeUnit.SECONDS));
+        assertEquals(requests, received.size());
+        assertTrue(errors.isEmpty(), errors.toString());
+    }
+
     private String answer() throws InterruptedException { return answers.poll(5, TimeUnit.SECONDS); }
 
     @AfterEach void stop() { runtime.close(); }

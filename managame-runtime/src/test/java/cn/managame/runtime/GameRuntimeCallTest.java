@@ -132,6 +132,24 @@ class GameRuntimeCallTest {
         assertTrue(errors.isEmpty(), errors.toString());
     }
 
+    @Test void overlappingCallsKeepTheirOwnKeyResultAndCaller() {
+        start(RouteExecutors.striped(2), List.of());
+        for (long key : List.of(Long.MAX_VALUE, -9L, 0L)) {
+            GameContext caller = GameContext.of(PLAYER, key + 1);
+            runtime.execute(caller, context -> runtime.call(PLAYER, key, id -> {
+                assertEquals(key, id);
+                assertEquals(key, Context.current().routeKey());
+                return id == 0 ? null : Long.toString(id);
+            }).then(result -> {
+                assertSame(caller, Context.current());
+                ran.add(key + "=" + result);
+            }));
+        }
+        runtime.close();
+        assertEquals(List.of("-9=-9", "0=null", Long.MAX_VALUE + "=" + Long.MAX_VALUE), ran.stream().sorted().toList());
+        assertTrue(errors.isEmpty(), errors.toString());
+    }
+
     @Test void evenOnTheSameRouteBothTasksJoinTheQueueInOrder() {
         start(RouteExecutors.striped(1), List.of());
         runtime.execute(ME, context -> {

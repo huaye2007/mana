@@ -116,7 +116,8 @@ message's route key.
 **Executors** (`RouteExecutors`; a new instance per domain):
 
 - `virtualThreads()`: one queue per route key, drained by a virtual thread, so a blocking task holds up only its
-  own key. A task joins its key's queue without a lock. A drained queue stays for its key, so a busy key does not
+  own key. On an idle key the new virtual thread takes the first task directly. Subsequent tasks join the queue
+  without a lock while the key is busy. A drained queue stays for its key, so a busy key does not
   create and drop a queue for every task, and a sweeper drops queues idle longer than the idle timeout, so memory
   follows the keys used lately: `virtualThreads(maxPendingPerKey, idleTimeout, maxKeys)`, by default 4096 tasks waiting
   per key besides the running one, 60 seconds idle and 1 048 576 keys. A key over its limit, or a new key while

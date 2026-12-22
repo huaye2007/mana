@@ -64,6 +64,32 @@ class KeyedRouteExecutorTest {
         }
     }
 
+    @Test void eachIdleStartRunsBeforeItsQueuedFollowers() throws Exception {
+        KeyedRouteExecutor executor = new KeyedRouteExecutor("test", 2, Duration.ofMinutes(1), 1);
+        List<Integer> order = new ArrayList<>();
+        try {
+            assertThrows(NullPointerException.class, () -> executor.execute(7, null));
+            assertEquals(0, executor.routes());
+            for (int first : List.of(1, 4)) {
+                CountDownLatch release = new CountDownLatch(1);
+                try {
+                    executor.execute(7, () -> {
+                        await(release);
+                        order.add(first);
+                    });
+                    executor.execute(7, () -> order.add(first + 1));
+                    executor.handOn(7, () -> order.add(first + 2));
+                } finally {
+                    release.countDown();
+                }
+                eventually(executor.queue(7)::isIdle, "the burst drained");
+            }
+            assertEquals(List.of(1, 2, 3, 4, 5, 6), order);
+        } finally {
+            executor.shutdown();
+        }
+    }
+
     @Test void queuesIdlePastTheTimeoutAreDroppedAndKeysGetNewOnes() throws Exception {
         KeyedRouteExecutor executor = new KeyedRouteExecutor("test", 16, Duration.ofMillis(100), RouteExecutors.DEFAULT_MAX_KEYS);
         try {

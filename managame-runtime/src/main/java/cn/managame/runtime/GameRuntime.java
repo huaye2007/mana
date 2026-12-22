@@ -175,8 +175,9 @@ public final class GameRuntime implements AutoCloseable {
             LongFunction<R> task = this.task;
             if (task == null) throw new IllegalStateException("Call already submitted");
             this.task = null;
-            long key = target.routeKey();
-            submitCall(back, target, () -> task.apply(key), onResult);
+            execute(target, new Call<R>(back, onResult) {
+                @Override R invoke(Context context) { return task.apply(context.routeKey()); }
+            });
         }
     }
 
@@ -200,25 +201,36 @@ public final class GameRuntime implements AutoCloseable {
     public <R> void call(Context target, Callable<R> task, Consumer<? super R> onResult) {
         Objects.requireNonNull(task, "task");
         Objects.requireNonNull(onResult, "onResult");
-        Context back = Context.current();
-        submitCall(back, target, task, onResult);
+        execute(target, new Call<R>(Context.current(), onResult) {
+            @Override R invoke(Context context) throws Exception { return task.call(); }
+        });
     }
 
-    private <R> void submitCall(Context back, Context target, Callable<R> task, Consumer<? super R> onResult) {
-        execute(target, new GameTask<Context>() {
-            @Override public void run(Context context) throws Exception {
-                R result;
-                try {
-                    result = task.call();
-                } catch (Throwable cause) {
-                    failRequest(back);
-                    throw cause;
-                }
-                execute(back, _ -> onResult.accept(result));
-            }
+    /** Both forms are the target task itself, with no adapter capturing the route key. */
+    private abstract class Call<R> implements GameTask<Context> {
+        private final Context back;
+        private final Consumer<? super R> onResult;
 
-            @Override public void refused(Context context) { failRequest(back); }
-        });
+        Call(Context back, Consumer<? super R> onResult) {
+            this.back = back;
+            this.onResult = onResult;
+        }
+
+        abstract R invoke(Context context) throws Exception;
+
+        @Override public void run(Context context) throws Exception {
+            R result;
+            try {
+                result = invoke(context);
+            } catch (Throwable cause) {
+                failRequest(back);
+                throw cause;
+            }
+            Consumer<? super R> callback = onResult;
+            execute(back, _ -> callback.accept(result));
+        }
+
+        @Override public void refused(Context context) { failRequest(back); }
     }
 
     /**

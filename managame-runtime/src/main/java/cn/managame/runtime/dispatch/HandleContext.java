@@ -26,21 +26,27 @@ public final class HandleContext implements RequestContext {
         }
     }
 
-    private final Route route;
+    private final int domain;
+    private final long routeKey;
+    private final byte businessType;
+    private final long businessId;
     /** Not volatile, so that making a context for each message costs no barrier; see {@link cn.managame.runtime.Context#put}. */
     private Metadata metadata;
     private Consumer<HandleResult> onAnswer;
 
     HandleContext(Route route, Metadata metadata, Consumer<HandleResult> onAnswer) {
-        this.route = route;
+        domain = route.domain();
+        routeKey = route.routeKey();
+        businessType = route.businessType();
+        businessId = route.businessId();
         this.metadata = metadata;
         this.onAnswer = onAnswer;
     }
 
-    @Override public int domain() { return route.domain(); }
-    @Override public long routeKey() { return route.routeKey(); }
-    @Override public byte businessType() { return route.businessType(); }
-    @Override public long businessId() { return route.businessId(); }
+    @Override public int domain() { return domain; }
+    @Override public long routeKey() { return routeKey; }
+    @Override public byte businessType() { return businessType; }
+    @Override public long businessId() { return businessId; }
     @Override public Metadata metadata() { return metadata; }
 
     /** In this message's context only: the source it was dispatched with keeps its metadata. */

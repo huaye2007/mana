@@ -10,6 +10,7 @@
 | `cn.managame.benchmark.network` | `EchoThroughputBenchmark`、`EchoLatencyBenchmark`，以及对应的 `…ProcessBenchmark` | 在回环地址上回显带长度前缀的消息：多个消息在途时的每秒吞吐，以及单条消息的往返时间 |
 | `cn.managame.benchmark.runtime` | `ExecuteThroughputBenchmark`、`DispatchThroughputBenchmark`、`RouteLoadBenchmark` | 带和不带拦截器或指标的任务与请求吞吐，跨路由调用、续接、热键、新键、雪花 ID、满队列交接，以及任务和定时器延迟 |
 | `cn.managame.benchmark.runtime` | `StripedPurchaseBenchmark` | 通过 Dispatcher 在 4 个固定工作线程上执行内存购买逻辑，对比开启和关闭指标时的吞吐量 |
+| `cn.managame.benchmark.runtime` | `PurchaseTcpBenchmark`、`PurchaseTcpProcessBenchmark` | 4 条本机回环 TCP 连接上的购买吞吐量和往返延迟，服务端与客户端同进程或分进程运行 |
 | `cn.managame.benchmark.rpc` | `CallThroughputBenchmark`、`CallLatencyBenchmark`、`NotifyThroughputBenchmark`，以及对应的 `…ProcessBenchmark` | 多个请求在途时每秒应答的调用数和处理的通知数，以及单个调用的往返时间 |
 | `cn.managame.benchmark.rpc` | `CallPressureBenchmark` | 比较连续键和低 10 位固定的键在四条连接上的吞吐，以及已有 0、3072、4095 个调用等待时 64 字节请求的往返延迟 |
 | `cn.managame.benchmark.ai` | `ToolInvokeBenchmark`、`SseParserBenchmark`、`AiHttpBenchmark`、`AiHttpProcessBenchmark` | 直接调用 `McpTools` 的开销（无参、显式参数、DTO record、带拦截器、带指标；ns/op）、W3C SSE 增量解析开销，以及回环 HTTP 下 `AiClient.call`、`AiClient.stream` 与 `McpHttpHandler`（`tools/call`）在单进程和双进程下的每秒吞吐 |
@@ -30,6 +31,11 @@ runtime 的 Metered 基准测量任务执行期间更新指标的开销。`Count
 
 `StripedPurchaseBenchmark` 用 4 个发送线程向同一批 1,024 名玩家分发请求，每个发送线程独立限制最多 1,024 个未应答请求。
 处理器检查余额、扣款、增加物品并返回持有数量。每轮结束时等全部应答返回，检查应答、余额和物品总数。测试不包含网络和数据库 I/O。
+
+`PurchaseTcpBenchmark` 通过 TCP 执行同一套购买逻辑，每条连接负责互不重叠的 256 名玩家。
+`purchase` 允许每条连接最多有 256 个未应答请求。`roundTrip` 每次等应答到达再发下一条，以微秒采样往返时间。
+客户端核对成功码、每名玩家的应答顺序和物品持有数量。`PurchaseTcpProcessBenchmark` 将服务端放在独立进程，分开统计两端的 CPU 和内存分配。
+两项都包含组帧、分发和应答送达，不访问数据库。
 
 AI 的 HTTP 基准包含 128 KiB 的 JSON 响应和同等大小的强类型 SSE 事件。单进程和双进程测试都覆盖虚拟线程解码。
 

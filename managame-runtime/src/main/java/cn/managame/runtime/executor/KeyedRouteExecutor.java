@@ -4,9 +4,10 @@ import static cn.managame.FrameworkErrorCodes.ROUTE_EXECUTOR_CLOSED;
 import static cn.managame.FrameworkErrorCodes.ROUTE_EXECUTOR_OVERLOADED;
 
 import cn.managame.runtime.GameRuntimeException;
-import java.time.Duration;
 import java.lang.System.Logger.Level;
+import java.time.Duration;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -49,10 +50,11 @@ final class KeyedRouteExecutor implements RouteExecutor {
     @Override public void handOn(long routeKey, Runnable task) { add(routeKey, task, Integer.MAX_VALUE, Integer.MAX_VALUE); }
 
     /**
-     * Counts the task into its key's queue, a queue the sweeper retired meanwhile being replaced by a new one, then
-     * queues it. Whoever finds the queue empty starts its drain.
+     * The producer that takes an idle key starts its thread with the first task. Only tasks that arrive
+     * while the key is busy need a queue node. A key retired by the sweeper gets a new queue.
      */
     private void add(long routeKey, Runnable task, int maxWaiting, int mostKeys) {
+        Objects.requireNonNull(task, "task");
         KeyQueue queue = queues.get(routeKey);
         int pending = RETIRED;
         while (pending == RETIRED) {
@@ -69,27 +71,12 @@ final class KeyedRouteExecutor implements RouteExecutor {
                 queue = null;
             }
         }
-        queue.tasks.offer(task);
         if (pending == 0) {
-            KeyQueue started = queue;
-            threads.newThread(() -> drain(started)).start();
+            queue.first = task;
+            threads.newThread(queue).start();
+        } else {
+            queue.tasks.offer(task);
         }
-    }
-
-    /** Runs the queue's tasks until its count falls to zero; a task counted in after that starts a drain of its own. */
-    private void drain(KeyQueue queue) {
-        int ran = 0;
-        do {
-            Runnable task;
-            while ((task = queue.tasks.poll()) == null) Thread.onSpinWait();   // counted in, queued a moment later
-            try {
-                task.run();
-            } catch (Throwable failure) {
-                LOG.log(Level.ERROR, "Route task escaped the runtime", failure);
-            }
-            if (++ran % YIELD_EVERY == 0) Thread.yield();
-            if (queue.pending.get() == 1) queue.idleSince = System.nanoTime();   // going idle unless a task arrives
-        } while (queue.pending.decrementAndGet() > 0);
     }
 
     /** Retires every queue idle for the timeout, once per timeout; a compare-and-set leaves alone any that just got work. */
@@ -163,12 +150,31 @@ final class KeyedRouteExecutor implements RouteExecutor {
 
     KeyQueue queue(long key) { return queues.get(key); }
 
-    static final class KeyQueue {
+    static final class KeyQueue implements Runnable {
+        /** Only the producer that changed pending from zero to one writes this. Thread.start publishes it. */
+        private Runnable first;
         final Queue<Runnable> tasks = new ConcurrentLinkedQueue<>();
         /** Tasks counted in and not yet run to the end, the running one included; RETIRED once retired. */
         final AtomicInteger pending = new AtomicInteger();
         /** When the queue last went idle; written by its drain, read by the sweeper after the count. */
         volatile long idleSince = System.nanoTime();
+
+        @Override public void run() {
+            Runnable task = first;
+            first = null;
+            int ran = 0;
+            for (;;) {
+                try {
+                    task.run();
+                } catch (Throwable failure) {
+                    LOG.log(Level.ERROR, "Route task escaped the runtime", failure);
+                }
+                if (pending.get() == 1) idleSince = System.nanoTime();
+                if (pending.decrementAndGet() == 0) return;
+                if (++ran % YIELD_EVERY == 0) Thread.yield();
+                while ((task = tasks.poll()) == null) Thread.onSpinWait(); // counted in, queued a moment later
+            }
+        }
 
         /**
          * Counts one more task in and returns the count before it, or RETIRED, counting nothing, for a retired queue.

@@ -12,6 +12,7 @@ depends on it, and its benchmarks of one component never join it with another.
 | `cn.managame.benchmark.network` | `EchoThroughputBenchmark`, `EchoLatencyBenchmark`, and the same as `…ProcessBenchmark` | Length-framed messages echoed over loopback: per second with many in flight, and the round trip of one |
 | `cn.managame.benchmark.runtime` | `ExecuteThroughputBenchmark`, `DispatchThroughputBenchmark`, `RouteLoadBenchmark` | Task and request throughput with and without interceptors or metrics, cross-route calls, continuations, bursts on hot and new keys, Snowflake IDs, handoffs to a full route, task and timer latency |
 | `cn.managame.benchmark.runtime` | `StripedPurchaseBenchmark` | In-memory purchases through the Dispatcher on four fixed workers, with metrics off and on |
+| `cn.managame.benchmark.runtime` | `PurchaseTcpBenchmark`, `PurchaseTcpProcessBenchmark` | Purchase throughput and round-trip latency over four loopback TCP connections, with the server in the same JVM or its own |
 | `cn.managame.benchmark.rpc` | `CallThroughputBenchmark`, `CallLatencyBenchmark`, `NotifyThroughputBenchmark`, and the same as `…ProcessBenchmark` | Calls answered and notifies handled per second with many in flight, and the round trip of one call |
 | `cn.managame.benchmark.rpc` | `CallPressureBenchmark` | Four-connection throughput with sequential keys or ten fixed low bits, and a 64-byte round trip with 0, 3072 or 4095 calls already waiting |
 | `cn.managame.benchmark.ai` | `ToolInvokeBenchmark`, `SseParserBenchmark`, `AiHttpBenchmark`, `AiHttpProcessBenchmark` | Direct `McpTools` invocation cost (no-arg, params, record DTO, intercepted, metered; ns/op), incremental W3C SSE event parsing, and loopback HTTP throughput of `AiClient.call`, `AiClient.stream` and `McpHttpHandler` (`tools/call`), both in one JVM and across two processes |
@@ -46,6 +47,12 @@ domain counter when each task finishes.
 All four dispatch to the same 1,024 players. Each handler checks the balance, deducts coins, adds an item
 and replies with the quantity owned. Each iteration drains outstanding replies and checks the replies,
 balances and total items against the submitted requests. The measurement excludes network and database I/O.
+
+`PurchaseTcpBenchmark` runs the same shop over TCP. Each connection serves 256 distinct players.
+`purchase` allows up to 256 outstanding requests per connection. `roundTrip` waits for each reply and
+samples the time in microseconds. The client checks success, per-player reply order and the quantity of
+each item. `PurchaseTcpProcessBenchmark` separates the server's CPU and allocation from the client's.
+Both include framing, dispatch and reply delivery. Neither writes to a database.
 
 The AI HTTP benchmarks include a 128 KiB JSON reply and a typed SSE event of the same size.
 Both exercise decoding on a virtual thread in the single-process and two-process runs.
