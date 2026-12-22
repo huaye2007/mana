@@ -1,6 +1,7 @@
 package cn.managame.runtime.executor;
 
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 /**
  * Runs the tasks of one domain: tasks with the same route key one at a time in submission order, different
@@ -46,6 +47,13 @@ public interface RouteExecutor {
      */
     default long maxPending() { return 0; }
 
-    /** Route keys it keeps state for, read when metrics are collected; 0 from an executor that keeps none. */
+    /**
+     * A reader for the total number of tasks this executor has finished, including tasks handed on, or null if
+     * it does not keep that total. The runtime binds the reader once and the metrics backend calls it at collection
+     * time. It must be thread-safe and monotonic. With no reader the runtime counts each execution itself.
+     */
+    default LongSupplier completedTasks() { return null; }
+
+    /** Route keys this executor keeps state for. An executor that keeps none returns zero. */
     default long routes() { return 0; }
 }

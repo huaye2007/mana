@@ -61,7 +61,7 @@ public final class TimerGroup {
                 if (Context.hasCurrent()) timers.remove(key);
                 task.refused(fired);
             }
-        }, task));
+        }));
     }
 
     /**
@@ -75,7 +75,7 @@ public final class TimerGroup {
     /** Runs {@code task} every {@code period} with {@code context}, as {@code key}'s timer in place of the one it had. */
     public <C extends Context> Scheduled every(C context, Object key, Duration period, GameTask<? super C> task) {
         check(context, key);
-        return replace(key, timer.every(context, period, task, task));
+        return replace(key, timer.every(context, period, task));
     }
 
     /**
@@ -89,7 +89,7 @@ public final class TimerGroup {
     /** Runs {@code task} with {@code context} whenever {@code expression} matches, as {@code key}'s timer in place of the one it had. */
     public <C extends Context> Scheduled cron(C context, Object key, String expression, GameTask<? super C> task) {
         check(context, key);
-        return replace(key, timer.cron(context, expression, task, task));
+        return replace(key, timer.cron(context, expression, task));
     }
 
     /** Cancels {@code key}'s timer; false when it has none, or that one is done. */

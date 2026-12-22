@@ -87,7 +87,7 @@ public final class Dispatcher {
             reject(message, onAnswer, INVALID_ROUTE_KEY, String.valueOf(e));
             return;
         }
-        HandleContext context = new HandleContext(route, source.metadata(), onAnswer, handler.kind());
+        HandleContext context = new HandleContext(route, source.metadata(), onAnswer);
         try {
             runtime.execute(context, task -> {
                 if (interceptors.length == 0) handle(handler, task, message);
@@ -173,7 +173,6 @@ public final class Dispatcher {
                     if (returned != HandleResult.class && returned != void.class)
                         throw new IllegalArgumentException(handler + " must return HandleResult, or void to answer through its HandleContext");
                     handler.requireContext(HandleContext.class);
-                    runtime.checkDomain(handler.domain());
                     AnnotatedMethod existing = handlers.putIfAbsent(handler.messageType(), handler);
                     if (existing != null)
                         throw new IllegalArgumentException(handler.messageType().getName() + " is handled by both " + existing + " and " + handler);

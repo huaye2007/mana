@@ -106,7 +106,7 @@ public final class HttpRoutes implements HttpHandler {
             exchange.respond(HttpResponseStatus.INTERNAL_SERVER_ERROR);
             return;
         }
-        HttpRequestContext context = new HttpRequestContext(route, NO_SOURCE.metadata(), exchange, codec, endpoint.method().kind());
+        HttpRequestContext context = new HttpRequestContext(route, NO_SOURCE.metadata(), exchange, codec);
         request.retain(); // the exchange releases its reference when this returns; the task keeps its own
         try {
             runtime.execute(context, new EndpointTask(endpoint.method(), argument, request));
@@ -157,7 +157,6 @@ public final class HttpRoutes implements HttpHandler {
             for (Object target : targets) {
                 for (AnnotatedMethod method : AnnotatedMethod.scan(runtime, target, HttpMethod.class, HttpMethod::routeKey)) {
                     method.requireContext(HttpRequestContext.class);
-                    runtime.checkDomain(method.domain());
                     HttpMethod mapping = method.method().getAnnotation(HttpMethod.class);
                     String path = mapping.value(), verb = mapping.method().toUpperCase(Locale.ROOT);
                     if (!path.startsWith("/")) throw new IllegalArgumentException(method + ": path must start with /");

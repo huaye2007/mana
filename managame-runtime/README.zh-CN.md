@@ -92,9 +92,10 @@ runtime 把这次调用分成两个 `GameTask`。
 
 - `virtualThreads()`：每个路由键一个队列，由虚拟线程消费，阻塞的任务只会卡住自己的键。任务加入键的队列不加锁。处理完的队列会留给它的键，繁忙的键不会每个任务都新建、丢弃一次队列；空闲超过空闲时间的队列由清理线程回收，内存只跟最近用到的键相关：`virtualThreads(maxPendingPerKey, idleTimeout, maxKeys)`，默认每个键除正在执行的任务外最多 4096 个等待任务、空闲 60 秒、最多 1 048 576 个键。键超过上限，或者已有 `maxKeys` 个队列（包括空闲的）时来了新键，都以 `ROUTE_EXECUTOR_OVERLOADED` 拒绝。键数上限用来约束按客户端发来的值路由的 domain 能占用多少内存，比如鉴权之前按账号路由的登录。
 - `striped(threads)` 用乘法散列将每个键固定到一个平台线程，低位相同的一批 ID（例如同服在同一毫秒内生成的 ID）也能分散到多个线程。线程编号属于内部实现，版本升级后可能变化。一个阻塞任务会卡住同一线程上的所有键。`striped(threads, maxPendingPerThread)` 默认每线程最多等待 65 536 个任务。
-- 也可以自己实现 `RouteExecutor`：`execute`，加上 `shutdown` 和 `awaitTermination`，用它自己的状态把活做完；如果它会因过载拒绝任务，还要实现 `handOn`，让任务能越过限制把工作交下去；能提供的话再实现 `pending`（关闭时要等它归零）、`maxPending` 和 `routes`，用于[指标](#指标)。
+  每个线程只有一个先进先出队列，`handOn` 可以越过等待上限，仍然按提交顺序排队。提交方在每段 1 024 个槽位的数组中预留位置。工作线程每次最多连续执行 64 个就绪任务，有任务就执行，无需等满一批。空闲时短暂自旋，随后挂起。
+- 也可以自己实现 `RouteExecutor`：`execute`，加上 `shutdown` 和 `awaitTermination`，用它自己的状态把活做完；如果它会因过载拒绝任务，还要实现 `handOn`，让任务能越过限制把工作交下去；能提供的话再实现 `pending`（关闭时要等它归零）和 `maxPending`，用于[积压指标](#指标)。
 
-可能阻塞在数据库调用上的任务适合虚拟线程。短小的纯计算任务可以用真实的键分布测一下 striped。两种执行器都会串行处理同一个键。等待上限要考虑域能容忍的延迟，例如前方有 100 个任务，每个执行 1 ms，排队就要 100 ms。用突发流量检查 `tasks.wait_bucket`、`routes.max_pending` 和 `tasks.refused`，还要考虑可以越过上限的接续任务。
+可能阻塞在数据库调用上的任务适合虚拟线程。短小的纯计算任务可以用真实的键分布测一下 striped。两种执行器都会串行处理同一个键。等待上限要考虑域能容忍的延迟，例如前方有 100 个任务，每个执行 1 ms，排队就要 100 ms。用突发流量检查 `tasks.pending`、`routes.max_pending` 和 `tasks.refused`，还要考虑可以越过上限的接续任务。
 
 **路由键**：每个 domain 的 resolver 为这个 domain 收到的所有消息统一给出路由键：
 
@@ -498,42 +499,33 @@ GameTime.resetClock();                           // 回到系统时钟，保留�
 
 ## 指标
 
-`GameRuntime.builder().metrics(metrics)` 通过 common 的 `Metrics` 上报，默认 `Metrics.noop()`，此时不读时钟，任务的开销和没有指标时一样。接了后端时，每个任务读三次时钟，并累加几个计数器。业务代码不用改。按 domain 上报，带 `domain` 标签：
+`GameRuntime.builder().metrics(metrics)` 通过 common 的 `Metrics` 上报，默认使用 `Metrics.noop()`。
+每个执行域在启动时注册以下六项指标，统一只带 `domain` 标签。指标统计不读时钟。
 
-| 指标 | 类型 | 回答的问题 |
+固定线程执行器（striped）在任务完成后推进队列的读取位置。采集时汇总各工作线程的读取位置，正常任务执行期间无需额外更新指标。
+虚拟线程每完成一个任务只累加一次。自定义执行器已有完成数时，可以通过 `completedTasks()` 返回
+`LongSupplier` 供采集时读取。默认返回 `null`，由 runtime 逐次计数。
+
+| 指标 | 类型 | 含义 |
 | --- | --- | --- |
-| `managame.runtime.timer.skipped` | counter | 按域统计因上次触发未完成而跳过的次数。提交被拒绝仍计入 `tasks.refused`。 |
-| `managame.runtime.tasks.refused` | counter | 扛不住了吗？没有被接受的任务，带 `code` 标签：`RUNTIME_CLOSED`、`ROUTE_EXECUTOR_OVERLOADED` 或 `ROUTE_EXECUTOR_CLOSED` |
-| `managame.runtime.tasks.failed` | counter | 有 bug 吗？抛异常的任务 |
-| `managame.runtime.tasks.pending` | gauge | 积压多少？已接受、尚未结束的任务 |
-| `managame.runtime.tasks.wait_bucket` | counter | 路由跟得上吗？在路由上排队不超过 `le` 毫秒的任务数，带 `le` 标签：`0.5`、`1`、`5`、`10`、`50`、`100`、`500` 或 `+Inf`（计入全部） |
-| `managame.runtime.tasks.wait_nanos` | counter | 这些任务的总排队时间；两次读数的差除以 `le="+Inf"` 的差，就是这段时间的平均值 |
-| `managame.runtime.routes.max_pending` | gauge | 有路由卡住吗？单个路由键上最多的任务数，striped 的 domain 是单个线程上的 |
-| `managame.runtime.routes.active` | gauge | 离 `maxKeys` 还有多远？有队列的路由键；striped 的 domain 不保存键的状态，始终为 0 |
+| `managame.runtime.tasks.executed` | counter | 在域内执行结束的任务数，包括抛异常或被拦截器中止的任务 |
+| `managame.runtime.tasks.failed` | counter | 任务或拦截器抛出异常的次数。业务返回失败码不计入 |
+| `managame.runtime.tasks.refused` | counter | 提交时因过载或关闭而被拒绝的任务数。这些任务不计入执行次数 |
+| `managame.runtime.timer.skipped` | counter | 上次触发尚未完成而跳过的定时器触发次数 |
+| `managame.runtime.tasks.pending` | gauge | 整个域内执行中和排队中的任务总数 |
+| `managame.runtime.routes.max_pending` | gauge | 单个路由键的最大积压。使用 striped 时取各线程积压的最大值 |
 
-按执行的内容上报，带 `handler` 标签：
+一次请求可以产生多个任务。例如玩家请求访问公会域，再回到玩家域处理结果，玩家域计两次执行，公会域计一次。
+采集时才读取执行器的积压，`close()` 会移除两个 gauge 和绑定到执行器的完成数计数器。要区分过载和关闭，可以看拒绝时返回的错误码。
 
-| 指标 | 类型 | 回答的问题 |
-| --- | --- | --- |
-| `managame.runtime.handler.calls` | counter | 执行得多频繁？ |
-| `managame.runtime.handler.run_nanos` | counter | 时间花在哪？按它排序就是最耗时的处理器 |
-| `managame.runtime.handler.failed` | counter | 抛异常的任务 |
-| `managame.runtime.handler.business_failed` | counter | 以业务自己的失败应答的请求，比如 `HandleResult.fail(GOLD_SHORT)` |
+### 慢任务日志
 
-`handler` 标签的取值：
-
-- 处理器、事件订阅者、HTTP 接口或 `@Cron` 方法：类名加方法名，`com.game.ShopHandle#buy`；
-- 用请求的 context 继续执行的工作，经它的 continuation 或 `execute`：这个请求的处理器，所以继续一次的请求算两个任务；
-- 手写的任务，也就是交给 `execute` 或定时器的 lambda、方法引用或匿名类：写它的那个类，`com.game.TradeHandle`；
-- 写成具名类的任务：这个类本身，`com.game.TradeHandle$Settle`，用于需要单独统计的任务。
-
-一个处理器或一个类不管执行多少次都只有一条序列，所以名字不会让序列数增长，任务也不用构造名字或标签。任务是谁的只写进日志，不做标签：`GameRuntime.builder().slowTask(Duration.ofMillis(100))` 会为每个执行这么久的任务写一行日志，不接后端时也有效：
+只有显式设置 `GameRuntime.builder().slowTask(Duration.ofMillis(100))` 才会在提交、开始和结束时读时钟。
+执行时间达到阈值时，日志会带上路由、业务标识、排队时间和执行时间。无需配置指标后端。
 
 ```
-WARNING Slow task; handler=com.game.GuildHandle#donate, domain=3, routeKey=88, businessType=1, businessId=10001, wait=12ms, run=340ms
+WARNING Slow task; domain=3, routeKey=88, businessType=1, businessId=10001, wait=12ms, run=340ms
 ```
-
-gauge 在采集时才读取执行器自己的状态，`close()` 时移除。路由卡住后只要还有任务进来，就会体现在 `routes.max_pending` 上；没有新任务进来时看不出来。
 
 ## 构建与测试
 

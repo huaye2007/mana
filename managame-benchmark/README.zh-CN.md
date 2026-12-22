@@ -9,6 +9,7 @@
 | `cn.managame.benchmark.common` | `MetadataBenchmark`、`IdGeneratorBenchmark`、`MetricsBenchmark` | 构建 metadata、读取一个值、包装收到的字节、再设置一个值；生成 id；用 no-op 指标计数，与什么都不做对比；经 `Metrics` 用 LongAdder 计数，与直接用 LongAdder 对比，单线程和四线程（ns/op） |
 | `cn.managame.benchmark.network` | `EchoThroughputBenchmark`、`EchoLatencyBenchmark`，以及对应的 `…ProcessBenchmark` | 在回环地址上回显带长度前缀的消息：多个消息在途时的每秒吞吐，以及单条消息的往返时间 |
 | `cn.managame.benchmark.runtime` | `ExecuteThroughputBenchmark`、`DispatchThroughputBenchmark`、`RouteLoadBenchmark` | 带和不带拦截器或指标的任务与请求吞吐，跨路由调用、续接、热键、新键、雪花 ID、满队列交接，以及任务和定时器延迟 |
+| `cn.managame.benchmark.runtime` | `StripedPurchaseBenchmark` | 通过 Dispatcher 在 4 个固定工作线程上执行内存购买逻辑，对比开启和关闭指标时的吞吐量 |
 | `cn.managame.benchmark.rpc` | `CallThroughputBenchmark`、`CallLatencyBenchmark`、`NotifyThroughputBenchmark`，以及对应的 `…ProcessBenchmark` | 多个请求在途时每秒应答的调用数和处理的通知数，以及单个调用的往返时间 |
 | `cn.managame.benchmark.rpc` | `CallPressureBenchmark` | 比较连续键和低 10 位固定的键在四条连接上的吞吐，以及已有 0、3072、4095 个调用等待时 64 字节请求的往返延迟 |
 | `cn.managame.benchmark.ai` | `ToolInvokeBenchmark`、`SseParserBenchmark`、`AiHttpBenchmark`、`AiHttpProcessBenchmark` | 直接调用 `McpTools` 的开销（无参、显式参数、DTO record、带拦截器、带指标；ns/op）、W3C SSE 增量解析开销，以及回环 HTTP 下 `AiClient.call`、`AiClient.stream` 与 `McpHttpHandler`（`tools/call`）在单进程和双进程下的每秒吞吐 |
@@ -24,6 +25,11 @@ network 回显基准给传输层施加的负载和 rpc 基准相同，所以两�
 `RouteLoadBenchmark` 用一个提交线程。`hotKey` 和 `snowflake` 每批执行 1,024 个相同计算量的任务，分别发往一个热键和同一生成器在同一时刻生成的不同 ID。两者各测两档计算量（`Blackhole.consumeCPU` 的参数为 512 和 8,192）。任务极短时，唤醒更多线程的开销可能超过并行执行带来的收益。
 
 `newKeys` 每次都创建新上下文、使用新键，虚拟线程队列的空闲超时为 50 ms。`handOnFull` 卡住正在执行的任务，让一个等待任务占满队列，再交接 1,024 个任务。这四项统计每秒任务数。`roundTrip` 测单个任务从提交到唤醒调用方的时间，`timerBurst` 测 1,024 个立即到期的定时器整批执行完成的时间，包含时间轮的 tick，均以微秒采样。吞吐基准的 Metered 版本也会为带拦截器的 runtime 开启计数器。旧版 `ExecuteThroughputMeteredBenchmark.executeIntercepted` 漏开了这些计数器。
+
+runtime 的 Metered 基准测量任务执行期间更新指标的开销。`CountingMetrics` 不主动采集指标。固定线程执行器在采集时才汇总各工作线程的队列读取位置，虚拟线程在任务结束时累加一次域计数器。
+
+`StripedPurchaseBenchmark` 用 4 个发送线程向同一批 1,024 名玩家分发请求，每个发送线程独立限制最多 1,024 个未应答请求。
+处理器检查余额、扣款、增加物品并返回持有数量。每轮结束时等全部应答返回，检查应答、余额和物品总数。测试不包含网络和数据库 I/O。
 
 AI 的 HTTP 基准包含 128 KiB 的 JSON 响应和同等大小的强类型 SSE 事件。单进程和双进程测试都覆盖虚拟线程解码。
 

@@ -3,7 +3,6 @@ package cn.managame.runtime.annotation;
 import cn.managame.runtime.Context;
 import cn.managame.runtime.GameRuntime;
 import cn.managame.runtime.Route;
-import cn.managame.runtime.TaskKind;
 import java.lang.annotation.Annotation;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -35,11 +34,9 @@ public final class AnnotatedMethod {
 
     /** Reads the route key from the message, {@code (Object) long}; null to route by the domain's resolver. */
     private final MethodHandle routeKey;
-    private final TaskKind kind;
 
     private AnnotatedMethod(Object target, Method method, int domain, Class<?> contextType, Class<?> messageType, MethodHandle handle,
-            MethodHandle routeKey, TaskKind kind) {
-        this.kind = kind;
+            MethodHandle routeKey) {
         this.target = target;
         this.method = method;
         this.domain = domain;
@@ -53,8 +50,7 @@ public final class AnnotatedMethod {
      * The methods of {@code target} and its superclasses carrying {@code annotation}, in name order; a method
      * overridden in a subclass counts once. {@code routeKey} gives the annotation's routeKey, the message member to
      * route by, or empty for the domain's resolver. Throws IllegalArgumentException for a static method, a method
-     * taking other parameters, one without a domain, or one whose message lacks its routeKey member. Each counts as its
-     * own {@link TaskKind} of {@code runtime}.
+     * taking other parameters, one without a registered domain, or one whose message lacks its routeKey member.
      */
     public static <A extends Annotation> List<AnnotatedMethod> scan(GameRuntime runtime, Object target, Class<A> annotation, Function<? super A, String> routeKey) {
         List<AnnotatedMethod> found = new ArrayList<>();
@@ -89,6 +85,7 @@ public final class AnnotatedMethod {
         Domain domain = method.getAnnotation(Domain.class);
         if (domain == null) domain = target.getClass().getAnnotation(Domain.class);
         if (domain == null) throw invalid(method, "needs @Domain on the method or its class");
+        runtime.checkDomain(domain.value());
         Class<?> messageType = parameters[parameters.length - 1];
         MethodHandle routeKeyReader = routeKey.isEmpty() ? null : routeKeyReader(method, messageType, routeKey);
         try {
@@ -97,7 +94,7 @@ public final class AnnotatedMethod {
             if (parameters.length == 1) handle = MethodHandles.dropArguments(handle, 0, Context.class);
             handle = handle.asType(MethodType.methodType(Object.class, Context.class, Object.class));
             return new AnnotatedMethod(target, method, domain.value(), parameters.length == 2 ? parameters[0] : Context.class,
-                    messageType, handle, routeKeyReader, runtime.taskKind(describe(method)));
+                    messageType, handle, routeKeyReader);
         } catch (IllegalAccessException | RuntimeException e) {
             throw new IllegalArgumentException("Cannot use " + describe(method), e);
         }
@@ -144,9 +141,6 @@ public final class AnnotatedMethod {
     private static String describe(Method method) { return method.getDeclaringClass().getName() + "#" + method.getName(); }
 
     public int domain() { return domain; }
-
-    /** What the tasks of this method count as. */
-    public TaskKind kind() { return kind; }
 
     /**
      * Where {@code message}, arriving from {@code source}, runs: in the method's domain, on the key its routeKey member

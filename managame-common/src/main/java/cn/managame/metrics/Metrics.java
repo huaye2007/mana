@@ -26,9 +26,8 @@ import java.util.function.LongSupplier;
  * value: keys follow the rule of names, and values must come from a small set (a domain, an error code's name, a
  * node id), never a player id or route key, since every value makes a series of its own.
  *
- * <p>There is no timer, as everything here is read as a running total. A component that times something, as rpc its
- * calls and the runtime its tasks, adds it up in {@link LatencyBuckets} and reports them as counters, so that two
- * readings give the distribution in between. It reads no clock under {@link #noop()}.
+ * <p>Components that measure latency, such as RPC for its calls, report {@link LatencyBuckets} as counters.
+ * Two readings give the distribution in between. Metrics read no clock under {@link #noop()}.
  */
 public interface Metrics {
     /** A counter of events, which the caller increments. */
