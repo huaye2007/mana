@@ -23,9 +23,9 @@ network 回显基准给传输层施加的负载和 rpc 基准相同，所以两�
 
 `executeAndCall` 和 `executeAndCallThen` 都测一次跨路由调用的三个任务，包括发起调用的任务。前者复用目标上下文，后者通过 `call(domain, key, task).then(onResult)` 创建目标上下文。两者都测开启和关闭指标时的吞吐。
 
-`RouteLoadBenchmark` 用一个提交线程。`hotKey` 和 `snowflake` 每批执行 1,024 个相同计算量的任务，分别发往一个热键和同一生成器在同一时刻生成的不同 ID。两者各测两档计算量（`Blackhole.consumeCPU` 的参数为 512 和 8,192）。任务极短时，唤醒更多线程的开销可能超过并行执行带来的收益。
+`RouteLoadBenchmark` 除 `concurrentNewKeys` 外都用一个提交线程。`hotKey` 和 `snowflake` 每批执行 1,024 个相同计算量的任务，分别发往一个热键和同一生成器在同一时刻生成的不同 ID。两者各测两档计算量（`Blackhole.consumeCPU` 的参数为 512 和 8,192）。任务极短时，唤醒更多线程的开销可能超过并行执行带来的收益。
 
-`newKeys` 每次都创建新上下文、使用新键，虚拟线程队列的空闲超时为 50 ms。`handOnFull` 卡住正在执行的任务，让一个等待任务占满队列，再交接 1,024 个任务。这四项统计每秒任务数。`roundTrip` 测单个任务从提交到唤醒调用方的时间，`timerBurst` 测 1,024 个立即到期的定时器整批执行完成的时间，包含时间轮的 tick，均以微秒采样。吞吐基准的 Metered 版本也会为带拦截器的 runtime 开启计数器。旧版 `ExecuteThroughputMeteredBenchmark.executeIntercepted` 漏开了这些计数器。
+`newKeys` 每次都创建新上下文、使用新键，虚拟线程队列的空闲超时为 50 ms。`concurrentNewKeys` 用 4 个线程同时向同一个 domain 提交不同的新键。`handOnFull` 卡住正在执行的任务，让一个等待任务占满队列，再交接 1,024 个任务。这五项统计每秒任务数。`roundTrip` 测单个任务从提交到唤醒调用方的时间，`timerBurst` 测 1,024 个立即到期的定时器整批执行完成的时间，包含时间轮的 tick，均以微秒采样。吞吐基准的 Metered 版本也会为带拦截器的 runtime 开启计数器。旧版 `ExecuteThroughputMeteredBenchmark.executeIntercepted` 漏开了这些计数器。
 
 runtime 的 Metered 基准测量任务执行期间更新指标的开销。`CountingMetrics` 不主动采集指标。固定线程执行器在采集时才汇总各工作线程的队列读取位置，虚拟线程在任务结束时累加一次域计数器。
 

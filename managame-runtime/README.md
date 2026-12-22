@@ -2,10 +2,10 @@ English | [中文](README.zh-CN.md)
 
 # managame-runtime
 
-The single entry for a game server's business logic. Whatever starts the work (a player's request, an event, a
+One `GameRuntime` serves every domain in a game server process. Whatever starts the work (a player's request, an event, a
 timer, a request from another server, an HTTP call, a callback bringing a result back) runs as a `GameTask` through
 `GameRuntime.execute`, with a context that says where and for whom it runs. Tasks with the same domain and route key
-run one at a time in submission order; everything else runs in parallel.
+run one at a time in submission order. Tasks on different routes may run in parallel.
 
 ```
 messages ──────── Dispatcher ──┐
@@ -113,16 +113,22 @@ causes it, as a connection closes once.
 Each domain is registered once, with the executor that runs its tasks and the `RouteKeyResolver` that finds a
 message's route key.
 
-**Executors** (`RouteExecutors`; a new instance per domain):
+**Executors**
 
-- `virtualThreads()`: one queue per route key, drained by a virtual thread, so a blocking task holds up only its
-  own key. On an idle key the new virtual thread takes the first task directly. Subsequent tasks join the queue
-  without a lock while the key is busy. A drained queue stays for its key, so a busy key does not
-  create and drop a queue for every task, and a sweeper drops queues idle longer than the idle timeout, so memory
-  follows the keys used lately: `virtualThreads(maxPendingPerKey, idleTimeout, maxKeys)`, by default 4096 tasks waiting
-  per key besides the running one, 60 seconds idle and 1 048 576 keys. A key over its limit, or a new key while
-  `maxKeys` queues exist, idle ones included, is refused with `ROUTE_EXECUTOR_OVERLOADED`. The key limit bounds what a
-  domain keyed by what clients send can hold, such as a login by account before it is checked.
+Choose an executor from `RouteExecutors` for each domain at startup. Both built-in executors accept the same
+business code and start each task with a clear interrupt status. Use the route key and context for business
+state. A task has no guarantee of getting the same Java thread as the previous task on its route.
+
+- `virtualThreads()` runs each busy key on its own virtual thread. A blocking task holds up only its key. The first
+  task runs directly. Each key gets a single waiting queue only when more tasks arrive while it is busy.
+  The defaults are 4096 waiting tasks per key and 60 seconds of idle time. Change them with
+  `virtualThreads(maxPendingPerKey, idleTimeout)`.
+  A periodic sweep removes the cached key and its queue after the key has stayed idle for at least that long since
+  its last task finished. Both overloads allow any number of keys, so memory use grows with the number of distinct
+  keys used recently.
+  Use `virtualThreads(maxPendingPerKey, idleTimeout, maxKeys)` to bound cached keys, for example when clients choose
+  the keys. Idle keys count toward this limit. At capacity, new keys are refused and existing keys still accept
+  tasks up to their own waiting limit. Both limits use `ROUTE_EXECUTOR_OVERLOADED`. Handed-on work bypasses both.
 - `striped(threads)` assigns each key to one fixed platform thread. Multiplicative hashing spreads even a batch of
   IDs with identical low bits, such as IDs from one server in one tick. The thread index is internal and may change
   between versions. A blocking task holds up every key on its thread. `striped(threads, maxPendingPerThread)`

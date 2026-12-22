@@ -116,8 +116,13 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   `ReferenceCounted` through them. What is handed to the framework becomes its own; what the framework hands to a
   callback is released when it returns. What an entry holds for a task goes back at the end of its `run` and in its
   `GameTask.refused`, which runs instead when an interceptor or a refusal keeps it from running.
-- **One entry for business logic.** In an application on the runtime, player requests, events, timers, HTTP and
-  (through the application's own RpcHandler) RPC all run through `GameRuntime.execute`. Tasks with the same `(domain, routeKey)` run one at a time in submission order.
+- **One entry for business logic.** Each game server process shares one `GameRuntime` across all domains.
+  Business code follows the same routing and ordering rules with virtual threads and fixed platform threads.
+  The virtual thread executor caches one entry per key and allocates its waiting queue on demand. Idle entries expire.
+  Only the three-argument `virtualThreads` can limit the number of cached keys. Both built-in executors
+  start each task with a clear interrupt status.
+  Player requests, events, timers, HTTP and RPC (through the application's own RpcHandler) all run through
+  `GameRuntime.execute`. Tasks with the same `(domain, routeKey)` run one at a time in submission order.
   Work that comes back from another route (a visit to another player's route) goes on
   through `GameRuntime.execute(context, task)` with the context to continue on; a game task that needs a result from
   another route uses `runtime.call(domain, key, task).then(onResult)`. Submit once with `then` in the original task.
