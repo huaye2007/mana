@@ -136,9 +136,8 @@ Rules:
   through `Metrics` into a LongAdder, the kind of striped adder Micrometer counts in, as fast as into the LongAdder alone, by one thread or by
   four sharing it. `Metrics.noop()` is one empty meter, whose methods the JIT inlines away; a gauge and a counter kept
   elsewhere cost nothing until the backend reads them.
-- There is no timer, as everything here is read as a running total. A component that times something, as rpc its
-  calls and the runtime its tasks, adds it up in `LatencyBuckets` and reports them as counters, so that two readings
-  give the distribution in between. It reads no clock under `Metrics.noop()`.
+- Components that measure latency, such as RPC for its calls, report `LatencyBuckets` as counters.
+  Two readings give the distribution in between. Metrics read no clock under `Metrics.noop()`.
 - `close()` removes a gauge or a counter kept elsewhere from the backend and lets go of what it reads, for one of
   something that goes away, such as a peer. Counters last as long as the backend: a peer back under the same node id
   reports to the same series again.

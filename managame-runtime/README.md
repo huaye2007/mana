@@ -125,14 +125,17 @@ message's route key.
 - `striped(threads)` assigns each key to one fixed platform thread. Multiplicative hashing spreads even a batch of
   IDs with identical low bits, such as IDs from one server in one tick. The thread index is internal and may change
   between versions. A blocking task holds up every key on its thread. `striped(threads, maxPendingPerThread)`
-  allows 65 536 waiting per thread by default.
+  allows 65 536 waiting per thread by default. Submissions share one FIFO per thread, including `handOn` tasks
+  that bypass the waiting limit. Producers reserve slots in arrays of 1 024. Each worker runs up to 64 ready
+  tasks at a time without waiting to fill a batch. When idle it spins briefly and then parks.
 - Or your own `RouteExecutor`: `execute`, plus `shutdown` and `awaitTermination`, which finish its work from its own
   state; `handOn` if it refuses for load, so tasks can hand work on past it; and `pending`, which shutdown waits on, with
-  `maxPending` and `routes`, for [metrics](#metrics), if it can tell.
+  `maxPending` for [backlog metrics](#metrics). If the executor already counts completed tasks, return a
+  `LongSupplier` from `completedTasks()` so the runtime can reuse that count.
 
 Use virtual threads when tasks can block on database calls. For short CPU work, measure striped threads with the
 actual key distribution. Both executors serialize one key. Size the waiting limit for the delay the domain can
-tolerate. For example, 100 tasks ahead taking 1 ms each already add 100 ms. Check `tasks.wait_bucket`,
+tolerate. For example, 100 tasks ahead taking 1 ms each already add 100 ms. Check `tasks.pending`,
 `routes.max_pending` and `tasks.refused` under bursts. Work handed on can exceed the limit.
 
 **Route keys.** A domain's resolver gives the key of every message arriving for it, once for the whole domain:
@@ -669,49 +672,36 @@ Through `System.Logger`, so any backend can take it; see the workspace README.
 
 ## Metrics
 
-`GameRuntime.builder().metrics(metrics)` reports through common's `Metrics`, `Metrics.noop()` by default, under which no
-clock is read and a task costs what it does without metrics. With a backend, every task reads the clock three times and
-adds to a few counters. Business code does not change. By domain, tagged `domain`:
+`GameRuntime.builder().metrics(metrics)` reports through common's `Metrics` and defaults to `Metrics.noop()`.
+Each domain registers six meters at startup, all tagged only with `domain`. Metrics never read the clock.
+For striped domains the backend sums the workers' queue positions at collection time. Each position advances
+after the task finishes.
+Successful tasks on these domains perform no metric updates. For virtual threads and custom executors without
+a completion reader, the runtime increments one counter per completed task.
 
-| Metric | Kind | What it answers |
+| Metric | Kind | Meaning |
 | --- | --- | --- |
-| `managame.runtime.timer.skipped` | counter | Firings skipped because the previous firing has yet to finish, by domain. Admission refusals count under `tasks.refused`. |
-| `managame.runtime.tasks.refused` | counter | Is the server overloaded? Tasks not accepted, tagged `code`: `RUNTIME_CLOSED`, `ROUTE_EXECUTOR_OVERLOADED` or `ROUTE_EXECUTOR_CLOSED` |
-| `managame.runtime.tasks.failed` | counter | Is there a bug? Tasks that threw |
-| `managame.runtime.tasks.pending` | gauge | How much is waiting? Tasks accepted and not finished |
-| `managame.runtime.tasks.wait_bucket` | counter | Are routes keeping up? Tasks that waited on their route within `le` milliseconds, tagged `le`: `0.5`, `1`, `5`, `10`, `50`, `100`, `500` or `+Inf`, which counts them all |
-| `managame.runtime.tasks.wait_nanos` | counter | How long they waited in all; its difference between two readings, over that of `le="+Inf"`, is their mean |
-| `managame.runtime.routes.max_pending` | gauge | Is a route stuck? The most tasks on one route key, or on one thread of a striped domain |
-| `managame.runtime.routes.active` | gauge | How near is `maxKeys`? Route keys with a queue; 0 for a striped domain, which keeps nothing per key |
+| `managame.runtime.tasks.executed` | counter | Tasks finished in this domain, including tasks that threw or were stopped by an interceptor |
+| `managame.runtime.tasks.failed` | counter | Tasks whose execution or interceptors threw. Business failure codes do not count |
+| `managame.runtime.tasks.refused` | counter | Submissions refused for overload or shutdown. These do not count as executions |
+| `managame.runtime.timer.skipped` | counter | Timer firings skipped because the previous firing was still pending |
+| `managame.runtime.tasks.pending` | gauge | Tasks running or waiting in this domain |
+| `managame.runtime.routes.max_pending` | gauge | The largest number of pending tasks on one route key, or one thread in a striped domain |
 
-By what ran, tagged `handler`:
+One request can run several tasks. A player request that visits the guild domain and handles the result on
+the player's route counts twice in the player domain and once in the guild domain. Gauges read the executor
+only when collected. `close()` removes both gauges and any executor-backed counter. The refusal code
+distinguishes overload from shutdown.
 
-| Metric | Kind | What it answers |
-| --- | --- | --- |
-| `managame.runtime.handler.calls` | counter | How often does it run? |
-| `managame.runtime.handler.run_nanos` | counter | Where does the time go? Sort by this for what costs the most |
-| `managame.runtime.handler.failed` | counter | Tasks of it that threw |
-| `managame.runtime.handler.business_failed` | counter | Requests it answered with a failure of the business's own, such as `HandleResult.fail(GOLD_SHORT)` |
+### Slow-task logging
 
-The `handler` tag names:
-
-- a handler, subscriber, HTTP endpoint or `@Cron` method: its class and method, `com.game.ShopHandle#buy`;
-- work continued on a request's context, through its continuation or `execute`: the handler of that request, so a
-  request that goes on once counts as two tasks;
-- a task written by hand, a lambda, method reference or anonymous class given to `execute` or a timer: the class it was
-  written in, `com.game.TradeHandle`;
-- a task written as a named class: that class, `com.game.TradeHandle$Settle`, for one worth a line of its own.
-
-A handler or a class is one series however often it runs, so no name can grow the series, and a task builds no name or
-tag. Who a task was for goes in the log, never in a tag: `GameRuntime.builder().slowTask(Duration.ofMillis(100))` logs
-each task that runs that long, also without a backend:
+Task timing is off by default. `GameRuntime.builder().slowTask(Duration.ofMillis(100))` reads the clock at submission,
+start and finish. When execution reaches the threshold, the warning includes the route, business identity,
+queue time and execution time. This works without a metrics backend.
 
 ```
-WARNING Slow task; handler=com.game.GuildHandle#donate, domain=3, routeKey=88, businessType=1, businessId=10001, wait=12ms, run=340ms
+WARNING Slow task; domain=3, routeKey=88, businessType=1, businessId=10001, wait=12ms, run=340ms
 ```
-
-Gauges read the executor's own state when the backend collects, and `close()` removes them. A stuck route shows in
-`routes.max_pending` while tasks keep joining it; one that gets no new tasks does not show.
 
 ## Build and tests
 

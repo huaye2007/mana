@@ -179,7 +179,7 @@ class AiRuntimeIntegrationExampleTest {
                 }))
                 .build();
 
-        // 1. McpToolExecutor：启动期预校验 @Domain 与绑定 TaskKind，运行期零反射投递并覆盖 GameTask.refused
+        // 1. McpToolExecutor 启动时校验 @Domain，调用时按路由投递并覆盖 GameTask.refused
         McpToolExecutor runtimeExecutor = AiConfig.runtimeToolExecutor(runtime);
 
         // 2. McpToolInterceptor：NPC 仅可见 npc 组只读工具，且强校验 X-Role-Id == call.routeKey()

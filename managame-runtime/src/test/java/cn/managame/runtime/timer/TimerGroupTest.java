@@ -57,11 +57,11 @@ class TimerGroupTest {
     /** What a player's in-memory object keeps: its timers, by what they are for. */
     private TimerGroup timers;
 
-    /** Counts the tasks run by handler. */
+    /** Counts the tasks run by domain. */
     private final class Backend implements Metrics {
         @Override public Counter counter(String name, String... tags) {
-            if (!name.equals("managame.runtime.handler.calls")) return amount -> {};
-            return calls.computeIfAbsent(tags[1], handler -> new LongAdder())::add;
+            if (!name.equals("managame.runtime.tasks.executed")) return amount -> {};
+            return calls.computeIfAbsent(tags[1], domain -> new LongAdder())::add;
         }
 
         @Override public Meter counter(String name, LongSupplier count, String... tags) { return () -> {}; }
@@ -203,13 +203,13 @@ class TimerGroupTest {
         assertEquals(0, fired.get());
     }
 
-    @Test void aGroupsTimerIsCountedAsTheTaskTheApplicationWrote() throws Exception {
+    @Test void aGroupsTimerCountsOnceInThePlayersDomain() throws Exception {
         CountDownLatch fired = new CountDownLatch(1);
         onRoute(context -> timers.after("k", Duration.ofMillis(5), new Expire(fired)));
         assertTrue(fired.await(5, TimeUnit.SECONDS));
         runtime.close();
-        assertEquals(1, calls.get(Expire.class.getName()).sum());
-        assertFalse(calls.containsKey(TimerGroup.class.getName()), "the group's own wrapping shows nowhere");
+        assertEquals(2, calls.get("1").sum(), "one task sets the timer and one runs it");
+        assertFalse(calls.containsKey("2"), "striped domains read their executor's count");
     }
 
     private record Expire(CountDownLatch fired) implements GameTask<GameContext> {

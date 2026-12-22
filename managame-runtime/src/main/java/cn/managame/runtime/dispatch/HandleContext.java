@@ -4,7 +4,6 @@ import cn.managame.Metadata;
 import cn.managame.MetadataKey;
 import cn.managame.runtime.RequestContext;
 import cn.managame.runtime.Route;
-import cn.managame.runtime.TaskKind;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.function.Consumer;
@@ -31,16 +30,12 @@ public final class HandleContext implements RequestContext {
     /** Not volatile, so that making a context for each message costs no barrier; see {@link cn.managame.runtime.Context#put}. */
     private Metadata metadata;
     private Consumer<HandleResult> onAnswer;
-    private final TaskKind kind;
 
-    HandleContext(Route route, Metadata metadata, Consumer<HandleResult> onAnswer, TaskKind kind) {
+    HandleContext(Route route, Metadata metadata, Consumer<HandleResult> onAnswer) {
         this.route = route;
         this.metadata = metadata;
         this.onAnswer = onAnswer;
-        this.kind = kind;
     }
-
-    @Override public TaskKind taskKind() { return kind; }
 
     @Override public int domain() { return route.domain(); }
     @Override public long routeKey() { return route.routeKey(); }
@@ -63,7 +58,6 @@ public final class HandleContext implements RequestContext {
     boolean answer(HandleResult result) {
         Consumer<HandleResult> callback = (Consumer<HandleResult>) ON_ANSWER.getAndSet(this, null);
         if (callback == null) return false;
-        kind.answered(result.code());
         callback.accept(result);
         return true;
     }

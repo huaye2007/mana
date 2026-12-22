@@ -1,13 +1,10 @@
 package cn.managame.runtime;
 
-import static cn.managame.FrameworkErrorCodes.ROUTE_EXECUTOR_CLOSED;
-import static cn.managame.FrameworkErrorCodes.ROUTE_EXECUTOR_OVERLOADED;
 import static cn.managame.FrameworkErrorCodes.RUNTIME_CLOSED;
 import static cn.managame.FrameworkErrorCodes.RUNTIME_EXECUTION_ERROR;
 
 import cn.managame.FrameworkErrorCodes;
 import cn.managame.metrics.Counter;
-import cn.managame.metrics.LatencyBuckets;
 import cn.managame.metrics.Meter;
 import cn.managame.metrics.Metrics;
 import cn.managame.runtime.executor.RouteExecutor;
@@ -22,11 +19,11 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.LongFunction;
+import java.util.function.LongSupplier;
 
 /**
  * The single entry for business logic. {@link #execute} runs a GameTask on its context's route: tasks with the
@@ -49,25 +46,15 @@ public final class GameRuntime implements AutoCloseable {
     private final Map<Integer, RouteDomain> domains;
     private final BiConsumer<? super Context, ? super Throwable> errorHandler;
     private final TaskInterceptor[] interceptors;
-    private final Metrics metrics;
-    /** Whether tasks are timed: a backend is bound, or slow tasks are logged. Otherwise no clock is read. */
-    private final boolean observing;
     private final long slowNanos;
-    private final ConcurrentHashMap<String, TaskKind> kinds = new ConcurrentHashMap<>();
-    /** The kind of a task written by hand, found once per class. */
-    private final ClassValue<TaskKind> kindsOfClasses = new ClassValue<>() {
-        @Override protected TaskKind computeValue(Class<?> type) { return taskKind(ownerName(type)); }
-    };
     private volatile boolean shutdown;
     /** Set when a task is handed on or finishes during shutdown, so scanning {@code pending()} cannot miss work in motion. */
     private volatile boolean movedDuringShutdown;
 
     private GameRuntime(Builder b) {
-        metrics = b.metrics;
-        observing = b.metrics != Metrics.noop() || b.slowTask != null;
-        slowNanos = b.slowTask == null ? Long.MAX_VALUE : b.slowTask.toNanos();
+        slowNanos = b.slowTask == null ? 0 : b.slowTask.toNanos();
         Map<Integer, RouteDomain> built = new HashMap<>();
-        b.executors.forEach((domain, executor) -> built.put(domain, RouteDomain.of(domain, executor, b.resolvers.get(domain), b.metrics)));
+        b.executors.forEach((domain, executor) -> built.put(domain, new RouteDomain(domain, executor, b.resolvers.get(domain), b.metrics)));
         domains = Map.copyOf(built);
         errorHandler = b.errorHandler;
         interceptors = b.interceptors.toArray(TaskInterceptor[]::new);
@@ -86,7 +73,7 @@ public final class GameRuntime implements AutoCloseable {
     public Route route(int domain, Context source, Object message) {
         RouteDomain target = domains.get(domain);
         if (target == null) throw new IllegalArgumentException("Unknown domain " + domain);
-        return Route.of(domain, target.resolver().routeKey(source, message), source.businessType(), source.businessId());
+        return Route.of(domain, target.resolver.routeKey(source, message), source.businessType(), source.businessId());
     }
 
     /** IllegalArgumentException for an unregistered domain; entries call it as they register a method, so it fails at startup. */
@@ -115,10 +102,7 @@ public final class GameRuntime implements AutoCloseable {
      * have none. Close the entries that hand it work (servers, RPC, timers and the like) first, so nothing races with
      * shutdown.
      */
-    public <C extends Context> void execute(C context, GameTask<? super C> task) { execute(null, context, task); }
-
-    /** {@link #execute(Context, GameTask)} of a task an entry knows the kind of, or null when it does not. Not API. */
-    public <C extends Context> void execute(TaskKind kind, C context, GameTask<? super C> task) { execute(kind, context, task, false); }
+    public <C extends Context> void execute(C context, GameTask<? super C> task) { execute(context, task, false); }
 
     /**
      * Queues {@code task} on the route of {@code context} however full that route is, and returns: for what has already
@@ -132,19 +116,12 @@ public final class GameRuntime implements AutoCloseable {
      * keep a route from filling without bound. What comes through here is bounded by what causes it, as a connection
      * closes once.
      */
-    public <C extends Context> void handOn(C context, GameTask<? super C> task) { handOn(null, context, task); }
+    public <C extends Context> void handOn(C context, GameTask<? super C> task) { execute(context, task, true); }
 
-    /**
-     * {@link #handOn(Context, GameTask)} of a task an entry knows the kind of, or null when it does not: also for a
-     * {@link Continuation}, and for an entry holding what was accepted earlier and happens only now, such as a timer due
-     * once. Not API.
-     */
-    public <C extends Context> void handOn(TaskKind kind, C context, GameTask<? super C> task) { execute(kind, context, task, true); }
-
-    private <C extends Context> void execute(TaskKind kind, C context, GameTask<? super C> task, boolean pastLimits) {
+    private <C extends Context> void execute(C context, GameTask<? super C> task, boolean pastLimits) {
         Objects.requireNonNull(task, "task");
         try {
-            submit(context, observing ? observed(kind, context, task) : () -> run(context, task), pastLimits);
+            submit(context, task, pastLimits);
         } catch (RuntimeException notAccepted) {
             task.refused(context);
             throw notAccepted;
@@ -199,7 +176,7 @@ public final class GameRuntime implements AutoCloseable {
             if (task == null) throw new IllegalStateException("Call already submitted");
             this.task = null;
             long key = target.routeKey();
-            submitCall(back, target, kindOf(back, task), () -> task.apply(key), onResult);
+            submitCall(back, target, () -> task.apply(key), onResult);
         }
     }
 
@@ -216,7 +193,7 @@ public final class GameRuntime implements AutoCloseable {
      * deadlock. Other tasks of this route may run between the steps, so {@code onResult} goes by the state as it is by then.
      * Both steps are handed on from a game task, so neither is refused for load or shutdown. When {@code task} throws or
      * an interceptor refuses it, {@code onResult} does not run and a request of the calling task fails with
-     * RUNTIME_EXECUTION_ERROR. Exceptions go to the error handler. Both steps count as the calling task's kind.
+     * RUNTIME_EXECUTION_ERROR. Exceptions go to the error handler. Each step counts in the domain where it runs.
      *
      * @throws IllegalStateException outside a game task
      */
@@ -224,11 +201,11 @@ public final class GameRuntime implements AutoCloseable {
         Objects.requireNonNull(task, "task");
         Objects.requireNonNull(onResult, "onResult");
         Context back = Context.current();
-        submitCall(back, target, kindOf(back, task), task, onResult);
+        submitCall(back, target, task, onResult);
     }
 
-    private <R> void submitCall(Context back, Context target, TaskKind kind, Callable<R> task, Consumer<? super R> onResult) {
-        execute(kind, target, new GameTask<Context>() {
+    private <R> void submitCall(Context back, Context target, Callable<R> task, Consumer<? super R> onResult) {
+        execute(target, new GameTask<Context>() {
             @Override public void run(Context context) throws Exception {
                 R result;
                 try {
@@ -237,7 +214,7 @@ public final class GameRuntime implements AutoCloseable {
                     failRequest(back);
                     throw cause;
                 }
-                execute(kind, back, _ -> onResult.accept(result));
+                execute(back, _ -> onResult.accept(result));
             }
 
             @Override public void refused(Context context) { failRequest(back); }
@@ -257,50 +234,18 @@ public final class GameRuntime implements AutoCloseable {
         if (context instanceof RequestContext request) request.fail(RUNTIME_EXECUTION_ERROR);
     }
 
-    /** What a task of {@code context} counts as: the handler of its request, or the class that wrote {@code task}. */
-    private TaskKind kindOf(Context context, Object task) {
-        TaskKind known = context instanceof RequestContext request ? request.taskKind() : null;
-        return known != null ? known : taskKind(task.getClass());
-    }
-
-    /** The kind an entry knows by its name, such as a handler's, made once. Not API. */
-    public TaskKind taskKind(String name) { return kinds.computeIfAbsent(name, key -> new TaskKind(key, metrics)); }
-
-    /** The kind of a task of class {@code type}, written by hand: the class that wrote it. Not API. */
-    public TaskKind taskKind(Class<?> type) { return kindsOfClasses.get(type); }
-
     /** Records a timer firing skipped on its wheel before submission. Not API. */
-    public void timerSkipped(int domain) { count(domains.get(domain).timerSkipped(), 1); }
-
-    /** The class a lambda or an anonymous class was written in; a named class is its own. */
-    private static String ownerName(Class<?> type) {
-        return type.getName().replaceFirst("\\$\\$Lambda.*$", "").replaceFirst("(\\$\\d+)+$", "");
-    }
-
-    /** Runs the task as {@link #run} does, timing how long it waited and ran, and counting it under its kind. */
-    private <C extends Context> Runnable observed(TaskKind given, C context, GameTask<? super C> task) {
-        TaskKind kind = given != null ? given : kindOf(context, task);
-        long submitted = System.nanoTime();
-        return () -> {
-            long started = System.nanoTime();
-            boolean completed = run(context, task);
-            long ran = System.nanoTime() - started, waited = started - submitted;
-            kind.ran(ran, completed);
-            domains.get(context.domain()).waits().record(waited);
-            if (ran >= slowNanos) LOG.log(Level.WARNING, "Slow task; handler=" + kind.name() + ", domain=" + context.domain()
-                    + ", routeKey=" + context.routeKey() + ", businessType=" + context.businessType() + ", businessId=" + context.businessId()
-                    + ", wait=" + TimeUnit.NANOSECONDS.toMillis(waited) + "ms, run=" + TimeUnit.NANOSECONDS.toMillis(ran) + "ms");
-        };
-    }
+    public void timerSkipped(int domain) { count(domains.get(domain).timerSkipped); }
 
     /** {@code pastLimits} takes the work past the executor's limits on load, as a game task's own always is. */
-    private void submit(Context context, Runnable work, boolean pastLimits) {
+    private <C extends Context> void submit(C context, GameTask<? super C> task, boolean pastLimits) {
         Objects.requireNonNull(context, "context");
         RouteDomain domain = domains.get(context.domain());
         if (domain == null) throw new IllegalArgumentException("Unknown domain " + context.domain());
-        RouteExecutor executor = domain.executor();
+        RouteExecutor executor = domain.executor;
         try {
             if (shutdown && !CURRENT.isBound()) throw new GameRuntimeException(RUNTIME_CLOSED, "the runtime is shut down");
+            Runnable work = domain.bind(context, task);
             if (pastLimits || CURRENT.isBound()) executor.handOn(context.routeKey(), work);
             else executor.execute(context.routeKey(), work);
             if (shutdown) movedDuringShutdown = true;
@@ -311,7 +256,7 @@ public final class GameRuntime implements AutoCloseable {
 
     /** Counts the refusal and fails a refused request with its code, which is then thrown. */
     private static GameRuntimeException refuse(RouteDomain domain, Context context, GameRuntimeException refusal) {
-        domain.refused(refusal.errorCode());
+        count(domain.refused);
         LOG.log(Level.DEBUG, () -> "Refused a task of domain " + context.domain() + ", route key " + context.routeKey() + ": "
                 + FrameworkErrorCodes.describe(refusal.errorCode()));
         if (context instanceof RequestContext request) {
@@ -324,17 +269,15 @@ public final class GameRuntime implements AutoCloseable {
         return refusal;
     }
 
-    /** Whether it completed: false when it threw. */
-    private <C extends Context> boolean run(C context, GameTask<? super C> task) {
+    private <C extends Context> void run(RouteDomain domain, C context, GameTask<? super C> task) {
         try {
             ScopedValue.where(CURRENT, context).call(() -> {
                 if (interceptors.length == 0) task.run(context);
                 else intercept(context, task);
                 return null;
             });
-            return true;
         } catch (Throwable cause) {
-            count(domains.get(context.domain()).failed(), 1);
+            count(domain.failed);
             // An accepted request is always answered; fail does nothing if the task had already answered it.
             if (context instanceof RequestContext request) {
                 try {
@@ -349,8 +292,8 @@ public final class GameRuntime implements AutoCloseable {
                 joined(error, cause);
                 LOG.log(Level.ERROR, "Game task error handler failed", error);
             }
-            return false;
         } finally {
+            if (domain.executed != null) count(domain.executed);
             if (shutdown) movedDuringShutdown = true;
         }
     }
@@ -395,9 +338,9 @@ public final class GameRuntime implements AutoCloseable {
     }
 
     /** A backend failure must not interrupt an answer, refusal or the next task on this route. */
-    static void count(Counter counter, long amount) {
+    private static void count(Counter counter) {
         try {
-            counter.increment(amount);
+            counter.increment();
         } catch (Throwable failure) {
             LOG.log(Level.ERROR, "Runtime counter update failed", failure);
         }
@@ -440,11 +383,11 @@ public final class GameRuntime implements AutoCloseable {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
-        domains.values().forEach(domain -> domain.executor().shutdown());
+        domains.values().forEach(domain -> domain.executor.shutdown());
     }
 
     private boolean idle() {
-        for (RouteDomain domain : domains.values()) if (domain.executor().pending() > 0) return false;
+        for (RouteDomain domain : domains.values()) if (domain.executor.pending() > 0) return false;
         return true;
     }
 
@@ -468,7 +411,7 @@ public final class GameRuntime implements AutoCloseable {
         long deadline = System.nanoTime() + timeout.toNanos();
         if (!shutdown) return false;
         for (RouteDomain domain : domains.values())
-            if (!domain.executor().awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) return false;
+            if (!domain.executor.awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) return false;
         return true;
     }
 
@@ -484,39 +427,54 @@ public final class GameRuntime implements AutoCloseable {
             boolean terminated = false;
             while (!terminated) {
                 try {
-                    terminated = domain.executor().awaitTermination(1, TimeUnit.DAYS);
+                    terminated = domain.executor.awaitTermination(1, TimeUnit.DAYS);
                 } catch (InterruptedException e) {
                     interrupted = true;
                 }
             }
         }
         if (interrupted) Thread.currentThread().interrupt();
-        domains.values().forEach(domain -> domain.gauges().forEach(Meter::close));
+        domains.values().forEach(domain -> domain.meters.forEach(Meter::close));
         LOG.log(Level.INFO, "Game runtime closed; every accepted task finished");
     }
 
-    /** What the runtime keeps per domain: who runs its tasks, how a message finds its key, and its meters. */
-    private record RouteDomain(RouteExecutor executor, RouteKeyResolver resolver, Counter failed, Map<Integer, Counter> refusals,
-                               Counter timerSkipped, LatencyBuckets waits, List<Meter> gauges) {
-        private static final String REFUSED = "managame.runtime.tasks.refused";
+    /** The queue and counters are bound together at startup. A task only needs its domain, context and code. */
+    private final class RouteDomain {
+        final RouteExecutor executor;
+        final RouteKeyResolver resolver;
+        final Counter executed, failed, refused, timerSkipped;
+        final List<Meter> meters = new ArrayList<>(3);
 
-        static RouteDomain of(int domain, RouteExecutor executor, RouteKeyResolver resolver, Metrics metrics) {
+        RouteDomain(int domain, RouteExecutor executor, RouteKeyResolver resolver, Metrics metrics) {
+            this.executor = executor;
+            this.resolver = resolver;
             String id = String.valueOf(domain);
-            LatencyBuckets waits = new LatencyBuckets();
-            List<Meter> gauges = new ArrayList<>(waits.report(metrics, "managame.runtime.tasks.wait", "domain", id));
-            gauges.add(metrics.gauge("managame.runtime.tasks.pending", executor::pending, "domain", id));
-            gauges.add(metrics.gauge("managame.runtime.routes.max_pending", executor::maxPending, "domain", id));
-            gauges.add(metrics.gauge("managame.runtime.routes.active", executor::routes, "domain", id));
-            return new RouteDomain(executor, resolver, metrics.counter("managame.runtime.tasks.failed", "domain", id),
-                    Map.of(RUNTIME_CLOSED, metrics.counter(REFUSED, "domain", id, "code", "RUNTIME_CLOSED"),
-                            ROUTE_EXECUTOR_OVERLOADED, metrics.counter(REFUSED, "domain", id, "code", "ROUTE_EXECUTOR_OVERLOADED"),
-                            ROUTE_EXECUTOR_CLOSED, metrics.counter(REFUSED, "domain", id, "code", "ROUTE_EXECUTOR_CLOSED")),
-                    metrics.counter("managame.runtime.timer.skipped", "domain", id), waits, gauges);
+            LongSupplier completed = executor.completedTasks();
+            if (completed == null) {
+                executed = metrics.counter("managame.runtime.tasks.executed", "domain", id);
+            } else {
+                executed = null;
+                meters.add(metrics.counter("managame.runtime.tasks.executed", completed, "domain", id));
+            }
+            failed = metrics.counter("managame.runtime.tasks.failed", "domain", id);
+            refused = metrics.counter("managame.runtime.tasks.refused", "domain", id);
+            timerSkipped = metrics.counter("managame.runtime.timer.skipped", "domain", id);
+            meters.add(metrics.gauge("managame.runtime.tasks.pending", executor::pending, "domain", id));
+            meters.add(metrics.gauge("managame.runtime.routes.max_pending", executor::maxPending, "domain", id));
         }
 
-        void refused(int errorCode) {
-            Counter counter = refusals.get(errorCode);
-            if (counter != null) count(counter, 1);
+        <C extends Context> Runnable bind(C context, GameTask<? super C> task) {
+            if (slowNanos == 0) return () -> run(this, context, task);
+            long submitted = System.nanoTime();
+            return () -> {
+                long started = System.nanoTime();
+                run(this, context, task);
+                long ran = System.nanoTime() - started;
+                if (ran >= slowNanos) LOG.log(Level.WARNING, "Slow task; domain=" + context.domain()
+                        + ", routeKey=" + context.routeKey() + ", businessType=" + context.businessType()
+                        + ", businessId=" + context.businessId() + ", wait=" + TimeUnit.NANOSECONDS.toMillis(started - submitted)
+                        + "ms, run=" + TimeUnit.NANOSECONDS.toMillis(ran) + "ms");
+            };
         }
 
         @Override public String toString() { return executor.toString(); }
@@ -577,9 +535,8 @@ public final class GameRuntime implements AutoCloseable {
         }
 
         /**
-         * Where the runtime reports: by domain the tasks refused, by error code, those that threw, what its executor holds
-         * and how long tasks waited; by handler, or by the class that wrote a task by hand, how many ran, failed and for
-         * how long. {@link Metrics#noop()} by default, which reads no clock, so a task costs what it did without metrics.
+         * Reports executions, exceptions, refusals, pending tasks and skipped timer firings by domain.
+         * Metrics never time tasks. Defaults to {@link Metrics#noop()}.
          */
         public Builder metrics(Metrics metrics) {
             this.metrics = Objects.requireNonNull(metrics, "metrics");
@@ -587,8 +544,8 @@ public final class GameRuntime implements AutoCloseable {
         }
 
         /**
-         * Logs a warning for each task that runs for {@code threshold} or longer, with its handler, route and business;
-         * none by default. Reads the clock around every task, as a backend does.
+         * Logs a warning for each task that runs for {@code threshold} or longer, with its route, business identity and wait time;
+         * none by default. Enabling this reads the clock at submission, start and finish, independently of metrics.
          */
         public Builder slowTask(Duration threshold) {
             if (threshold.toNanos() <= 0) throw new IllegalArgumentException("The slow task threshold must be positive");

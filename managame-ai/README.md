@@ -187,7 +187,7 @@ NetworkServer mcpServer = NetworkServer.start(8082,
   EventLoop), `McpTools` hands `after` interceptors and result encoding to `McpToolExecutor.complete` so I/O threads
   never run business or codec work.
 - **Integrating with `managame-runtime` or other frameworks**: implement `McpToolExecutor` using `prepare(def, method)`
-  to validate framework annotations (e.g. `@Domain`) and pre-create `TaskKind`s once at startup, and `execute` /
+  to validate and store each tool's domain at startup, and `execute` /
   `complete` to schedule onto `call.routeKey()`. See `AiConfig` in `managame-example`.
 - **Stateless gateway forwarding (`scanDefinitions` / `registerProxy`)**: export schemas via
   `McpTools.scanDefinitions(types)` or validate arguments, extract 64-bit `routeKey`s and enforce authorization at a

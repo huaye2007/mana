@@ -34,6 +34,7 @@ import java.net.SocketAddress;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -78,18 +79,27 @@ class RuntimeMetricsTest {
 
     private final Backend backend = new Backend();
 
-    @Test void tasksThatThrowAreCountedByDomain() {
-        GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.striped(1)).domain(WORLD, RouteExecutors.striped(1))
-                .errorHandler((context, cause) -> {}).metrics(backend).build();
-        runtime.execute(GameContext.of(PLAYER, 1), context -> {});
-        runtime.execute(GameContext.of(PLAYER, 1), context -> { throw new IllegalStateException("boom"); });
-        runtime.execute(GameContext.of(WORLD, 1), context -> {});
-        runtime.close();
+    @Test void stripedDomainsExposeCompletionsWithoutUpdatingAnExecutionCounter() throws Exception {
+        String executions = "managame.runtime.tasks.executed";
+        try (GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.striped(2)).domain(WORLD, RouteExecutors.striped(1))
+                .errorHandler((context, cause) -> {}).metrics(backend).build()) {
+            assertEquals(0, backend.gauge(executions, "domain", "1"));
+            runtime.execute(GameContext.of(PLAYER, 1), context -> {});
+            runtime.handOn(GameContext.of(PLAYER, 2), context -> { throw new IllegalStateException("boom"); });
+            runtime.execute(GameContext.of(WORLD, 1), context -> {});
+            runtime.shutdown();
+            assertTrue(runtime.awaitTermination(Duration.ofSeconds(5)));
+            assertThrows(GameRuntimeException.class, () -> runtime.execute(PLAYER_ONE, context -> {}));
+            assertEquals(2, backend.gauge(executions, "domain", "1"));
+            assertEquals(1, backend.gauge(executions, "domain", "2"));
+            assertFalse(backend.counts.containsKey(Backend.key(executions, "domain", "1")));
+        }
+        assertTrue(backend.gauges.isEmpty());
         assertEquals(1, backend.count("managame.runtime.tasks.failed", "domain", "1"));
         assertEquals(0, backend.count("managame.runtime.tasks.failed", "domain", "2"));
     }
 
-    @Test void refusalsAreCountedByCode() throws Exception {
+    @Test void refusalsCountOnceInTheirDomainAndNeverAsExecuted() throws Exception {
         CountDownLatch running = new CountDownLatch(1), release = new CountDownLatch(1);
         GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads(1, Duration.ofSeconds(60))).metrics(backend).build();
         runtime.execute(GameContext.of(PLAYER, 1), context -> {
@@ -103,8 +113,8 @@ class RuntimeMetricsTest {
         release.countDown();
         runtime.close();
         assertThrows(GameRuntimeException.class, () -> runtime.execute(GameContext.of(PLAYER, 1), context -> {}));
-        assertEquals(1, backend.count("managame.runtime.tasks.refused", "domain", "1", "code", "ROUTE_EXECUTOR_OVERLOADED"));
-        assertEquals(1, backend.count("managame.runtime.tasks.refused", "domain", "1", "code", "RUNTIME_CLOSED"));
+        assertEquals(2, backend.count("managame.runtime.tasks.refused", "domain", "1"));
+        assertEquals(2, executed(PLAYER));
     }
 
     @Test void timersCountEveryOverlapButWarnOnlyOnceInABurst() throws Exception {
@@ -150,10 +160,8 @@ class RuntimeMetricsTest {
 
         assertEquals(3, backend.gauge("managame.runtime.tasks.pending", "domain", "1"), "running or waiting, on two keys");
         assertEquals(2, backend.gauge("managame.runtime.routes.max_pending", "domain", "1"), "the fuller key");
-        assertEquals(2, backend.gauge("managame.runtime.routes.active", "domain", "1"));
         assertEquals(2, backend.gauge("managame.runtime.tasks.pending", "domain", "2"));
         assertEquals(2, backend.gauge("managame.runtime.routes.max_pending", "domain", "2"), "its one thread");
-        assertEquals(0, backend.gauge("managame.runtime.routes.active", "domain", "2"), "a striped domain keeps nothing per key");
 
         release.countDown();
         runtime.close();
@@ -179,19 +187,13 @@ class RuntimeMetricsTest {
         }
     }
 
-    /** A task written as a class of its own, which counts under its own name. */
-    static class Settle implements GameTask<GameContext> {
-        @Override public void run(GameContext context) {}
-    }
-
-    private static final String HANDLER = "managame.runtime.handler.", SHOP = RuntimeMetricsTest.class.getName() + "$Shop#";
     private static final GameContext PLAYER_ONE = GameContext.of(PLAYER, 1, (byte) 1, 1);
 
     private GameRuntime observed() {
-        return GameRuntime.builder().domain(PLAYER, RouteExecutors.striped(1)).errorHandler((context, cause) -> {}).metrics(backend).build();
+        return GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads()).errorHandler((context, cause) -> {}).metrics(backend).build();
     }
 
-    private long count(String what, String handler) { return backend.count(HANDLER + what, "handler", handler); }
+    private long executed(int domain) { return backend.count("managame.runtime.tasks.executed", "domain", String.valueOf(domain)); }
 
     @Test void brokenCountersDoNotLoseAnswersErrorsOrTheNextTask() throws Exception {
         Metrics broken = new Backend() {
@@ -217,7 +219,7 @@ class RuntimeMetricsTest {
         assertEquals("boom", errors.getFirst().getMessage());
     }
 
-    @Test void aHandlerReportsHowManyRanAndFailedInTheCodeOrByThrowing() {
+    @Test void aBusinessFailureIsAnExecutionButOnlyAnExceptionCountsAsFailed() {
         GameRuntime runtime = observed();
         Dispatcher dispatcher = Dispatcher.builder(runtime).register(List.of(new Shop())).build();
         List<Integer> codes = new CopyOnWriteArrayList<>();
@@ -229,44 +231,46 @@ class RuntimeMetricsTest {
         runtime.close();
 
         assertEquals(List.of(0, 0, GOLD_SHORT, RUNTIME_EXECUTION_ERROR), codes);
-        assertEquals(2, count("calls", SHOP + "buy"));
-        assertEquals(0, count("failed", SHOP + "buy"));
-        assertEquals(1, count("business_failed", SHOP + "broke"), "a failure the handler returned");
-        assertEquals(0, count("failed", SHOP + "broke"));
-        assertEquals(1, count("failed", SHOP + "boom"), "an exception");
-        assertEquals(0, count("business_failed", SHOP + "boom"), "the runtime's own code says nothing about the business");
+        assertEquals(4, executed(PLAYER));
+        assertEquals(1, backend.count("managame.runtime.tasks.failed", "domain", "1"));
     }
 
-    @Test void howLongTasksWaitedIsReadByDomainUntilClosed() throws Exception {
-        CountDownLatch release = new CountDownLatch(1), finished = new CountDownLatch(1);
-        GameRuntime runtime = observed();
-        runtime.execute(PLAYER_ONE, context -> release.await());
-        runtime.execute(PLAYER_ONE, context -> finished.countDown());
-        Thread.sleep(2);
-        release.countDown();
-        assertTrue(finished.await(5, TimeUnit.SECONDS));
-        await(() -> backend.gauge("managame.runtime.tasks.wait_bucket", "domain", "1", "le", "+Inf") == 2);
-        assertTrue(backend.gauge("managame.runtime.tasks.wait_nanos", "domain", "1") >= 2_000_000, "the second waited for the first");
-        runtime.close();
-        assertFalse(backend.gauges.containsKey(Backend.key("managame.runtime.tasks.wait_nanos", "domain", "1")));
+    @Test void aVirtualThreadDomainRegistersSixMetersAndSuccessUpdatesOneCounter() {
+        List<String> updates = new CopyOnWriteArrayList<>();
+        Backend recording = new Backend() {
+            @Override public Counter counter(String name, String... tags) {
+                Counter counter = super.counter(name, tags);
+                return amount -> {
+                    updates.add(name);
+                    counter.increment(amount);
+                };
+            }
+        };
+        try (GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads()).metrics(recording).build()) {
+            Dispatcher dispatcher = Dispatcher.builder(runtime).register(List.of(new Shop())).build();
+            dispatcher.dispatch(PLAYER_ONE, new Buy(1), result -> {});
+            assertEquals(Set.of("managame.runtime.tasks.pending[domain, 1]", "managame.runtime.routes.max_pending[domain, 1]"),
+                    recording.gauges.keySet());
+        }
+        assertEquals(Set.of("managame.runtime.tasks.executed[domain, 1]", "managame.runtime.tasks.failed[domain, 1]",
+                "managame.runtime.tasks.refused[domain, 1]", "managame.runtime.timer.skipped[domain, 1]"), recording.counts.keySet());
+        assertEquals(List.of("managame.runtime.tasks.executed"), updates);
+        assertTrue(recording.gauges.isEmpty());
     }
 
-    @Test void aTaskWrittenByHandCountsUnderTheClassThatWroteItAndANamedClassUnderItsOwn() {
-        String owner = RuntimeMetricsTest.class.getName();
-        GameRuntime runtime = observed();
-        runtime.execute(PLAYER_ONE, context -> Thread.sleep(2));
-        runtime.execute(PLAYER_ONE, new GameTask<GameContext>() {
-            @Override public void run(GameContext context) {}
-        });
-        runtime.execute(PLAYER_ONE, new Settle());
-        runtime.close();
-
-        assertEquals(2, count("calls", owner), "a lambda and an anonymous class");
-        assertTrue(count("run_nanos", owner) >= 2_000_000, "how long they ran");
-        assertEquals(1, count("calls", owner + "$Settle"));
+    @Test void slowTaskLoggingKeepsCountsWithoutRegisteringTimers() {
+        try (GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads())
+                .metrics(backend).slowTask(Duration.ofSeconds(1)).errorHandler((context, cause) -> {}).build()) {
+            runtime.execute(PLAYER_ONE, context -> {});
+            runtime.execute(PLAYER_ONE, context -> { throw new IllegalStateException("boom"); });
+            assertEquals(2, backend.gauges.size());
+        }
+        assertEquals(2, executed(PLAYER));
+        assertEquals(1, backend.count("managame.runtime.tasks.failed", "domain", "1"));
+        assertTrue(backend.gauges.isEmpty());
     }
 
-    @Test void workContinuedOnARequestCountsUnderItsHandler() throws Exception {
+    @Test void aRequestAndItsContinuationCountAsTwoExecutions() throws Exception {
         GameRuntime runtime = observed();
         Shop shop = new Shop();
         Dispatcher dispatcher = Dispatcher.builder(runtime).register(List.of(shop)).build();
@@ -277,7 +281,7 @@ class RuntimeMetricsTest {
         runtime.close();
 
         assertEquals(List.of("done"), answers);
-        assertEquals(2, count("calls", SHOP + "later"), "the handler, then its continuation");
+        assertEquals(2, executed(PLAYER), "the handler, then its continuation");
     }
 
     record Ask(long other) {}
@@ -297,7 +301,7 @@ class RuntimeMetricsTest {
         }
     }
 
-    @Test void whatComesBackThroughAContinuationCountsUnderItsHandler() throws Exception {
+    @Test void aContinuationCountsInItsOriginalDomain() throws Exception {
         GameRuntime runtime = observed();
         Asker asker = new Asker(runtime);
         Dispatcher dispatcher = Dispatcher.builder(runtime).register(List.of(asker)).build();
@@ -308,7 +312,7 @@ class RuntimeMetricsTest {
         runtime.close();
 
         assertEquals(List.of("answered"), answers);
-        assertEquals(2, count("calls", RuntimeMetricsTest.class.getName() + "$Asker#ask"), "the handler, then what came back");
+        assertEquals(2, executed(PLAYER), "the handler, then what came back");
     }
 
     record Visit(long other) {}
@@ -324,7 +328,7 @@ class RuntimeMetricsTest {
         }
     }
 
-    @Test void bothStepsOfACallCountUnderTheHandlerThatMadeIt() {
+    @Test void aCallWithinOneDomainCountsBothSteps() {
         GameRuntime runtime = observed();
         Dispatcher dispatcher = Dispatcher.builder(runtime).register(List.of(new Visitor(runtime))).build();
         List<Object> answers = new CopyOnWriteArrayList<>();
@@ -332,16 +336,18 @@ class RuntimeMetricsTest {
         runtime.close();
 
         assertEquals(List.of("seen"), answers);
-        assertEquals(3, count("calls", RuntimeMetricsTest.class.getName() + "$Visitor#visit"), "the handler and its two steps");
+        assertEquals(3, executed(PLAYER), "the handler and its two steps");
     }
 
-    @Test void aCallByKeyCountsUnderTheCallingClass() {
-        GameRuntime runtime = observed();
+    @Test void aCrossDomainCallCountsEachStepWhereItRuns() {
+        GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads())
+                .domain(WORLD, RouteExecutors.virtualThreads()).metrics(backend).build();
         List<Long> visited = new CopyOnWriteArrayList<>();
-        runtime.execute(PLAYER_ONE, context -> runtime.call(PLAYER, 2, id -> id).then(visited::add));
+        runtime.execute(PLAYER_ONE, context -> runtime.call(WORLD, 2, id -> id).then(visited::add));
         runtime.close();
         assertEquals(List.of(2L), visited);
-        assertEquals(3, count("calls", getClass().getName()));
+        assertEquals(2, executed(PLAYER), "request and result");
+        assertEquals(1, executed(WORLD), "target");
     }
 
     @Domain(PLAYER)
@@ -355,7 +361,7 @@ class RuntimeMetricsTest {
         @Cron(value = "* * * * * *", domain = PLAYER) void tick() { ran.countDown(); }
     }
 
-    @Test void subscribersAndTimersCountUnderTheirOwnNames() throws Exception {
+    @Test void subscribersAndTimersCountInTheirDomain() throws Exception {
         GameRuntime runtime = observed();
         EventBus.builder(runtime).register(List.of(new Subscriber())).build().publish(new Buy(1));
         Jobs jobs = new Jobs();
@@ -368,10 +374,7 @@ class RuntimeMetricsTest {
         }
         runtime.close();
 
-        String test = RuntimeMetricsTest.class.getName();
-        assertEquals(1, count("calls", test + "$Subscriber#on"));
-        assertTrue(count("calls", test + "$Jobs#tick") >= 1);
-        assertEquals(1, count("calls", test), "the lambda given to the timer");
+        assertTrue(executed(PLAYER) >= 3, "subscriber, timer and at least one cron firing");
     }
 
     @Domain(PLAYER)
@@ -390,7 +393,7 @@ class RuntimeMetricsTest {
         @Override public SocketAddress remoteAddress() { return null; }
     }
 
-    @Test void anEndpointReportsItsCallsAndTheFailuresItAnswers() {
+    @Test void httpRequestsCountInTheirDomain() {
         GameRuntime runtime = observed();
         HttpRoutes routes = HttpRoutes.builder(runtime).register(List.of(new Admin())).build();
         for (String path : List.of("/ok", "/refused")) {
@@ -400,13 +403,11 @@ class RuntimeMetricsTest {
         }
         runtime.close();
 
-        String admin = RuntimeMetricsTest.class.getName() + "$Admin#";
-        assertEquals(1, count("calls", admin + "ok"));
-        assertEquals(0, count("business_failed", admin + "ok"));
-        assertEquals(1, count("business_failed", admin + "refused"));
+        assertEquals(2, executed(PLAYER));
+        assertEquals(0, backend.count("managame.runtime.tasks.failed", "domain", "1"));
     }
 
-    @Test void aSlowTaskIsLoggedWithWhatItIsAndWhoseItIs() {
+    @Test void aSlowTaskIsLoggedWithItsRouteAndTimingsEvenWithoutMetrics() {
         Logger logger = Logger.getLogger("cn.managame.runtime");
         List<String> logged = new CopyOnWriteArrayList<>();
         Handler capture = new Handler() {
@@ -418,14 +419,12 @@ class RuntimeMetricsTest {
         try {
             GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.striped(1)).slowTask(Duration.ofMillis(1)).build();
             runtime.execute(GameContext.of(PLAYER, 7, (byte) 2, 9), context -> Thread.sleep(5));
-            runtime.execute(GameContext.of(PLAYER, 8, (byte) 2, 9), new Settle());
             runtime.close();
         } finally {
             logger.removeHandler(capture);
         }
-        assertTrue(logged.stream().anyMatch(line -> line.contains("Slow task") && line.contains("handler=" + RuntimeMetricsTest.class.getName() + ",")
+        assertTrue(logged.stream().anyMatch(line -> line.contains("Slow task") && line.contains("wait=") && line.contains("run=")
                 && line.contains("domain=1") && line.contains("routeKey=7") && line.contains("businessType=2") && line.contains("businessId=9")), logged.toString());
-        assertTrue(logged.stream().noneMatch(line -> line.contains("routeKey=8")), "one that was not slow");
     }
 
     @Test void aSlowTaskThresholdMustBePositive() {

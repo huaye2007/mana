@@ -33,10 +33,10 @@ public final class Continuation {
 
     /**
      * Queues {@code task} on the route of the task this was taken in and returns; it later runs with that task's
-     * context as {@link Context#current()}, a request's still able to answer, and counts as that request's handler.
+     * context as {@link Context#current()}, so a request can still be answered.
      * Other tasks of the route may run before it, so it goes by the state as it is by then. Throws GameRuntimeException
      * with RUNTIME_CLOSED once the runtime is shut down; the task then never runs, its {@link GameTask#refused} does,
      * and a request is first failed with that code, as by {@link GameRuntime#execute}.
      */
-    public void execute(GameTask<? super Context> task) { runtime.handOn(null, context, task); }
+    public void execute(GameTask<? super Context> task) { runtime.handOn(context, task); }
 }
