@@ -11,7 +11,8 @@ depends on it, and its benchmarks of one component never join it with another.
 | `cn.managame.benchmark.common` | `MetadataBenchmark`, `IdGeneratorBenchmark`, `MetricsBenchmark` | Building metadata, reading a value, wrapping received bytes, setting one more value; making ids; counting with the no-op metrics against doing nothing, and through `Metrics` over a LongAdder against the LongAdder alone, by one thread and by four (ns/op) |
 | `cn.managame.benchmark.network` | `EchoThroughputBenchmark`, `EchoLatencyBenchmark`, and the same as `…ProcessBenchmark` | Length-framed messages echoed over loopback: per second with many in flight, and the round trip of one |
 | `cn.managame.benchmark.runtime` | `ExecuteThroughputBenchmark`, `DispatchThroughputBenchmark`, `RouteLoadBenchmark` | Task and request throughput with and without interceptors or metrics, cross-route calls, continuations, bursts on hot and new keys, Snowflake IDs, handoffs to a full route, task and timer latency |
-| `cn.managame.benchmark.runtime` | `StripedPurchaseBenchmark` | In-memory purchases through the Dispatcher on four fixed workers, with metrics off and on |
+| `cn.managame.benchmark.runtime` | `StripedPurchaseBenchmark` | In-memory purchases through the Dispatcher on four or eight fixed workers, with metrics off and on |
+| `cn.managame.benchmark.runtime` | `WorkerPurchaseBenchmark` | Completed in-memory purchases per worker with one sender, four senders sharing players, or one sender per worker |
 | `cn.managame.benchmark.runtime` | `PurchaseTcpBenchmark`, `PurchaseTcpProcessBenchmark` | Purchase throughput and round-trip latency over four loopback TCP connections, with the server in the same JVM or its own |
 | `cn.managame.benchmark.rpc` | `CallThroughputBenchmark`, `CallLatencyBenchmark`, `NotifyThroughputBenchmark`, and the same as `…ProcessBenchmark` | Calls answered and notifies handled per second with many in flight, and the round trip of one call |
 | `cn.managame.benchmark.rpc` | `CallPressureBenchmark` | Four-connection throughput with sequential keys or ten fixed low bits, and a 64-byte round trip with 0, 3072 or 4095 calls already waiting |
@@ -49,10 +50,19 @@ in a virtual thread executor. One operation reads the total and the maximum pend
 per pair. `gauges` reads the registered suppliers, which can share one scan. `direct` calls the executor twice
 for two live readings. Setup, draining the initial burst and shutdown are outside the measurement.
 
-`StripedPurchaseBenchmark` gives each of four senders its own window of 1,024 outstanding requests.
+`StripedPurchaseBenchmark` varies the worker count between four and eight while keeping four senders
+and an independent window of 1,024 outstanding requests per sender.
 All four dispatch to the same 1,024 players. Each handler checks the balance, deducts coins, adds an item
 and replies with the quantity owned. Each iteration drains outstanding replies and checks the replies,
 balances and total items against the submitted requests. The measurement excludes network and database I/O.
+
+`WorkerPurchaseBenchmark` dispatches one purchase at a time to the same shop. Each sender allows up to
+1,024 outstanding requests and reads a separate reply count for each worker when its window fills.
+`single` uses one sender and one worker. In `mixed`, four senders each visit all 1,024 players on four workers.
+In `partitioned`, each sender visits only players assigned to its worker, determined at setup by running
+one task per player. This measures the effect of sender placement. JMH reports total throughput.
+Each iteration also prints the successful replies per second on each worker, including the time to finish
+outstanding tasks. It checks the reply and task counts, balances and inventory.
 
 `PurchaseTcpBenchmark` runs the same shop over TCP. Each connection serves 256 distinct players.
 `purchase` allows up to 256 outstanding requests per connection. `roundTrip` waits for each reply and

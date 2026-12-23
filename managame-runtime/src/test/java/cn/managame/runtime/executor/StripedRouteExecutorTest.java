@@ -12,6 +12,7 @@ import cn.managame.runtime.GameRuntimeException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -75,6 +76,31 @@ class StripedRouteExecutorTest {
         assertEquals(4097, executor.completedTasks().getAsLong());
     }
 
+    @Test void aFullChunkDoesNotGiveTheNextChunkAnotherWaitingLimit() throws Exception {
+        RouteExecutor executor = RouteExecutors.striped(1, 1023);
+        CountDownLatch running = new CountDownLatch(1);
+        Semaphore release = new Semaphore(0);
+        try {
+            executor.execute(1, () -> {
+                running.countDown();
+                release.acquireUninterruptibly();
+            });
+            assertTrue(running.await(5, TimeUnit.SECONDS));
+            for (int i = 0; i < 1023; i++) executor.execute(2, () -> {});
+            assertEquals(ROUTE_EXECUTOR_OVERLOADED, assertThrows(GameRuntimeException.class,
+                    () -> executor.execute(3, () -> {})).errorCode());
+            executor.handOn(4, () -> {});
+            assertEquals(ROUTE_EXECUTOR_OVERLOADED, assertThrows(GameRuntimeException.class,
+                    () -> executor.execute(5, () -> {})).errorCode());
+            assertEquals(1025, executor.pending());
+        } finally {
+            release.release();
+            executor.shutdown();
+        }
+        assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        assertEquals(1025, executor.completedTasks().getAsLong());
+    }
+
     @Test void concurrentSendersKeepTheirOrderOnOneWorker() throws Exception {
         RouteExecutor executor = RouteExecutors.striped(1);
         int tasks = 4096;
@@ -111,6 +137,38 @@ class StripedRouteExecutorTest {
         }
         assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
         assertEquals(4096, executor.completedTasks().getAsLong());
+    }
+
+    @Test void workerParksAfterABurstAndWakesAcrossAChunkBoundary() throws Exception {
+        RouteExecutor executor = RouteExecutors.striped(1);
+        var worker = new CompletableFuture<Thread>();
+        var resumed = new CompletableFuture<Thread>();
+        Semaphore release = new Semaphore(0);
+        try {
+            executor.execute(1, release::acquireUninterruptibly);
+            for (int i = 1; i < 1023; i++) executor.execute(1, () -> {});
+            executor.execute(1, () -> worker.complete(Thread.currentThread()));
+            release.release();
+            Thread thread = worker.get(5, TimeUnit.SECONDS);
+            awaitParked(thread);
+            assertEquals(1024, executor.completedTasks().getAsLong());
+            assertEquals(0, executor.pending());
+
+            executor.handOn(1, () -> resumed.complete(Thread.currentThread()));
+            assertEquals(thread, resumed.get(5, TimeUnit.SECONDS));
+            awaitParked(thread);
+        } finally {
+            release.release();
+            executor.shutdown();
+        }
+        assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+        assertEquals(1025, executor.completedTasks().getAsLong());
+    }
+
+    private static void awaitParked(Thread worker) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (worker.getState() != Thread.State.WAITING && System.nanoTime() < deadline) Thread.sleep(1);
+        assertEquals(Thread.State.WAITING, worker.getState());
     }
 
     @Test void shutdownRacingWithSubmissionsDrainsExactlyTheAcceptedPrefix() throws Exception {

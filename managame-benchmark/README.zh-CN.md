@@ -9,7 +9,8 @@
 | `cn.managame.benchmark.common` | `MetadataBenchmark`、`IdGeneratorBenchmark`、`MetricsBenchmark` | 构建 metadata、读取一个值、包装收到的字节、再设置一个值；生成 id；用 no-op 指标计数，与什么都不做对比；经 `Metrics` 用 LongAdder 计数，与直接用 LongAdder 对比，单线程和四线程（ns/op） |
 | `cn.managame.benchmark.network` | `EchoThroughputBenchmark`、`EchoLatencyBenchmark`，以及对应的 `…ProcessBenchmark` | 在回环地址上回显带长度前缀的消息：多个消息在途时的每秒吞吐，以及单条消息的往返时间 |
 | `cn.managame.benchmark.runtime` | `ExecuteThroughputBenchmark`、`DispatchThroughputBenchmark`、`RouteLoadBenchmark` | 带和不带拦截器或指标的任务与请求吞吐，跨路由调用、续接、热键、新键、雪花 ID、满队列交接，以及任务和定时器延迟 |
-| `cn.managame.benchmark.runtime` | `StripedPurchaseBenchmark` | 通过 Dispatcher 在 4 个固定工作线程上执行内存购买逻辑，对比开启和关闭指标时的吞吐量 |
+| `cn.managame.benchmark.runtime` | `StripedPurchaseBenchmark` | 通过 Dispatcher 在 4 或 8 个固定工作线程上执行内存购买逻辑，对比开启和关闭指标时的吞吐量 |
+| `cn.managame.benchmark.runtime` | `WorkerPurchaseBenchmark` | 逐条分发内存购买请求，对比单线程、多个发送方共享玩家和按工作线程分配玩家时各工作线程的完成量 |
 | `cn.managame.benchmark.runtime` | `PurchaseTcpBenchmark`、`PurchaseTcpProcessBenchmark` | 4 条本机回环 TCP 连接上的购买吞吐量和往返延迟，服务端与客户端同进程或分进程运行 |
 | `cn.managame.benchmark.rpc` | `CallThroughputBenchmark`、`CallLatencyBenchmark`、`NotifyThroughputBenchmark`，以及对应的 `…ProcessBenchmark` | 多个请求在途时每秒应答的调用数和处理的通知数，以及单个调用的往返时间 |
 | `cn.managame.benchmark.rpc` | `CallPressureBenchmark` | 比较连续键和低 10 位固定的键在四条连接上的吞吐，以及已有 0、3072、4095 个调用等待时 64 字节请求的往返延迟 |
@@ -31,8 +32,13 @@ runtime 的 Metered 基准测量任务执行期间更新指标的开销。`Count
 
 `PendingMetricsBenchmark` 单独测量采集成本。虚拟线程执行器保留 10,240 或 1,048,576 个空闲键，每次操作读取总积压和最大积压，单位为微秒。`gauges` 读取注册给监控后端的两个指标，可以共享一次扫描。`direct` 直接向执行器查询两次实时值。创建键、等待初始任务完成和关闭执行器均不计入耗时。
 
-`StripedPurchaseBenchmark` 用 4 个发送线程向同一批 1,024 名玩家分发请求，每个发送线程独立限制最多 1,024 个未应答请求。
+`StripedPurchaseBenchmark` 分别用 4 和 8 个工作线程处理请求。固定用 4 个发送线程向同一批 1,024 名玩家分发请求，每个发送线程独立限制最多 1,024 个未应答请求。
 处理器检查余额、扣款、增加物品并返回持有数量。每轮结束时等全部应答返回，检查应答、余额和物品总数。测试不包含网络和数据库 I/O。
+
+`WorkerPurchaseBenchmark` 对同一个商店逐笔分发，每个发送线程最多保留 1,024 个未应答请求，窗口满时按工作线程读取应答数。
+`single` 用 1 个发送线程和 1 个工作线程。`mixed` 用 4 个发送线程和 4 个工作线程，每个发送线程都访问全部 1,024 名玩家。
+`partitioned` 在初始化时为每名玩家运行一次任务，确定其工作线程，再让每个发送线程只访问对应工作线程上的玩家，用于衡量发送方分布的影响。
+JMH 汇总显示总吞吐。每轮另外输出每个工作线程每秒的成功应答数，计时包含等待未完成任务结束的时间，并核对任务数、应答数、余额和物品数量。
 
 `PurchaseTcpBenchmark` 通过 TCP 执行同一套购买逻辑，每条连接负责互不重叠的 256 名玩家。
 `purchase` 允许每条连接最多有 256 个未应答请求。`roundTrip` 每次等应答到达再发下一条，以微秒采样往返时间。

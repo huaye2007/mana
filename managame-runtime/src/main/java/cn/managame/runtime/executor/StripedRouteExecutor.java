@@ -9,7 +9,7 @@ import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.LongSupplier;
@@ -17,7 +17,10 @@ import java.util.function.LongSupplier;
 /** One FIFO per platform thread. All keys on the same thread share its queue and its waiting limit. */
 final class StripedRouteExecutor implements RouteExecutor {
     private static final System.Logger LOG = System.getLogger("cn.managame.runtime");
-    private static final int SIZE = 1024, BATCH = 64, SPINS = 32;
+    private static final int SIZE = 1024, BATCH = 64;
+    private static final int CURSOR = 16;
+    private static final int IDLE_SPINS = 32, BUSY_SPINS = 256;
+    private static final long SHORT_WAIT_NANOS = TimeUnit.MICROSECONDS.toNanos(8);
     private final Stripe[] stripes;
     private final int maxPendingPerThread;
     private final CountDownLatch terminated;
@@ -42,7 +45,7 @@ final class StripedRouteExecutor implements RouteExecutor {
     @Override public LongSupplier completedTasks() {
         return () -> {
             long completed = 0;
-            for (Stripe stripe : stripes) completed += stripe.read.get();
+            for (Stripe stripe : stripes) completed += stripe.completed();
             return completed;
         };
     }
@@ -81,24 +84,32 @@ final class StripedRouteExecutor implements RouteExecutor {
     /** Producers reserve consecutive slots. Closing sets the sign bit in the very same cursor. */
     private static final class Chunk {
         final long base;
+        final boolean fits;
         final AtomicInteger write = new AtomicInteger();
         final AtomicReferenceArray<Runnable> slots = new AtomicReferenceArray<>(SIZE);
         volatile Chunk next;
 
-        Chunk(long base) { this.base = base; }
+        Chunk(long base, long completed, int maxWaiting) {
+            this.base = base;
+            // Completions never go backwards. If the last slot fits now, every slot will fit.
+            fits = base + SIZE - 1 - completed <= maxWaiting;
+        }
     }
 
     private final class Stripe implements Runnable {
         final Thread worker;
-        final AtomicLong read = new AtomicLong();
-        private Chunk head = new Chunk(0);
+        // Keep the worker's per-task write off the cache lines the producers read.
+        private final AtomicLongArray read = new AtomicLongArray(2 * CURSOR);
+        private Chunk head = new Chunk(0, 0, maxPendingPerThread);
         private volatile Chunk tail = head;
         private volatile boolean sleeping;
 
         Stripe(String name) { worker = Thread.ofPlatform().name(name).unstarted(this); }
 
+        long completed() { return read.get(CURSOR); }
+
         long pending() {
-            long first = read.get();
+            long first = completed();
             Chunk chunk = tail;
             return chunk.base + (chunk.write.get() & Integer.MAX_VALUE) - first;
         }
@@ -110,7 +121,7 @@ final class StripedRouteExecutor implements RouteExecutor {
                 int slot = chunk.write.get();
                 if (slot < 0) throw new GameRuntimeException(ROUTE_EXECUTOR_CLOSED, "the striped executor is shut down");
                 // The consumer keeps the front slot until the task finishes. Only the rest count as waiting.
-                if (maxWaiting != Long.MAX_VALUE && chunk.base + slot - read.get() > maxWaiting)
+                if (!chunk.fits && maxWaiting != Long.MAX_VALUE && chunk.base + slot - completed() > maxWaiting)
                     throw new GameRuntimeException(ROUTE_EXECUTOR_OVERLOADED, worker.getName() + " is full");
                 if (slot == SIZE) {
                     extend(chunk);
@@ -125,7 +136,8 @@ final class StripedRouteExecutor implements RouteExecutor {
         }
 
         private synchronized void extend(Chunk full) {
-            if (tail == full && full.write.get() == SIZE) tail = full.next = new Chunk(full.base + SIZE);
+            if (tail == full && full.write.get() == SIZE)
+                tail = full.next = new Chunk(full.base + SIZE, completed(), maxPendingPerThread);
         }
 
         synchronized void close() {
@@ -136,7 +148,7 @@ final class StripedRouteExecutor implements RouteExecutor {
         }
 
         @Override public void run() {
-            int slot = 0;
+            int slot = 0, spins = IDLE_SPINS;
             for (;;) {
                 if (slot == SIZE && head.next != null) {
                     head = head.next;
@@ -154,9 +166,14 @@ final class StripedRouteExecutor implements RouteExecutor {
                     } catch (Throwable failure) {
                         LOG.log(Level.ERROR, "Route task escaped the runtime", failure);
                     }
-                    read.lazySet(head.base + ++slot);
+                    read.lazySet(CURSOR, head.base + ++slot);
                 }
-                if (slot == start && !awaitTask(slot)) break;
+                if (slot != start || spin(slot, spins)) continue;
+                // Grow only on quick wakeups. A spin that found work already had enough time.
+                long waitingSince = System.nanoTime();
+                if (!awaitTask(slot)) break;
+                spins = System.nanoTime() - waitingSince < SHORT_WAIT_NANOS
+                        ? Math.min(spins * 2, BUSY_SPINS) : IDLE_SPINS;
             }
             terminated.countDown();
         }
@@ -165,11 +182,15 @@ final class StripedRouteExecutor implements RouteExecutor {
             return slot == SIZE ? head.next != null : head.slots.get(slot) != null;
         }
 
-        private boolean awaitTask(int slot) {
-            for (int i = 0; i < SPINS; i++) {
+        private boolean spin(int slot, int spins) {
+            for (int i = 0; i < spins; i++) {
                 if (ready(slot)) return true;
                 Thread.onSpinWait();
             }
+            return false;
+        }
+
+        private boolean awaitTask(int slot) {
             // Publish the intent to park before rechecking both the next slot and the close boundary.
             sleeping = true;
             int end = head.write.get();
