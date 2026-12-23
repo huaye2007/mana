@@ -29,7 +29,8 @@ class RouteKeysTest {
         long guildId = 5;
     }
     static class Derived extends Base {}
-    record Boxed(Long guildId) {}
+    interface Keyed<T> { T guildId(); }
+    record Boxed(Long guildId) implements Keyed<Long> {} // also has a compiler-generated Object guildId() bridge
     record Named(String guildId) {}
     /** A method of the exact name wins over the getter. */
     static final class Both {
@@ -71,7 +72,7 @@ class RouteKeysTest {
         assertEquals(6, applyByGetter.route(runtime, role, new ApplyReq()).routeKey(), "or by the getter's own name");
         assertEquals(5, handler("derived").route(runtime, role, new Derived()).routeKey(), "an inherited field");
         assertEquals(8, handler("boxed").route(runtime, role, new Boxed(8L)).routeKey(), "a box");
-        assertThrows(NullPointerException.class, () -> handler("boxed").route(runtime, role, new Boxed(null)), "a null box cannot route");
+        assertThrows(IllegalArgumentException.class, () -> handler("boxed").route(runtime, role, new Boxed(null)), "a null box cannot route");
         assertEquals(1, handler("both").route(runtime, role, new Both()).routeKey());
         assertEquals(Route.of(GUILD, 1001, ROLE, 1001), handler("mine").route(runtime, role, new Chat("hi")));
         assertEquals(Route.of(ROOM, 9, ROLE, 1001), handler("chat").route(runtime, role, new Chat("hi")));
@@ -82,6 +83,18 @@ class RouteKeysTest {
         @Domain(GUILD) class NotIntegral { @HandleMethod(routeKey = "guildId") void named(Named named) {} }
         assertThrows(IllegalArgumentException.class, () -> AnnotatedMethod.scan(runtime, new Misspelt(), HandleMethod.class, HandleMethod::routeKey));
         assertThrows(IllegalArgumentException.class, () -> AnnotatedMethod.scan(runtime, new NotIntegral(), HandleMethod.class, HandleMethod::routeKey));
+    }
+
+    @Test void aRouteKeyMustDeclareAnIntegralTypeEvenWhenAMethodHandleCouldConvertIt() {
+        class MissingValue { void guildId() {} }
+        record Dynamic(Object guildId) {}
+        class Numeric { Number guildId = 1L; }
+        @Domain(GUILD) class NoValue { @HandleMethod(routeKey = "guildId") void handle(MissingValue msg) {} }
+        @Domain(GUILD) class AnyValue { @HandleMethod(routeKey = "guildId") void handle(Dynamic msg) {} }
+        @Domain(GUILD) class AnyNumber { @HandleMethod(routeKey = "guildId") void handle(Numeric msg) {} }
+        for (Object target : List.of(new NoValue(), new AnyValue(), new AnyNumber()))
+            assertThrows(IllegalArgumentException.class,
+                    () -> AnnotatedMethod.scan(runtime, target, HandleMethod.class, HandleMethod::routeKey));
     }
 
     private AnnotatedMethod handler(String name) {

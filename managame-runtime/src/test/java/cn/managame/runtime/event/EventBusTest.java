@@ -2,6 +2,7 @@ package cn.managame.runtime.event;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -90,6 +91,35 @@ class EventBusTest {
         events.publish(new Unheard());
         events.publish(new LevelUp(5, 0, 1));
         assertEquals("player 0 level 1 by 0 null", seen.poll(5, TimeUnit.SECONDS), "no acting player: route 0");
+    }
+
+    @Test void publicationsOutsideATaskHaveSeparateSources() throws Exception {
+        try (GameRuntime external = GameRuntime.builder().domain(PLAYER, RouteExecutors.striped(1), (source, message) -> {
+            if (((LevelUp) message).level() == 1) source.put(TRACE, "first");
+            return 0;
+        }).build()) {
+            EventBus bus = EventBus.builder(external).register(List.of(new Quests())).build();
+            bus.publish(new LevelUp(5, 0, 1));
+            bus.publish(new LevelUp(5, 0, 2));
+            assertEquals("player 0 level 1 by 0 first", seen.poll(5, TimeUnit.SECONDS));
+            assertEquals("player 0 level 2 by 0 null", seen.poll(5, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test void repeatedRoutingFailureDoesNotStopLaterSubscribers() throws Exception {
+        IllegalArgumentException invalid = new IllegalArgumentException("no room");
+        IllegalStateException other = new IllegalStateException("no guild");
+        @Domain(ROOM) class RoomLog { @EventMethod void on(LevelUp event) {} }
+        @Domain(GUILD) class Guild { @EventMethod void on(LevelUp event) {} }
+        try (GameRuntime routing = GameRuntime.builder()
+                .domain(ROOM, RouteExecutors.striped(1), (source, message) -> { throw invalid; })
+                .domain(GUILD, RouteExecutors.striped(1), (source, message) -> { throw other; })
+                .domain(PLAYER, RouteExecutors.striped(1)).build()) {
+            EventBus bus = EventBus.builder(routing).register(List.of(new RoomLog(), new RoomLog(), new Guild(), new Quests())).build();
+            assertSame(invalid, assertThrows(IllegalArgumentException.class, () -> bus.publish(new LevelUp(5, 0, 1))));
+            assertEquals(List.of(other), List.of(invalid.getSuppressed()));
+            assertEquals("player 0 level 1 by 0 null", seen.poll(5, TimeUnit.SECONDS));
+        }
     }
 
     @Test void aSubscriberThatCannotBeRoutedDoesNotStopTheOthers() throws Exception {

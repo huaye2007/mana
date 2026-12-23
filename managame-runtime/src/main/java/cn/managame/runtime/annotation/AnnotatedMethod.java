@@ -109,7 +109,7 @@ public final class AnnotatedMethod {
         for (Class<?> current = type; current != null && current != Object.class; current = current.getSuperclass()) {
             Method found = null;
             for (Method method : current.getDeclaredMethods()) {
-                if (method.getParameterCount() != 0 || Modifier.isStatic(method.getModifiers())) continue;
+                if (method.isBridge() || method.getParameterCount() != 0 || Modifier.isStatic(method.getModifiers())) continue;
                 if (method.getName().equals(name)) found = method;
                 else if (found == null && method.getName().equals(getter)) found = method;
             }
@@ -124,7 +124,7 @@ public final class AnnotatedMethod {
                         return routeKeyType(MethodHandles.lookup().unreflectGetter(field));
                     }
                 }
-            } catch (IllegalAccessException | RuntimeException e) {
+            } catch (ReflectiveOperationException | RuntimeException e) {
                 throw new IllegalArgumentException(describe(handler) + " cannot route by " + type.getName() + "." + name
                         + ": it must be an integral type or its box", e);
             }
@@ -132,7 +132,24 @@ public final class AnnotatedMethod {
         throw invalid(handler, "routes by " + name + ", which " + type.getName() + " has neither as a method, getter nor field");
     }
 
-    private static MethodHandle routeKeyType(MethodHandle reader) { return reader.asType(MethodType.methodType(long.class, Object.class)); }
+    private static MethodHandle routeKeyType(MethodHandle reader) throws ReflectiveOperationException {
+        Class<?> type = reader.type().unwrap().returnType();
+        if (type != long.class && type != int.class && type != short.class && type != byte.class && type != char.class)
+            throw new IllegalArgumentException("Invalid route key type " + reader.type().returnType().getTypeName());
+        Class<?> declared = reader.type().returnType();
+        if (!declared.isPrimitive()) {
+            // Check the returned box before unboxing. An exception inside the getter must still reach the caller.
+            MethodHandle check = MethodHandles.lookup().findStatic(AnnotatedMethod.class, "requireKey",
+                    MethodType.methodType(Object.class, Object.class));
+            reader = MethodHandles.filterReturnValue(reader, check.asType(MethodType.methodType(declared, declared)));
+        }
+        return reader.asType(MethodType.methodType(long.class, Object.class));
+    }
+
+    private static Object requireKey(Object key) {
+        if (key == null) throw new IllegalArgumentException("Null route key");
+        return key;
+    }
 
     private static IllegalArgumentException invalid(Method method, String problem) {
         return new IllegalArgumentException(describe(method) + " " + problem);
@@ -144,8 +161,8 @@ public final class AnnotatedMethod {
 
     /**
      * Where {@code message}, arriving from {@code source}, runs: in the method's domain, on the key its routeKey member
-     * holds, or else on the one the domain's resolver gives, acting for the source. An exception, such as a null boxed
-     * key, means the message cannot be routed.
+     * holds, or else on the one the domain's resolver gives, acting for the source. A null boxed key throws
+     * IllegalArgumentException. Exceptions from the getter or resolver pass through.
      */
     public Route route(GameRuntime runtime, Context source, Object message) {
         if (routeKey == null) return runtime.route(domain, source, message);

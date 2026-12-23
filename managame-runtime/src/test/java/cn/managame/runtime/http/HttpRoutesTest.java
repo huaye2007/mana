@@ -151,6 +151,43 @@ class HttpRoutesTest {
         assertEquals(400, send("POST", "/room", "x").statusCode());
     }
 
+    @Test void aMissingBoxedKeyIsBadInputButABrokenGetterIsAServerError() throws Exception {
+        record Target(String text) {
+            Long roleId() {
+                if (text.equals("broken")) throw new NullPointerException("broken getter");
+                return text.isEmpty() ? null : Long.valueOf(text);
+            }
+        }
+        @Domain(PLAYER) class Admin {
+            @HttpMethod(value = "/target", routeKey = "roleId") String target(Target target) {
+                return Long.toString(Context.current().routeKey());
+            }
+        }
+        HttpCodec codec = new HttpCodec() {
+            @Override public Object decode(FullHttpRequest request, Type type) { return new Target(HttpRequests.text(request)); }
+            @Override public FullHttpResponse encode(Object result) throws Exception { return HttpCodec.basic().encode(result); }
+        };
+        serve(HttpRoutes.builder(runtime).codec(codec).register(List.of(new Admin())).build());
+        assertEquals(400, send("POST", "/target", "").statusCode());
+        assertEquals(500, send("POST", "/target", "broken").statusCode());
+        assertEquals("7", send("POST", "/target", "7").body());
+    }
+
+    @Test void theResolverGetsAnEmptySourceForEachRequest() throws Exception {
+        MetadataKey<String> trace = MetadataKey.stringKey(1);
+        @Domain(WORLD) class Traced {
+            @HttpMethod("/trace") String read(String body) { return String.valueOf(Context.current().metadata().get(trace)); }
+        }
+        try (GameRuntime traced = GameRuntime.builder().domain(WORLD, RouteExecutors.striped(1), (source, message) -> {
+            if ("first".equals(message)) source.put(trace, "t1");
+            return 0;
+        }).build()) {
+            serve(HttpRoutes.builder(traced).register(List.of(new Traced())).build());
+            assertEquals("t1", send("POST", "/trace", "first").body());
+            assertEquals("null", send("POST", "/trace", "second").body());
+        }
+    }
+
     @Test void aFailingEndpointIsAnswered500() throws Exception {
         serve(routes().build());
         HttpResponse<String> response = send("POST", "/boom", "x");

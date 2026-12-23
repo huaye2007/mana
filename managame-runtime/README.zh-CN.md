@@ -98,7 +98,9 @@ runtime 把这次调用分成两个 `GameTask`。
   如果需要限制缓存的键数，例如键由客户端提供，可以用 `virtualThreads(maxPendingPerKey, idleTimeout, maxKeys)`。空闲键也占名额。达到上限后拒绝新键，已有键仍可接收任务，直到各自的等待队列已满。两种超限都返回 `ROUTE_EXECUTOR_OVERLOADED`。通过 `handOn` 交接的任务可越过这两个上限。
 - `striped(threads)` 用乘法散列将每个键固定到一个平台线程，低位相同的一批 ID（例如同服在同一毫秒内生成的 ID）也能分散到多个线程。线程编号属于内部实现，版本升级后可能变化。一个阻塞任务会卡住同一线程上的所有键。`striped(threads, maxPendingPerThread)` 默认每线程最多等待 65 536 个任务。
   每个线程只有一个先进先出队列，`handOn` 可以越过等待上限，仍然按提交顺序排队。提交方在每段 1 024 个槽位的数组中预留位置。工作线程每次最多连续执行 64 个就绪任务，有任务就执行，无需等满一批。队列为空时先短暂自旋，随后挂起。连续快速唤醒时逐步提高自旋上限，等待较久后恢复初始上限。
-- 也可以自己实现 `RouteExecutor`：`execute`，加上 `shutdown` 和 `awaitTermination`，用它自己的状态把活做完；如果它会因过载拒绝任务，还要实现 `handOn`，让任务能越过限制把工作交下去；能提供的话再实现 `pending`（关闭时要等它归零）和 `maxPending`，用于[积压指标](#指标)。
+- 自定义 `RouteExecutor` 需要实现 `execute`、`shutdown` 和 `awaitTermination`。如果会因过载拒绝任务，还要实现 `handOn` 来越过上限。
+  要保证停服时仍能跨域提交后续任务，`pending()` 必须实时返回执行中和排队中的任务总数。它默认返回 0，此时 runtime 可能在这个执行器仍有工作时关闭其他域。
+  实现 `maxPending()` 可提供[最大积压指标](#指标)。执行器已有完成数时，可以通过 `completedTasks()` 返回对应的 `LongSupplier`。
 
 可能阻塞在数据库调用上的任务适合虚拟线程。短小的纯计算任务可以用真实的键分布测一下 striped。工作线程自旋时会和 EventLoop 争用 CPU，选择线程数时也要带上网络流量比较。两种执行器都会串行处理同一个键。等待上限要考虑域能容忍的延迟，例如前方有 100 个任务，每个执行 1 ms，排队就要 100 ms。用突发流量检查 `tasks.pending`、`routes.max_pending` 和 `tasks.refused`，还要考虑可以越过上限的接续任务。
 
@@ -122,8 +124,9 @@ class GuildHandle {
 ```
 
 - `routeKey` 是方法参数里那个消息的成员名：先找同名的无参方法，再找它的 getter（`getGuildId()`，protobuf 和 JavaBean
-  的命名），再找字段，类型必须是整数或其包装类型。注册方法时就编译成 method handle，成员名写错或类型不对启动时就失败；
-  每条消息读一次，只多一次 method handle 调用。
+  的命名），再找字段。声明类型必须是 `byte`、`short`、`int`、`long`、`char` 或对应的包装类型。成员不存在或声明为
+  `void`、`Number`、`Object` 等其他类型时，注册就会失败。每条消息只多一次 method handle 调用。
+  包装类型的键为 null 时，Dispatcher 应答 `INVALID_ROUTE_KEY`，HttpRoutes 返回 400。
 - 只有需要的方法才写；同一个 domain 或同一个类里没写的方法，照样用 domain 的路由键。
 - 一个 domain 里路由键的含义要一致：公会 domain 里每个方法都必须按公会 id 路由，不管消息里叫什么名字，否则不同公会的任务会
   排到同一条路由上，同一个公会的任务也不再依次执行。框架判断不了一个成员装的是哪种 id。
@@ -191,7 +194,8 @@ class Gateway implements ConnectionHandler {
     }
     public void onInActive(Connection connection) {
         Session session = connection.get(SESSION);
-        if (session.roleId() != 0) dispatcher.dispatch(context(session, null), new Logout());   // 单向消息；排在该角色未完成的请求之后
+        if (session.roleId() != 0)
+            dispatcher.runtime().handOn(context(session, null), player -> players.leave(player.businessId()));
     }
     public void onException(Connection connection, Throwable cause) { connection.close(); }
 
@@ -311,9 +315,9 @@ EventBus events = EventBus.builder(runtime).register(List.of(new Quests(), new G
 events.publish(new LevelUp(1001, 7, 10));
 ```
 
-- 订阅者和处理器一样在启动时注册。每个订阅者在自己的 domain 里作为独立任务执行，路由键由该 domain 的 resolver 决定，绝不会在发布事件的任务内部执行；同一条路由按发布顺序收到事件。
-- 订阅者以发布任务的业务身份、带着它的 metadata 执行；在任务之外发布时为空上下文。
-- 事件只发给订阅了其精确类型的订阅者，按注册顺序。某个订阅者无法路由或被拒绝，不影响其它订阅者；全部投递后抛出第一个失败。
+- 每个订阅者都是独立任务。与发布者同路由的订阅者在发布任务结束后执行，其他路由的订阅者可以与发布任务并行执行。同一条路由按发布顺序收到事件。所有订阅者共享同一个事件对象，建议使用不可变事件。
+- 订阅者继承发布任务的业务身份和 metadata。在任务之外发布时，每次发布都有独立的空来源上下文。
+- 事件按精确类型匹配订阅者，按注册顺序提交任务。路由或提交失败时继续投递给其他订阅者，最后抛出第一个异常。后续异常会附加到第一个异常上，遇到与第一个相同的异常实例时跳过附加。
 - 上下文参数的类型为 `GameContext`（或 `Context`）。
 
 ## 定时器
@@ -418,7 +422,7 @@ NetworkServer.start(8080, HttpInitializer.http().contextPath("/admin").handler(r
 - 接口只有一个参数，由编解码器从请求中读出，通常就是请求体。路径在监听的 contextPath 之下精确匹配；方法默认为 POST，需要其它方法时用 `method` 指定，例如 `@HttpMethod(value = "/status", method = "GET")`。
 - `routeKey` 读的就是这个参数，所以 `@HttpMethod(value = "/notice", routeKey = "guildId")` 按请求体上的那个成员路由；没写时由 domain 的 resolver 路由。
 - 接口一般用不到上下文。需要时在接口内调用 `HttpRequestContext.current()`，或者把它声明为第一个参数：`(HttpRequestContext context, SendMail mail)`。通过它可以取 `request()`（读请求头和查询参数，接口返回前可读）、`remoteAddress()`，以及用 `reply` / `fail` 稍后应答。
-- 请求不代表任何人：`businessType` 和 `businessId` 都是 0，业务归属由接口从参数里读。编解码器拿得到整个请求，所以既可以从请求体、也可以从查询参数填充参数对象。
+- 每个 HTTP 请求都有独立的空来源上下文，`businessType` 和 `businessId` 都是 0。路由解析器写入的 metadata 只对这次请求生效。业务归属由接口从参数里读，编解码器可以从请求体和查询参数填充参数对象。
 - 状态码：未知路径 404；方法不对 405 并带 `Allow`；编解码器读不出参数 400，路由抛 `IllegalArgumentException` 也是 400；任务被拒绝（已关闭、过载）503；接口抛异常 500。
 - 辅助方法：`HttpRequests.query`、`longQuery`、`text`。
 
@@ -465,8 +469,9 @@ public FullHttpResponse encodeFailure(int errorCode, String[] args) throws IOExc
 ## 错误与关闭
 
 - `execute` 在关闭后抛带 `RUNTIME_CLOSED` 的 `GameRuntimeException`，执行器已满时抛带 `ROUTE_EXECUTOR_OVERLOADED` 的，任务都不会执行；如果是请求，会先以该错误码应答。未注册的 domain 抛 `IllegalArgumentException`。
-- 任务不会执行时，会调用它的 `refused(context)` 来代替 `run`：被拦截器拦下、拦截器在它之前抛了异常，或者 runtime 没有接受它。持有东西的任务（比如 `HttpRoutes` 交给 runtime 的任务持有请求缓冲区）在 `run` 结束时和 `refused` 里都要归还。lambda 不持有东西，两处都不用管。
+- 任务被拦截器拦下、拦截器在任务前抛异常或 runtime 拒绝提交时，会调用任务的 `refused(context)` 代替 `run`。任务持有的资源（例如 HTTP 请求缓冲区）在 `run` 结束时和 `refused` 里都要归还。提交被拒绝时，即使清理抛出异常，调用者收到的仍是原始拒绝异常，可以用 `getSuppressed()` 查看清理异常。
 - 任务抛出的异常交给错误处理器，默认记录日志（`builder.errorHandler((context, cause) -> ...)`）。
+  任务抛出异常时，runtime 解除上下文绑定后仍在工作线程上发送失败应答、调用错误处理器。在这里调用 `close()` 会抛出 `IllegalStateException`。需要停服时可以调用 `shutdown()`，再由其他线程等待结束。
   错误处理器抛异常或计数器更新失败时，runtime 记录错误并继续处理这条路由的任务。计数器更新失败不影响请求应答。
 - 限流和关闭只针对从外部进来的工作。在游戏任务里调用 `execute` 不会因为过载或关闭被拒绝，已接受的工作能把开始的事做完。任务在 runtime 之外发起的工作经它的 `continuation()` 回来，同样不会因为过载被拒绝：一条路由超出上限的量，最多是正在回来路上的结果数；只有已关闭的 runtime 会以 `RUNTIME_CLOSED` 拒绝它。其它调用方都算入口，它们的任务可能被拒绝；例外是用 `handOn` 交进来的、已经发生且没有第二次机会的事，它同样只会被已关闭的 runtime 拒绝。任务不断给自己交工作时同样会越过所有限制，可以从 `routes.max_pending` 发现。
 - `shutdown()` 拒绝来自外部的任务，并立即返回。已接受的任务继续执行，也可以继续交出工作，所有 domain 都没有工作后执行器才关闭；`awaitTermination(timeout)` 等到这一步，`close()` 两者都做，不能在任务中调用。先关闭各入口（服务器、RPC、定时器等），再关闭 runtime，这样 RPC 回调带回来的工作进来时 runtime 还能接受。

@@ -9,9 +9,9 @@ import cn.managame.network.connection.ConnectionHandler;
 import cn.managame.network.netty.ConnectionInitializer;
 import cn.managame.network.netty.NetworkHandlers;
 import cn.managame.network.netty.NetworkServer;
-import cn.managame.runtime.Context;
 import cn.managame.runtime.GameContext;
 import cn.managame.runtime.GameRuntime;
+import cn.managame.runtime.GameTask;
 import cn.managame.runtime.RouteKeys;
 import cn.managame.runtime.annotation.Domain;
 import cn.managame.runtime.annotation.HandleMethod;
@@ -24,8 +24,10 @@ import java.io.DataOutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
@@ -39,6 +41,7 @@ import org.junit.jupiter.api.Test;
  */
 class PlayerGatewayExampleTest {
     private static final int PLAYER = 1, LOGIN = 2;
+    private static final int MAX_WAITING = 4;
     private static final int SOLD_OUT = 10_001;   // the game's own code; its message shows the item
     private static final byte ROLE = 1;
     private static final AttributeKey<Session> SESSION = AttributeKey.valueOf("example.session");
@@ -46,7 +49,6 @@ class PlayerGatewayExampleTest {
     // The application's messages
     record Login(long roleId) {}
     record Buy(int item) {}
-    record Logout() {}
 
     /**
      * The application's session, kept on its connection: the connection and, once logged in, the role it acts for. It
@@ -60,19 +62,18 @@ class PlayerGatewayExampleTest {
     }
 
     @Domain(PLAYER)
-    class Shop {
+    static class Shop {
         @HandleMethod HandleResult buy(HandleContext context, Buy buy) {
             if (buy.item() > 9) return HandleResult.fail(SOLD_OUT, String.valueOf(buy.item()));
             return HandleResult.ok("role " + context.businessId() + " bought " + buy.item());
         }
-        @HandleMethod void logout(Logout logout) { loggedOut.add(Context.current().businessId()); }
     }
 
     /**
      * The application's ConnectionHandler: it decodes packets, keeps the session, gives each message the context of
      * the role it acts for, and writes answers through its callback, which holds the connection and the packet's seq.
      */
-    record Gateway(Dispatcher dispatcher) implements ConnectionHandler {
+    record Gateway(Dispatcher dispatcher, GameTask<GameContext> logout) implements ConnectionHandler {
         @Override public void onActive(Connection connection) { connection.set(SESSION, new Session(connection, 0)); }
 
         @Override public void onRead(Connection connection, Object message) {
@@ -96,7 +97,7 @@ class PlayerGatewayExampleTest {
 
         @Override public void onInActive(Connection connection) {
             Session session = connection.get(SESSION);
-            if (session.roleId() != 0) dispatcher.dispatch(context(session), new Logout()); // after the role's pending requests
+            if (session.roleId() != 0) dispatcher.runtime().handOn(context(session), logout);
         }
 
         /** Whom a message from the session acts for: the role, on its own route, or nobody before login. */
@@ -109,7 +110,7 @@ class PlayerGatewayExampleTest {
     }
 
     private final GameRuntime runtime = GameRuntime.builder()
-            .domain(PLAYER, RouteExecutors.virtualThreads(), (source, message) -> {
+            .domain(PLAYER, RouteExecutors.virtualThreads(MAX_WAITING, Duration.ofMinutes(1)), (source, message) -> {
                 if (source.businessId() == 0) throw new IllegalArgumentException("Not logged in");
                 return RouteKeys.businessId().routeKey(source, message);
             })
@@ -120,7 +121,8 @@ class PlayerGatewayExampleTest {
                     .addLast(NetworkHandlers.lengthFieldFraming(1024))
                     .addLast("string-decoder", new StringDecoder(StandardCharsets.UTF_8))
                     .addLast("string-encoder", new StringEncoder(StandardCharsets.UTF_8))
-                    .handler(new Gateway(Dispatcher.builder(runtime).register(List.of(new Accounts(), new Shop())).build()))
+                    .handler(new Gateway(Dispatcher.builder(runtime).register(List.of(new Accounts(), new Shop())).build(),
+                            context -> loggedOut.add(context.businessId())))
                     .build());
 
     @AfterEach void stop() {
@@ -142,6 +144,24 @@ class PlayerGatewayExampleTest {
             for (int item = 3; item <= 5; item++) assertEquals(item + "|ok|role 1001 bought " + item, receive(in));
             send(out, "6|buy|12");
             assertEquals("6|err|" + SOLD_OUT + "|12", receive(in), "the item travels with the code");
+        }
+        assertEquals(1001L, loggedOut.poll(5, TimeUnit.SECONDS));
+    }
+
+    @Test void disconnectStillReachesAFullPlayerRoute() throws Exception {
+        CountDownLatch release = new CountDownLatch(1);
+        try {
+            try (Socket socket = new Socket("127.0.0.1", server.port())) {
+                socket.setSoTimeout(5000);
+                send(new DataOutputStream(socket.getOutputStream()), "1|login|1001");
+                assertEquals("1|ok|welcome 1001", receive(new DataInputStream(socket.getInputStream())));
+                GameContext player = GameContext.of(PLAYER, 1001, ROLE, 1001);
+                runtime.execute(player, context -> release.await());
+                for (int i = 0; i < MAX_WAITING; i++) runtime.execute(player, context -> {});
+            }
+            server.close(); // Wait for onInActive while the player's queue is still full.
+        } finally {
+            release.countDown();
         }
         assertEquals(1001L, loggedOut.poll(5, TimeUnit.SECONDS));
     }
