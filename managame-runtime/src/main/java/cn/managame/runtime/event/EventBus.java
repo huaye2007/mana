@@ -28,12 +28,11 @@ import java.util.Objects;
  *
  * A subscriber runs in its domain, on the route key its routeKey member of the event holds, or else the domain's
  * resolver finds for the event and the publishing context, acting for the publisher's business identity with its metadata; outside a game task the
- * publisher is an empty context. Subscribers receive events of exactly their class. Delivery always goes through
- * the runtime, so a subscriber runs after the publishing task, never inside it, and one route receives events in
- * the order they were published. Thread-safe.
+ * publisher is a fresh empty context for each publication. Subscribers receive events of exactly their class.
+ * On the publishing route they run after the publishing task, in publication order. On other routes they
+ * may run concurrently with the publisher. Thread-safe.
  */
 public final class EventBus {
-    private static final GameContext NO_PUBLISHER = GameContext.of(0, 0);
     private static final System.Logger LOG = System.getLogger("cn.managame.runtime.event");
     private final GameRuntime runtime;
     private final Map<Class<?>, AnnotatedMethod[]> subscribers;
@@ -58,7 +57,7 @@ public final class EventBus {
     public void publish(Object event) {
         AnnotatedMethod[] targets = subscribers.get(Objects.requireNonNull(event, "event").getClass());
         if (targets == null) return;
-        Context publisher = Context.hasCurrent() ? Context.current() : NO_PUBLISHER;
+        Context publisher = Context.hasCurrent() ? Context.current() : GameContext.of(0, 0);
         RuntimeException failure = null;
         for (AnnotatedMethod subscriber : targets) {
             try {
@@ -66,7 +65,7 @@ public final class EventBus {
                 runtime.execute(context, task -> subscriber.invoke(task, event));
             } catch (RuntimeException e) {
                 if (failure == null) failure = e;
-                else failure.addSuppressed(e);
+                else if (failure != e) failure.addSuppressed(e);
             }
         }
         if (failure != null) throw failure;
@@ -79,7 +78,7 @@ public final class EventBus {
         private Builder(GameRuntime runtime) { this.runtime = Objects.requireNonNull(runtime, "runtime"); }
 
         /**
-         * Registers every {@link EventMethod} of each object; subscribers to one event class are called in
+         * Registers every {@link EventMethod} of each object. Subscribers to one event class are submitted in
          * registration order. A subscriber declaring a context other than GameContext or its supertypes, one in an
          * unregistered domain, or one routing by a member its event lacks, throws IllegalArgumentException.
          */

@@ -138,10 +138,11 @@ state. A task has no guarantee of getting the same Java thread as the previous t
   that bypass the waiting limit. Producers reserve slots in arrays of 1 024. Each worker runs up to 64 ready
   tasks at a time without waiting to fill a batch. When the queue empties, the worker spins briefly before
   parking. Repeated quick wakeups gradually increase the spin limit. A long wait resets it.
-- Or your own `RouteExecutor`: `execute`, plus `shutdown` and `awaitTermination`, which finish its work from its own
-  state; `handOn` if it refuses for load, so tasks can hand work on past it; and `pending`, which shutdown waits on, with
-  `maxPending` for [backlog metrics](#metrics). If the executor already counts completed tasks, return a
-  `LongSupplier` from `completedTasks()` so the runtime can reuse that count.
+- A custom `RouteExecutor` implements `execute`, `shutdown` and `awaitTermination`. If it refuses tasks for load,
+  implement `handOn` to bypass that limit. To keep cross-domain handoffs working during shutdown, implement
+  `pending()` with the live number of running and queued tasks. The default returns zero, so the runtime can
+  shut down other domains while this executor is still busy. For [backlog metrics](#metrics), also implement
+  `maxPending()`. If the executor counts completed tasks, return a `LongSupplier` from `completedTasks()`.
 
 Use virtual threads when tasks can block on database calls. For short CPU work, measure striped threads with the
 actual key distribution. Compare worker counts with network traffic running, since idle workers can compete
@@ -171,9 +172,10 @@ class GuildHandle {
 ```
 
 - `routeKey` names a member of the method's message: a no-argument method of that name, else its getter
-  (`getGuildId()`, as protobuf and JavaBeans name it), else a field, of an integral type or its box. It is compiled
-  into a method handle when the method is registered, so a misspelt or non-integral member fails at startup, and
-  reading it costs one method-handle call per message.
+  (`getGuildId()`, as protobuf and JavaBeans name it), else a field. The declared type must be `byte`, `short`,
+  `int`, `long`, `char` or the corresponding wrapper. Registration rejects missing members and other types,
+  including `void`, `Number` and `Object`. Reading the key costs one method-handle call per message.
+  A null boxed key fails routing with `INVALID_ROUTE_KEY` in Dispatcher and 400 in HttpRoutes.
 - Only the methods that need it name one; the others, in the same domain or class, run on the domain's key.
 - The key keeps one meaning per domain: in a guild domain every method must route by a guild's id, whatever its
   message calls it, or tasks of different guilds share a route and tasks of one guild stop running one at a time.
@@ -255,7 +257,8 @@ class Gateway implements ConnectionHandler {
     }
     public void onInActive(Connection connection) {
         Session session = connection.get(SESSION);
-        if (session.roleId() != 0) dispatcher.dispatch(context(session, null), new Logout());   // one-way; after the role's pending requests
+        if (session.roleId() != 0)
+            dispatcher.runtime().handOn(context(session, null), player -> players.leave(player.businessId()));
     }
     public void onException(Connection connection, Throwable cause) { connection.close(); }
 
@@ -419,12 +422,14 @@ EventBus events = EventBus.builder(runtime).register(List.of(new Quests(), new G
 events.publish(new LevelUp(1001, 7, 10));
 ```
 
-- Subscribers are registered at startup, like handlers. Each runs as a task of its own in its domain, on the key
-  that domain's resolver finds, never inside the publishing task; one route receives events in publish order.
-- Subscribers act for the publishing task's business identity, with its metadata; outside a task for an empty
-  context.
-- Events go to subscribers of their exact class, in registration order. A subscriber that cannot be routed, or
-  whose task is refused, does not stop the others; the first failure is thrown afterwards.
+- Each subscriber runs as a separate task. On the publishing route it runs after the publisher finishes.
+  Other routes may run concurrently with the publisher. Each route receives events in publication order.
+  Subscribers share the event object, so prefer immutable events.
+- Subscribers inherit the publishing task's business identity and metadata. Each publication outside a task
+  starts with its own empty source context.
+- The bus submits tasks in registration order for subscribers of the exact event class. If routing or submission
+  fails, it still tries the remaining subscribers, then throws the first failure. Later failures are suppressed
+  on it unless they are the same exception instance as the first.
 - A context parameter is a `GameContext` (or `Context`).
 
 ## Timers
@@ -563,8 +568,9 @@ NetworkServer.start(8080, HttpInitializer.http().contextPath("/admin").handler(r
 - Endpoints rarely need their context. When one does, `HttpRequestContext.current()` returns it, or the endpoint
   declares it first: `(HttpRequestContext context, SendMail mail)`. It gives `request()` for headers and query
   (readable until the endpoint returns), `remoteAddress()`, and `reply` / `fail` to answer later.
-- A request acts for no one: its `businessType` and `businessId` are 0, and an endpoint reads whom it is about from
-  its argument. A codec may fill the argument from the query as well as the body, since it is given the whole request.
+- Each HTTP request starts with its own empty source context. Its `businessType` and `businessId` are 0.
+  Metadata the resolver adds applies only to this request. The endpoint reads whom it is about from its argument.
+  A codec may fill the argument from the query as well as the body, since it is given the whole request.
 - Statuses: unknown path 404; another method 405 with `Allow`; an argument the codec cannot read 400, as is an
   `IllegalArgumentException` from the routing; a refused task (shut down, overloaded) 503; an endpoint that throws 500.
 - Helpers: `HttpRequests.query`, `longQuery`, `text`.
@@ -627,9 +633,11 @@ public FullHttpResponse encodeFailure(int errorCode, String[] args) throws IOExc
   domain throws `IllegalArgumentException`.
 - A task that will not run has its `refused(context)` called instead of `run`: when an interceptor refused it or threw
   before it, or when the runtime did not accept it. A task that holds something, as the one `HttpRoutes` gives the
-  runtime holds the request's buffer, gives it back at the end of `run` and in `refused`. A lambda holds nothing, and has
-  neither to think of.
+  runtime holds the request's buffer, gives it back at the end of `run` and in `refused`. If cleanup throws during
+  submission, the caller still receives the original refusal and can inspect `getSuppressed()` for the cleanup failure.
 - What a task throws goes to the error handler, which logs by default (`builder.errorHandler((context, cause) -> ...)`).
+  When a task throws, its automatic failure reply and the error handler run on the worker after the task context is unbound.
+  Calling `close()` there throws `IllegalStateException`. Use `shutdown()` and wait from another thread.
   If the error handler throws or a counter update fails, the runtime logs the failure and continues processing
   the route. A failed counter update does not prevent a reply.
 - Limits and shutdown are for what comes in from outside. `execute` called from a game task is never refused for load

@@ -314,6 +314,21 @@ class GameTimerTest {
         assertTrue(scheduled.isDone(), "the timer stopped itself");
     }
 
+    @Test void aBrokenRefusalCallbackCannotKeepAPeriodicTimerAliveAfterShutdown() throws Exception {
+        runtime.shutdown();
+        AtomicInteger refused = new AtomicInteger();
+        Scheduled scheduled = timer.every(GameContext.of(WORLD, 0), Duration.ofMillis(10), new GameTask<GameContext>() {
+            @Override public void run(GameContext context) { throw new AssertionError(); }
+            @Override public void refused(GameContext context) {
+                refused.incrementAndGet();
+                throw new IllegalStateException("cleanup");
+            }
+        });
+        for (int i = 0; i < 100 && !scheduled.isDone(); i++) TimeUnit.MILLISECONDS.sleep(10);
+        assertTrue(scheduled.isDone());
+        assertEquals(1, refused.get());
+    }
+
     @Test void aTimerPerPlayerScales() throws Exception {
         int players = 100_000;
         AtomicInteger fired = new AtomicInteger();

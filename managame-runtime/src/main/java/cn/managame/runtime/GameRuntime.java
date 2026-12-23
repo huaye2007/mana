@@ -43,6 +43,7 @@ import java.util.function.LongSupplier;
  */
 public final class GameRuntime implements AutoCloseable {
     static final ScopedValue<Context> CURRENT = ScopedValue.newInstance();
+    private static final ScopedValue<GameRuntime> REPORTING_FAILURE = ScopedValue.newInstance();
     private static final System.Logger LOG = System.getLogger("cn.managame.runtime");
     private final Map<Integer, RouteDomain> domains;
     private final BiConsumer<? super Context, ? super Throwable> errorHandler;
@@ -124,7 +125,11 @@ public final class GameRuntime implements AutoCloseable {
         try {
             submit(context, task, pastLimits);
         } catch (RuntimeException notAccepted) {
-            task.refused(context);
+            try {
+                task.refused(context);
+            } catch (Throwable failure) {
+                joined(notAccepted, failure);
+            }
             throw notAccepted;
         }
     }
@@ -284,7 +289,7 @@ public final class GameRuntime implements AutoCloseable {
         if (context instanceof RequestContext request) {
             try {
                 request.fail(refusal.errorCode());
-            } catch (RuntimeException e) {
+            } catch (Throwable e) {
                 joined(refusal, e);
             }
         }
@@ -299,18 +304,22 @@ public final class GameRuntime implements AutoCloseable {
                 return null;
             });
         } catch (Throwable cause) {
-            count(domain.failed);
-            // An accepted request is always answered; fail does nothing if the task had already answered it.
-            failRequest(context, cause);
-            try {
-                errorHandler.accept(context, cause);
-            } catch (Throwable error) {
-                joined(error, cause);
-                LOG.log(Level.ERROR, "Game task error handler failed", error);
-            }
+            // Still on the worker, but failure callbacks are outside the game task and its admission privileges.
+            ScopedValue.where(REPORTING_FAILURE, this).run(() -> reportFailure(domain, context, cause));
         } finally {
             if (domain.executed != null) count(domain.executed);
             if (shutdown) movedDuringShutdown = true;
+        }
+    }
+
+    private void reportFailure(RouteDomain domain, Context context, Throwable cause) {
+        count(domain.failed);
+        failRequest(context, cause);
+        try {
+            errorHandler.accept(context, cause);
+        } catch (Throwable error) {
+            joined(error, cause);
+            LOG.log(Level.ERROR, "Game task error handler failed", error);
         }
     }
 
@@ -432,11 +441,12 @@ public final class GameRuntime implements AutoCloseable {
     }
 
     /**
-     * Shuts down and waits for every accepted task to finish. Must not be called from a game task, which would
-     * wait for itself.
+     * Shuts down and waits for every accepted task to finish. Throws IllegalStateException from a game task
+     * or while reporting its failure, since the worker would wait for itself. Use {@link #shutdown()} there.
      */
     @Override public void close() {
-        if (CURRENT.isBound()) throw new IllegalStateException("Cannot close the runtime from one of its tasks");
+        if (CURRENT.isBound() || REPORTING_FAILURE.isBound() && REPORTING_FAILURE.get() == this)
+            throw new IllegalStateException("Cannot close the runtime from a task or its failure callbacks");
         shutdown();
         boolean interrupted = false;
         for (RouteDomain domain : domains.values()) {
@@ -545,7 +555,8 @@ public final class GameRuntime implements AutoCloseable {
         }
 
         /**
-         * Receives what a task throws; by default it is logged. Runs on the task's thread.
+         * Receives what a task throws, logged by default. Runs on the worker after the task's context is unbound.
+         * It may call {@link GameRuntime#shutdown()} but cannot call {@link GameRuntime#close()}.
          */
         public Builder errorHandler(BiConsumer<? super Context, ? super Throwable> handler) {
             errorHandler = Objects.requireNonNull(handler, "handler");

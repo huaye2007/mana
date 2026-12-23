@@ -15,6 +15,9 @@ import cn.managame.Metadata;
 import cn.managame.runtime.Context;
 import cn.managame.runtime.GameContext;
 import cn.managame.runtime.GameRuntime;
+import cn.managame.runtime.GameRuntimeException;
+import cn.managame.runtime.GameTask;
+import cn.managame.runtime.Route;
 import cn.managame.runtime.RouteKeys;
 import cn.managame.runtime.annotation.Domain;
 import cn.managame.runtime.annotation.HandleMethod;
@@ -224,6 +227,19 @@ class DispatcherTest {
         runtime.shutdown();
         dispatch(dispatcher, new Buy(1));
         assertEquals("fail:" + RUNTIME_CLOSED, answer());
+    }
+
+    @Test void aBrokenFailureReplyCannotPreventCleanupOrHideTheRefusal() {
+        AssertionError reply = new AssertionError("reply failed");
+        IllegalStateException cleanup = new IllegalStateException("cleanup failed");
+        HandleContext request = new HandleContext(Route.of(PLAYER, 1), Metadata.empty(), result -> { throw reply; });
+        runtime.shutdown();
+        GameRuntimeException refusal = assertThrows(GameRuntimeException.class, () -> runtime.execute(request, new GameTask<HandleContext>() {
+            @Override public void run(HandleContext context) { throw new AssertionError(); }
+            @Override public void refused(HandleContext context) { throw cleanup; }
+        }));
+        assertEquals(RUNTIME_CLOSED, refusal.errorCode());
+        assertEquals(List.of(reply, cleanup), List.of(refusal.getSuppressed()));
     }
 
     @Test void anAnswerMayComeLaterAndOneWayMessagesExpectNone() throws Exception {

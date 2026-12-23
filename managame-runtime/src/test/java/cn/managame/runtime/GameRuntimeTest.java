@@ -319,6 +319,37 @@ class GameRuntimeTest {
         }
     }
 
+    @ParameterizedTest(name = "{0}") @MethodSource("executors")
+    void anErrorHandlerCanShutDownButCannotWaitForItself(String name, Supplier<RouteExecutor> executor) throws Exception {
+        AtomicReference<GameRuntime> self = new AtomicReference<>();
+        CountDownLatch handled = new CountDownLatch(1);
+        GameRuntime runtime = GameRuntime.builder().domain(PLAYER, executor.get()).errorHandler((context, cause) -> {
+            assertFalse(Context.hasCurrent());
+            assertThrows(IllegalStateException.class, () -> self.get().close());
+            self.get().shutdown();
+            handled.countDown();
+        }).build();
+        self.set(runtime);
+        runtime.execute(GameContext.of(PLAYER, 1), context -> { throw new IllegalStateException("boom"); });
+        assertTrue(handled.await(5, TimeUnit.SECONDS));
+        assertTrue(runtime.awaitTermination(Duration.ofSeconds(5)));
+        runtime.close();
+    }
+
+    @Test void failedCleanupDoesNotHideTheRefusal() {
+        GameRuntime runtime = runtime(RouteExecutors::virtualThreads);
+        runtime.close();
+        IllegalStateException cleanup = new IllegalStateException("cleanup");
+        GameTask<GameContext> task = new GameTask<>() {
+            @Override public void run(GameContext context) { throw new AssertionError(); }
+            @Override public void refused(GameContext context) { throw cleanup; }
+        };
+        GameRuntimeException refusal = assertThrows(GameRuntimeException.class,
+                () -> runtime.execute(GameContext.of(PLAYER, 1), task));
+        assertEquals(RUNTIME_CLOSED, refusal.errorCode());
+        assertEquals(List.of(cleanup), List.of(refusal.getSuppressed()));
+    }
+
     @Test void configurationIsValidated() {
         assertThrows(IllegalStateException.class, () -> GameRuntime.builder().build());
         assertThrows(IllegalArgumentException.class, () -> GameRuntime.builder()

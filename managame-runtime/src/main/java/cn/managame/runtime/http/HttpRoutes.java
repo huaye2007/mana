@@ -52,7 +52,6 @@ import java.util.stream.Collectors;
  */
 public final class HttpRoutes implements HttpHandler {
     private static final System.Logger LOG = System.getLogger("cn.managame.runtime.http");
-    private static final GameContext NO_SOURCE = GameContext.of(0, 0);
     private final GameRuntime runtime;
     private final Map<String, Map<String, Endpoint>> endpoints;
     private final Map<String, String> allowedMethods;
@@ -95,9 +94,10 @@ public final class HttpRoutes implements HttpHandler {
             badRequest(exchange, unreadable);
             return;
         }
+        GameContext source = GameContext.of(0, 0);
         Route route;
         try {
-            route = endpoint.method().route(runtime, NO_SOURCE, argument);
+            route = endpoint.method().route(runtime, source, argument);
         } catch (IllegalArgumentException invalid) {
             badRequest(exchange, invalid);
             return;
@@ -106,7 +106,7 @@ public final class HttpRoutes implements HttpHandler {
             exchange.respond(HttpResponseStatus.INTERNAL_SERVER_ERROR);
             return;
         }
-        HttpRequestContext context = new HttpRequestContext(route, NO_SOURCE.metadata(), exchange, codec);
+        HttpRequestContext context = new HttpRequestContext(route, source.metadata(), exchange, codec);
         request.retain(); // the exchange releases its reference when this returns; the task keeps its own
         try {
             runtime.execute(context, new EndpointTask(endpoint.method(), argument, request));
