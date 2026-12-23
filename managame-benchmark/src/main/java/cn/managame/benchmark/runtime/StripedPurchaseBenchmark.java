@@ -36,7 +36,7 @@ import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Threads;
 import org.openjdk.jmh.annotations.Warmup;
 
-/** Four independent senders share the players of four stripes. Verify replies, coins and inventory each iteration. */
+/** Four independent senders share the same players. Verify replies, coins and inventory each iteration. */
 @State(Scope.Benchmark)
 @BenchmarkMode(Mode.Throughput)
 @OutputTimeUnit(TimeUnit.SECONDS)
@@ -48,6 +48,7 @@ public class StripedPurchaseBenchmark {
     private static final int WINDOW = 1024;
     private static final long INITIAL_COINS = 1_000_000_000L;
     @Param({"false", "true"}) public boolean metrics;
+    @Param({"4", "8"}) public int workers;
     private final GameContext[] players = new GameContext[PLAYERS];
     private final Shop shop = new Shop();
     private final ConcurrentLinkedQueue<Sender> senders = new ConcurrentLinkedQueue<>();
@@ -74,6 +75,19 @@ public class StripedPurchaseBenchmark {
             wallet.coins -= price;
             return HandleResult.ok(++wallet.items[buy.item()]);
         }
+
+        void verify(long submitted) {
+            long purchases = 0;
+            for (Wallet wallet : wallets) {
+                long coins = INITIAL_COINS;
+                for (int i = 0; i < wallet.items.length; i++) {
+                    purchases += wallet.items[i];
+                    coins -= (i + 1L) * wallet.items[i];
+                }
+                if (wallet.coins != coins) throw new AssertionError("Wrong balance");
+            }
+            if (purchases != submitted) throw new AssertionError("Purchased " + purchases + " of " + submitted);
+        }
     }
 
     @State(Scope.Thread)
@@ -91,7 +105,7 @@ public class StripedPurchaseBenchmark {
     }
 
     @Setup public void start() {
-        var builder = GameRuntime.builder().domain(PLAYER, RouteExecutors.striped(4));
+        var builder = GameRuntime.builder().domain(PLAYER, RouteExecutors.striped(workers));
         if (metrics) builder.metrics(new CountingMetrics());
         runtime = builder.build();
         for (int id = 0; id < PLAYERS; id++) players[id] = GameContext.of(PLAYER, id, ROLE, id);
@@ -107,22 +121,14 @@ public class StripedPurchaseBenchmark {
     }
 
     @TearDown(Level.Iteration) public void verify() throws InterruptedException {
-        long submitted = 0, purchases = 0;
+        long submitted = 0;
         for (Sender sender : senders) {
             if (!sender.window.tryAcquire(WINDOW, 10, TimeUnit.SECONDS)) throw new AssertionError("Missing reply");
             sender.window.release(WINDOW);
             if (sender.failures.get() != 0) throw new AssertionError("Failed purchase");
             submitted += sender.submitted;
         }
-        for (Wallet wallet : shop.wallets) {
-            long coins = INITIAL_COINS;
-            for (int i = 0; i < wallet.items.length; i++) {
-                purchases += wallet.items[i];
-                coins -= (i + 1L) * wallet.items[i];
-            }
-            if (wallet.coins != coins) throw new AssertionError("Wrong balance");
-        }
-        if (purchases != submitted) throw new AssertionError("Purchased " + purchases + " of " + submitted);
+        shop.verify(submitted);
     }
 
     @TearDown public void stop() { runtime.close(); }

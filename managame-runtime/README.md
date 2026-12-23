@@ -136,14 +136,16 @@ state. A task has no guarantee of getting the same Java thread as the previous t
   between versions. A blocking task holds up every key on its thread. `striped(threads, maxPendingPerThread)`
   allows 65 536 waiting per thread by default. Submissions share one FIFO per thread, including `handOn` tasks
   that bypass the waiting limit. Producers reserve slots in arrays of 1 024. Each worker runs up to 64 ready
-  tasks at a time without waiting to fill a batch. When idle it spins briefly and then parks.
+  tasks at a time without waiting to fill a batch. When the queue empties, the worker spins briefly before
+  parking. Repeated quick wakeups gradually increase the spin limit. A long wait resets it.
 - Or your own `RouteExecutor`: `execute`, plus `shutdown` and `awaitTermination`, which finish its work from its own
   state; `handOn` if it refuses for load, so tasks can hand work on past it; and `pending`, which shutdown waits on, with
   `maxPending` for [backlog metrics](#metrics). If the executor already counts completed tasks, return a
   `LongSupplier` from `completedTasks()` so the runtime can reuse that count.
 
 Use virtual threads when tasks can block on database calls. For short CPU work, measure striped threads with the
-actual key distribution. Both executors serialize one key. Size the waiting limit for the delay the domain can
+actual key distribution. Compare worker counts with network traffic running, since idle workers can compete
+with the event loops for CPU. Both executors serialize one key. Size the waiting limit for the delay the domain can
 tolerate. For example, 100 tasks ahead taking 1 ms each already add 100 ms. Check `tasks.pending`,
 `routes.max_pending` and `tasks.refused` under bursts. Work handed on can exceed the limit.
 

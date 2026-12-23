@@ -21,7 +21,7 @@ public class WorldServerConfig {
     @Bean
     public GameRuntime gameRuntime() {
         return GameRuntime.builder()
-                .domain(DomainConstant.WORLD, RouteExecutors.virtualThreads(), RouteKeys.constant(0))
+                .domain(DomainConstant.WORLD, RouteExecutors.striped(1, 4096), RouteKeys.constant(0))
                 .build();
     }
 

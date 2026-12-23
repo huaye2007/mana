@@ -11,13 +11,16 @@ import cn.managame.example.login.UserRepository;
 import cn.managame.example.proto.Login;
 import cn.managame.example.proto.World;
 import cn.managame.example.world.EnterWorldHandle;
+import cn.managame.example.world.WorldServerConfig;
 import cn.managame.network.netty.NetworkServer;
 import cn.managame.rpc.RpcNode;
+import cn.managame.runtime.GameContext;
 import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
@@ -28,6 +31,18 @@ import org.springframework.core.env.MapPropertySource;
  * 验证客户端登录、MySQL(H2) 仓储落库与跨进程 RPC 进入世界。
  */
 class GameServerIntegrationTest {
+
+    @Test void worldRosterUsesOnePlatformWorker() throws Exception {
+        try (var runtime = new WorldServerConfig().gameRuntime()) {
+            var first = new CompletableFuture<Thread>();
+            var second = new CompletableFuture<Thread>();
+            runtime.execute(GameContext.of(DomainConstant.WORLD, 0), _ -> first.complete(Thread.currentThread()));
+            Thread worker = first.get(5, TimeUnit.SECONDS);
+            assertFalse(worker.isVirtual());
+            runtime.handOn(GameContext.of(DomainConstant.WORLD, 0), _ -> second.complete(Thread.currentThread()));
+            assertSame(worker, second.get(5, TimeUnit.SECONDS));
+        }
+    }
 
     @Test void newRolesHaveDistinctServerIdsAndReturningUsersKeepTheirRole() throws Exception {
         try (var world = startWorld();
