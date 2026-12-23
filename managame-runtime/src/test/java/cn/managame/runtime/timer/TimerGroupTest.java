@@ -18,6 +18,7 @@ import cn.managame.runtime.GameTask;
 import cn.managame.runtime.RequestContext;
 import cn.managame.runtime.executor.RouteExecutors;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.BlockingQueue;
@@ -160,6 +161,49 @@ class TimerGroupTest {
         for (Scheduled scheduled : all) assertTrue(scheduled.isDone());
         TimeUnit.MILLISECONDS.sleep(1200);
         assertEquals(0, fired.get());
+    }
+
+    @Test void cancellingHandlesFromAnotherThreadReleasesTheirKeys() throws Exception {
+        List<Scheduled> handles = new CopyOnWriteArrayList<>();
+        onRoute(context -> {
+            handles.add(timers.after("once", Duration.ofMinutes(5), later -> {}));
+            handles.add(timers.every("tick", Duration.ofMinutes(5), later -> {}));
+            handles.add(timers.cron("reset", "0 0 5 * * *", later -> {}));
+        });
+        assertEquals(3, timers.size());
+        for (Scheduled handle : handles) {
+            assertTrue(handle.cancel());
+            assertFalse(handle.cancel());
+            assertTrue(handle.isDone());
+        }
+        assertEquals(0, timers.size());
+    }
+
+    @Test void cancellingAnOldHandleCannotRemoveItsReplacement() throws Exception {
+        BlockingQueue<Scheduled> first = new LinkedBlockingQueue<>();
+        onRoute(context -> first.add(timers.after("buff", Duration.ofMinutes(1), later -> {})));
+        Scheduled old = first.remove();
+        onRoute(context -> timers.every("buff", Duration.ofMinutes(1), later -> {}));
+        assertFalse(old.cancel());
+        assertEquals(1, timers.size());
+        onRoute(context -> assertTrue(timers.cancel("buff")));
+        assertEquals(0, timers.size());
+    }
+
+    @Test void concurrentHandleCancellationLeavesNewRegistrationsAlone() throws Exception {
+        int count = 1000;
+        List<Scheduled> first = new ArrayList<>();
+        onRoute(context -> {
+            for (int i = 0; i < count; i++) first.add(timers.after(i, Duration.ofMinutes(1), later -> {}));
+        });
+        Thread canceller = Thread.ofPlatform().start(() -> first.forEach(Scheduled::cancel));
+        onRoute(context -> {
+            for (int i = 0; i < count; i++) timers.every(i, Duration.ofMinutes(1), later -> {});
+        });
+        canceller.join();
+        assertEquals(count, timers.size());
+        onRoute(context -> timers.cancelAll());
+        assertEquals(0, timers.size());
     }
 
     @Test void aTimerDueOnceLeavesTheGroupAsItRunsSoItsTaskCanSetItsKeyAgain() throws Exception {

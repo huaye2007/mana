@@ -39,7 +39,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  * }</pre>
  *
  * Timers live on a hashed timing wheel, so adding and cancelling one costs the same however many there are,
- * which suits a timer per player. A timer fires within one tick after it is due; the tick is 10 ms by default.
+ * which suits a timer per player. The default tick is 10 ms. A burst of due timers or a busy route can delay execution.
  * The wheel's single thread only hands due tasks to the runtime, so business logic never runs on it and
  * ordering with the route's other tasks holds. Delays use the monotonic clock, unaffected by changes to
  * GameTime. A periodic timer keeps a fixed rate. It skips a firing when the previous firing has not finished or
@@ -67,7 +67,7 @@ public final class GameTimer implements AutoCloseable {
 
     public GameTimer(GameRuntime runtime) { this(runtime, DEFAULT_TICK); }
 
-    /** {@code tick}, at least one millisecond, is the precision: a timer fires within one tick after it is due. */
+    /** The wheel checks for due timers once per {@code tick}, at least one millisecond. */
     public GameTimer(GameRuntime runtime, Duration tick) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
         if (tick.toMillis() < 1) throw new IllegalArgumentException("tick must be at least one millisecond");
@@ -84,8 +84,9 @@ public final class GameTimer implements AutoCloseable {
         return after(GameContext.copyOf(Context.current()), delay, task);
     }
 
-    /** Runs {@code task} once after {@code delay} with {@code context}. */
+    /** Runs once after {@code delay}. An unregistered domain throws IllegalArgumentException before scheduling. */
     public <C extends Context> Scheduled after(C context, Duration delay, GameTask<? super C> task) {
+        runtime.checkDomain(context.domain());
         Firing<C> firing = new Firing<>(context, task, 0, null);
         firing.arm(nanos(delay));
         return firing;
@@ -96,8 +97,9 @@ public final class GameTimer implements AutoCloseable {
         return every(GameContext.copyOf(Context.current()), period, task);
     }
 
-    /** Runs {@code task} every {@code period}, first after one period, with {@code context}. */
+    /** Runs first after one period and then every period. An unregistered domain throws IllegalArgumentException. */
     public <C extends Context> Scheduled every(C context, Duration period, GameTask<? super C> task) {
+        runtime.checkDomain(context.domain());
         long nanos = nanos(period);
         if (nanos <= 0) throw new IllegalArgumentException("period must be positive");
         Firing<C> firing = new Firing<>(context, task, nanos, null);

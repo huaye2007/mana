@@ -47,6 +47,15 @@ final class StripedRouteExecutor implements RouteExecutor {
         };
     }
 
+    boolean hasPending() {
+        for (Stripe stripe : stripes) if (stripe.pending() > 0) return true;
+        return false;
+    }
+
+    void collect(PendingTasks sample) {
+        for (Stripe stripe : stripes) sample.add(stripe.pending());
+    }
+
     @Override public long pending() {
         long pending = 0;
         for (Stripe stripe : stripes) pending += stripe.pending();

@@ -44,6 +44,11 @@ The runtime's metered benchmarks measure updates on the task path. `CountingMetr
 Striped executors sum the workers' queue positions at collection time. Virtual threads increment a
 domain counter when each task finishes.
 
+`PendingMetricsBenchmark` measures the collection cost separately. It keeps 10,240 or 1,048,576 idle keys
+in a virtual thread executor. One operation reads the total and the maximum pending tasks, in microseconds
+per pair. `gauges` reads the registered suppliers, which can share one scan. `direct` calls the executor twice
+for two live readings. Setup, draining the initial burst and shutdown are outside the measurement.
+
 `StripedPurchaseBenchmark` gives each of four senders its own window of 1,024 outstanding requests.
 All four dispatch to the same 1,024 players. Each handler checks the balance, deducts coins, adds an item
 and replies with the quantity owned. Each iteration drains outstanding replies and checks the replies,

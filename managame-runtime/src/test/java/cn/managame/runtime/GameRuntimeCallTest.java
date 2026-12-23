@@ -186,6 +186,18 @@ class GameRuntimeCallTest {
         assertEquals("on the other route", errors.getFirst().getMessage(), "and goes to the error handler");
     }
 
+    @Test void aBrokenReplyCannotHideTheTargetFailure() {
+        Dispatcher dispatcher = start(RouteExecutors.striped(2), List.of());
+        IllegalArgumentException reply = new IllegalArgumentException("reply failed");
+        dispatcher.dispatch(ME, new Broken(), result -> { throw reply; });
+        runtime.close();
+        assertEquals(1, errors.size());
+        Throwable cause = errors.getFirst();
+        assertEquals("on the other route", cause.getMessage());
+        assertEquals(List.of(reply), List.of(cause.getSuppressed()));
+        assertTrue(ran.isEmpty());
+    }
+
     @Test void aSecondStepThatThrowsFailsTheRequest() throws Exception {
         Dispatcher dispatcher = start(RouteExecutors.virtualThreads(), List.of());
         dispatcher.dispatch(ME, new BrokenAfter(), answers::add);
