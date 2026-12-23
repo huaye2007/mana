@@ -140,8 +140,9 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   of step with what happened; requests, which a source can send again, stay with `execute`. Timers by key are a `TimerGroup` (`timer.group()`)
   that the application keeps with a route's state in memory and uses from that route's tasks; `GameTimer` keeps none,
   and a group keeps no context: each timer takes one as it is set, the calling task's or one passed with it, as every
-  task goes to the runtime with its own. A
-  request is answered whether its task is accepted or refused. What runs around every task (a trace id in the logs,
+  task goes to the runtime with its own. Cancelling a group's returned `Scheduled` from any thread removes only its
+  own registration, even if the key has been reused. All timer types validate the domain before scheduling.
+  A request is answered whether its task is accepted or refused. What runs around every task (a trace id in the logs,
   `context.put`, saving what a task changed) is a `TaskInterceptor` of the runtime (`GameRuntime.builder().intercept`),
   around every task whatever its entry, a continuation included. What is about a request (a login check, a feature
   switched off while it is fixed, a limit by kind of message) is a `HandleInterceptor` of the Dispatcher
@@ -302,7 +303,9 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   sets and log queues count anyway, the numbers of `stats()`, all read when the backend collects. Runtime reports
   only by domain. It counts executions, exceptions, refusals and skipped timer firings and exposes total and maximum
   pending tasks. Bind `tasks.executed` to the executor's `completedTasks()` reader when available (striped), otherwise
-  increment it once when a task finishes. Only explicit slow-task logging times tasks,
+  increment it once when a task finishes. On built-in executors, one scan supplies both pending gauges. The other
+  gauge can reuse a scan once within 10 ms. Only collectors time these readings. Direct executor queries and
+  shutdown checks always use live queues. Only explicit slow-task logging times tasks,
   with the route and business identity in the log. RPC reports
   latency through common's `LatencyBuckets` as counters and reads no clock for metrics under `Metrics.noop()`.
 - Keep test fixtures small and readable; tests double as usage examples (for instance

@@ -129,6 +129,15 @@ final class KeyedRouteExecutor implements RouteExecutor {
         return queues.isEmpty();
     }
 
+    boolean hasPending() {
+        for (KeyQueue queue : queues.values()) if (queue.pending > 0) return true;
+        return false;
+    }
+
+    void collect(PendingTasks sample) {
+        for (KeyQueue queue : queues.values()) sample.add(queue.pending);
+    }
+
     @Override public long pending() {
         long pending = 0;
         for (KeyQueue queue : queues.values()) pending += Math.max(0, queue.pending);

@@ -56,6 +56,13 @@ class GameTimerTest {
     private GameRuntime runtime;
     private GameTimer timer;
 
+    @Test void anUnknownDomainFailsBeforeAnyTimerIsScheduled() {
+        GameContext unknown = GameContext.of(99, 1);
+        assertThrows(IllegalArgumentException.class, () -> timer.after(unknown, Duration.ZERO, context -> {}));
+        assertThrows(IllegalArgumentException.class, () -> timer.every(unknown, Duration.ofSeconds(1), context -> {}));
+        assertThrows(IllegalArgumentException.class, () -> timer.cron(unknown, "* * * * * *", context -> {}));
+    }
+
     @BeforeEach void start() {
         runtime = GameRuntime.builder()
                 .domain(PLAYER, RouteExecutors.virtualThreads())

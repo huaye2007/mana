@@ -86,6 +86,8 @@ callback on the original route with the original context.
 Other tasks on that route may run between the two steps, so read the current state in the callback. Neither step
 waits for the other, on virtual or platform threads. If the target task throws or an interceptor refuses it, the
 callback is skipped and the request fails with `RUNTIME_EXECUTION_ERROR`.
+If sending that failure also throws, the error handler receives the original exception with the reply
+exception in `getSuppressed()`.
 
 Use `runtime.execute(context, task)` when the result needs no further handling on the original route. On a virtual-thread
 route, a blocking call such as a database query holds up only its own key, so the task can call it directly.
@@ -437,8 +439,9 @@ expiry.cancel();
 timer.close();
 ```
 
-- A hashed timing wheel (Netty's `HashedWheelTimer`): adding and cancelling cost the same however many timers
-  there are, which suits a timer per player. A timer fires within one tick after it is due.
+- `after`, `every` and `cron` reject an unregistered domain with `IllegalArgumentException` before scheduling.
+- Netty's `HashedWheelTimer` checks for due timers once per tick. Many timers due together or a busy route can
+  delay the start of the task beyond one tick.
 - The wheel's thread only hands due tasks to the runtime; business logic runs on the route like any other task.
 - Delays use the monotonic clock and are unaffected by `GameTime`.
 - `every` keeps a fixed rate and fires first after one period. It skips a firing if the previous one is still
@@ -484,9 +487,12 @@ timers.cancelAll();                                                           //
 - The application keeps the group, as it keeps its connections: with the route's state in memory, such as its object
   for a player online or an open dungeon. `GameTimer` keeps no groups, so one that is dropped costs nothing once its
   timers are cancelled.
-- A group is used from the tasks of one route only, which keeps it in order with nothing locked, and its timers run on
-  that route: outside a task its methods throw `IllegalStateException`, and a context of another route
-  `IllegalArgumentException`. Cancelling there is exact: a timer cancelled or replaced does not run afterwards.
+- Use the group on its own route. Calling its methods outside a task throws `IllegalStateException`, and passing
+  a context for a different route throws `IllegalArgumentException`. A timer cancelled or replaced on its route
+  cannot run afterwards.
+- Prefer `timers.cancel(key)` on that route. The returned `Scheduled` can also be cancelled from another thread.
+  A successful cancellation removes only that timer from the group, even if another timer now has the same key.
+  A firing may already be starting when cancelled from another thread.
 
 ### Cron
 
@@ -634,7 +640,8 @@ public FullHttpResponse encodeFailure(int errorCode, String[] args) throws IOExc
   executors shut down once no domain has work left; `awaitTermination(timeout)` waits for that, and `close()` does both
   and must not be called from a task. Close the entries (servers, RPC, timers and the like) before the runtime, so what
   RPC callbacks bring back comes in while the runtime still takes it.
-- During shutdown the runtime waits on each domain's `pending`. It sends continuations, explicit handoffs and work
+- During shutdown the runtime checks each domain's live queues. Built-in executors stop scanning at the first
+  unfinished task. Custom executors supply `pending()`. The runtime sends continuations, explicit handoffs and work
   submitted by a game task directly to `RouteExecutor.handOn`. Once the executor itself shuts down, both `execute`
   and `handOn` refuse new tasks even for an existing key. Already accepted tasks finish.
 
@@ -680,7 +687,7 @@ Through `System.Logger`, so any backend can take it; see the workspace README.
 ## Metrics
 
 `GameRuntime.builder().metrics(metrics)` reports through common's `Metrics` and defaults to `Metrics.noop()`.
-Each domain registers six meters at startup, all tagged only with `domain`. Metrics never read the clock.
+Each domain registers six meters at startup, all tagged only with `domain`. Metrics read no clock on the task path.
 For striped domains the backend sums the workers' queue positions at collection time. Each position advances
 after the task finishes.
 Successful tasks on these domains perform no metric updates. For virtual threads and custom executors without
@@ -697,7 +704,10 @@ a completion reader, the runtime increments one counter per completed task.
 
 One request can run several tasks. A player request that visits the guild domain and handles the result on
 the player's route counts twice in the player domain and once in the guild domain. Gauges read the executor
-only when collected. `close()` removes both gauges and any executor-backed counter. The refusal code
+only when collected. On built-in executors, reading one pending gauge scans the queues and computes both
+values. The other gauge can reuse the result once within 10 ms of the scan finishing, in either order.
+Reading the same gauge again starts a fresh scan. Direct executor queries and shutdown always read live state.
+`close()` removes both gauges and any executor-backed counter. The refusal code
 distinguishes overload from shutdown.
 
 ### Slow-task logging

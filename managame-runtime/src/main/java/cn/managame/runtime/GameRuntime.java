@@ -7,6 +7,7 @@ import cn.managame.FrameworkErrorCodes;
 import cn.managame.metrics.Counter;
 import cn.managame.metrics.Meter;
 import cn.managame.metrics.Metrics;
+import cn.managame.runtime.executor.PendingTasks;
 import cn.managame.runtime.executor.RouteExecutor;
 import java.lang.System.Logger.Level;
 import java.time.Duration;
@@ -194,7 +195,8 @@ public final class GameRuntime implements AutoCloseable {
      * deadlock. Other tasks of this route may run between the steps, so {@code onResult} goes by the state as it is by then.
      * Both steps are handed on from a game task, so neither is refused for load or shutdown. When {@code task} throws or
      * an interceptor refuses it, {@code onResult} does not run and a request of the calling task fails with
-     * RUNTIME_EXECUTION_ERROR. Exceptions go to the error handler. Each step counts in the domain where it runs.
+     * RUNTIME_EXECUTION_ERROR. Exceptions go to the error handler. If sending that failure also throws, its
+     * exception is suppressed on the original cause. Each step counts in the domain where it runs.
      *
      * @throws IllegalStateException outside a game task
      */
@@ -223,7 +225,7 @@ public final class GameRuntime implements AutoCloseable {
             try {
                 result = invoke(context);
             } catch (Throwable cause) {
-                failRequest(back);
+                failRequest(back, cause);
                 throw cause;
             }
             Consumer<? super R> callback = onResult;
@@ -244,6 +246,14 @@ public final class GameRuntime implements AutoCloseable {
 
     private static void failRequest(Context context) {
         if (context instanceof RequestContext request) request.fail(RUNTIME_EXECUTION_ERROR);
+    }
+
+    private static void failRequest(Context context, Throwable cause) {
+        try {
+            failRequest(context);
+        } catch (Throwable error) {
+            joined(cause, error);
+        }
     }
 
     /** Records a timer firing skipped on its wheel before submission. Not API. */
@@ -291,13 +301,7 @@ public final class GameRuntime implements AutoCloseable {
         } catch (Throwable cause) {
             count(domain.failed);
             // An accepted request is always answered; fail does nothing if the task had already answered it.
-            if (context instanceof RequestContext request) {
-                try {
-                    request.fail(RUNTIME_EXECUTION_ERROR);
-                } catch (Throwable error) {
-                    joined(cause, error);
-                }
-            }
+            failRequest(context, cause);
             try {
                 errorHandler.accept(context, cause);
             } catch (Throwable error) {
@@ -399,7 +403,7 @@ public final class GameRuntime implements AutoCloseable {
     }
 
     private boolean idle() {
-        for (RouteDomain domain : domains.values()) if (domain.executor.pending() > 0) return false;
+        for (RouteDomain domain : domains.values()) if (domain.pending.hasPending()) return false;
         return true;
     }
 
@@ -453,12 +457,14 @@ public final class GameRuntime implements AutoCloseable {
     /** The queue and counters are bound together at startup. A task only needs its domain, context and code. */
     private final class RouteDomain {
         final RouteExecutor executor;
+        final PendingTasks pending;
         final RouteKeyResolver resolver;
         final Counter executed, failed, refused, timerSkipped;
         final List<Meter> meters = new ArrayList<>(3);
 
         RouteDomain(int domain, RouteExecutor executor, RouteKeyResolver resolver, Metrics metrics) {
             this.executor = executor;
+            pending = new PendingTasks(executor);
             this.resolver = resolver;
             String id = String.valueOf(domain);
             LongSupplier completed = executor.completedTasks();
@@ -471,8 +477,8 @@ public final class GameRuntime implements AutoCloseable {
             failed = metrics.counter("managame.runtime.tasks.failed", "domain", id);
             refused = metrics.counter("managame.runtime.tasks.refused", "domain", id);
             timerSkipped = metrics.counter("managame.runtime.timer.skipped", "domain", id);
-            meters.add(metrics.gauge("managame.runtime.tasks.pending", executor::pending, "domain", id));
-            meters.add(metrics.gauge("managame.runtime.routes.max_pending", executor::maxPending, "domain", id));
+            meters.add(metrics.gauge("managame.runtime.tasks.pending", pending::total, "domain", id));
+            meters.add(metrics.gauge("managame.runtime.routes.max_pending", pending::maximum, "domain", id));
         }
 
         <C extends Context> Runnable bind(C context, GameTask<? super C> task) {

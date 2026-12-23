@@ -127,7 +127,7 @@ public class ExecuteThroughputBenchmark {
         backs[player.next()].execute(continued);
     }
 
-    /** Sixteen submitting threads, as many business threads handing work on: how far the runtime's shared state scales. */
+    /** Sixteen submitters share one window. Throughput is the total across the domain's workers. */
     @Benchmark @Threads(16) public void executeFromSixteenThreads(Player player) throws InterruptedException {
         inFlight.acquire();
         runtime.execute(players[player.next()], task);

@@ -4,9 +4,9 @@ import cn.managame.runtime.Context;
 import cn.managame.runtime.GameContext;
 import cn.managame.runtime.GameTask;
 import java.time.Duration;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Timers by key, so that business code cancels a timer by what it is for and all of them at once, keeping no
@@ -26,8 +26,9 @@ import java.util.Objects;
  * once leaves the group as its task begins, so the task may set its key again.
  * <p>
  * The application keeps the group where it keeps the state of one route in memory, such as its object for a player
- * online or an open dungeon, and uses it from the tasks of that route only, which is what keeps it in order with nothing
- * locked; the timer keeps no groups. So a group's timers run on the route of the task that sets them: outside a task its
+ * online or an open dungeon, and uses it from the tasks of that route only. The returned {@link Scheduled} may
+ * also be cancelled from another thread. It removes only its own registration, even if the key has been reused.
+ * A group's timers run on the route of the task that sets them: outside a task its
  * methods throw IllegalStateException, and a context of another route IllegalArgumentException. Cancelled on their
  * route, a timer cancelled or replaced never runs afterwards, even when a firing already waits there. A timer due once
  * refused by an interceptor leaves the group before its refusal callback. After runtime shutdown the timer thread
@@ -35,9 +36,11 @@ import java.util.Objects;
  */
 public final class TimerGroup {
     private final GameTimer timer;
-    private final Map<Object, Scheduled> timers = new HashMap<>();
+    private final Map<Object, Scheduled> timers = new ConcurrentHashMap<>();
 
     TimerGroup(GameTimer timer) { this.timer = timer; }
+
+    int size() { return timers.size(); }
 
     /**
      * Runs {@code task} once after {@code delay} as {@code key}'s timer, in place of the one it had, with a plain copy
@@ -111,7 +114,16 @@ public final class TimerGroup {
     private Scheduled replace(Object key, Scheduled scheduled) {
         Scheduled replaced = timers.put(key, scheduled);
         if (replaced != null) replaced.cancel();
-        return scheduled;
+        if (scheduled.isDone()) timers.remove(key, scheduled);
+        return new Scheduled() {
+            @Override public boolean cancel() {
+                if (!scheduled.cancel()) return false;
+                timers.remove(key, scheduled);
+                return true;
+            }
+
+            @Override public boolean isDone() { return scheduled.isDone(); }
+        };
     }
 
     /** The timer's task takes it out of the group on the route of {@code context}, which must be the one using the group. */
