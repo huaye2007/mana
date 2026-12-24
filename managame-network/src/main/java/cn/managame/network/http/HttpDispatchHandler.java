@@ -9,6 +9,7 @@ import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
+import io.netty.handler.codec.http.HttpHeaderNames;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpStatusClass;
 import io.netty.handler.codec.http.HttpUtil;
@@ -123,7 +124,9 @@ final class HttpDispatchHandler extends SimpleChannelInboundHandler<FullHttpRequ
             int code = response.status().code();
             int statusClass = code / 100 - 2;
             if (statusClass >= 0 && statusClass < responses.length) responses[statusClass].increment();
-            if (code != 204 && code != 304 && !HttpUtil.isContentLengthSet(response))
+            if (response.headers().contains(HttpHeaderNames.TRANSFER_ENCODING))
+                response.headers().remove(HttpHeaderNames.CONTENT_LENGTH);
+            else if (code != 204 && code != 304 && !HttpUtil.isContentLengthSet(response))
                 HttpUtil.setContentLength(response, response.content().readableBytes());
             ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE_ON_FAILURE);
             return true;

@@ -35,9 +35,11 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
@@ -115,6 +117,23 @@ class RuntimeMetricsTest {
         assertThrows(GameRuntimeException.class, () -> runtime.execute(GameContext.of(PLAYER, 1), context -> {}));
         assertEquals(2, backend.count("managame.runtime.tasks.refused", "domain", "1"));
         assertEquals(2, executed(PLAYER));
+    }
+
+    @Test void aLateWheelCountsManyMissedPeriodsInOneUpdateAndKeepsFiring() throws Exception {
+        BlockingQueue<Long> skipped = new LinkedBlockingQueue<>();
+        Backend recording = new Backend() {
+            @Override public Counter counter(String name, String... tags) {
+                return name.equals("managame.runtime.timer.skipped") ? skipped::add : super.counter(name, tags);
+            }
+        };
+        CountDownLatch ran = new CountDownLatch(2);
+        try (GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads()).metrics(recording).build();
+             GameTimer timer = new GameTimer(runtime, Duration.ofMillis(30))) {
+            timer.every(PLAYER_ONE, Duration.ofMillis(1), context -> ran.countDown());
+            Long first = skipped.poll(5, TimeUnit.SECONDS);
+            assertTrue(first != null && first > 1, "missed periods in the first update: " + first);
+            assertTrue(ran.await(5, TimeUnit.SECONDS));
+        }
     }
 
     @Test void timersCountEveryOverlapButWarnOnlyOnceInABurst() throws Exception {
@@ -407,14 +426,54 @@ class RuntimeMetricsTest {
         assertEquals(0, backend.count("managame.runtime.tasks.failed", "domain", "1"));
     }
 
-    @Test void aSlowTaskIsLoggedWithItsRouteAndTimingsEvenWithoutMetrics() {
-        Logger logger = Logger.getLogger("cn.managame.runtime");
-        List<String> logged = new CopyOnWriteArrayList<>();
-        Handler capture = new Handler() {
+    private static Handler capture(List<String> logged) {
+        return new Handler() {
             @Override public void publish(LogRecord record) { logged.add(record.getMessage()); }
             @Override public void flush() {}
             @Override public void close() {}
         };
+    }
+
+    @Test void aSlowQueueWarnsAtStartOncePerDomainEvenWithSlowTaskLoggingOff() throws Exception {
+        Logger logger = Logger.getLogger("cn.managame.runtime");
+        List<String> logged = new CopyOnWriteArrayList<>();
+        Handler capture = capture(logged);
+        CountDownLatch running = new CountDownLatch(2), release = new CountDownLatch(1);
+        logger.addHandler(capture);
+        try (GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads())
+                .domain(WORLD, RouteExecutors.striped(1)).slowQueue(Duration.ofMillis(50)).build()) {
+            try {
+                for (int domain : List.of(PLAYER, WORLD))
+                    runtime.execute(GameContext.of(domain, 7, (byte) 2, 9), context -> {
+                        running.countDown();
+                        release.await();
+                    });
+                assertTrue(running.await(5, TimeUnit.SECONDS));
+                for (int domain : List.of(PLAYER, WORLD))
+                    for (int i = 0; i < 3; i++)
+                        runtime.execute(GameContext.of(domain, 7, (byte) 2, 9), context -> logged.add("ran " + domain));
+                Thread.sleep(80);
+            } finally {
+                release.countDown();
+            }
+        } finally {
+            logger.removeHandler(capture);
+        }
+        for (int domain : List.of(PLAYER, WORLD)) {
+            List<String> warnings = logged.stream().filter(line -> line.startsWith("Slow queue; domain=" + domain)).toList();
+            assertEquals(1, warnings.size(), logged.toString());
+            String warning = warnings.getFirst();
+            assertTrue(warning.contains("routeKey=7, businessType=2, businessId=9, wait="), warning);
+            assertTrue(logged.indexOf(warning) < logged.indexOf("ran " + domain));
+            assertEquals(3, logged.stream().filter(line -> line.equals("ran " + domain)).count());
+        }
+        assertFalse(logged.stream().anyMatch(line -> line.startsWith("Slow task")));
+    }
+
+    @Test void aSlowTaskIsLoggedWithItsRouteAndTimingsEvenWithoutMetrics() {
+        Logger logger = Logger.getLogger("cn.managame.runtime");
+        List<String> logged = new CopyOnWriteArrayList<>();
+        Handler capture = capture(logged);
         logger.addHandler(capture);
         try {
             GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.striped(1)).slowTask(Duration.ofMillis(1)).build();
@@ -427,8 +486,10 @@ class RuntimeMetricsTest {
                 && line.contains("domain=1") && line.contains("routeKey=7") && line.contains("businessType=2") && line.contains("businessId=9")), logged.toString());
     }
 
-    @Test void aSlowTaskThresholdMustBePositive() {
+    @Test void slowTaskAndQueueThresholdsMustBePositive() {
         assertThrows(IllegalArgumentException.class, () -> GameRuntime.builder().slowTask(Duration.ZERO));
+        assertThrows(IllegalArgumentException.class, () -> GameRuntime.builder().slowQueue(Duration.ZERO));
+        assertThrows(IllegalArgumentException.class, () -> GameRuntime.builder().slowQueue(Duration.ofNanos(-1)));
     }
 
     private static void await(BooleanSupplier condition) throws InterruptedException {

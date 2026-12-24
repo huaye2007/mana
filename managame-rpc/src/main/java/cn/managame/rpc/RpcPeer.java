@@ -56,7 +56,6 @@ import java.util.concurrent.TimeUnit;
  */
 public final class RpcPeer {
     private static final System.Logger LOG = System.getLogger("cn.managame.rpc");
-    /** The peer a connection belongs to, once its handshake is done. */
     private static final AttributeKey<RpcPeer> KEY = AttributeKey.valueOf("cn.managame.rpc.peer");
     /** Connections share a session only while at least one remains up. */
     private static final AttributeKey<Object> SESSION = AttributeKey.valueOf("cn.managame.rpc.session");
@@ -78,6 +77,12 @@ public final class RpcPeer {
      */
     private record Instance(long incarnation, Connection[] slots, Object session) {
         Instance(long incarnation, int count) { this(incarnation, new Connection[count], new Object()); }
+
+        /** A replacement may have fewer slots, or a new connection in the same slot. */
+        int slotOf(Connection connection) {
+            int slot = connection.get(RpcConnectionHandler.SLOT);
+            return slot < slots.length && slots[slot] == connection ? slot : -1;
+        }
     }
 
     RpcPeer(RpcNode node, int nodeId, boolean outbound, int slots) {
@@ -164,7 +169,8 @@ public final class RpcPeer {
         }
         long start = System.nanoTime();
         Call call = new Call(pending, request, callback, start, start + timeoutNanos);
-        Connection connection = removed || node.isClosed() ? null : connection(request.routeKey());
+        Instance selected = instance;
+        Connection connection = removed || node.isClosed() ? null : connection(selected.slots(), request.routeKey());
         if (connection == null || !connection.isWritable() || !pending.add(call)) {
             call.release();
             failLater(call, connection == null ? RPC_UNAVAILABLE : RPC_OVERLOADED);
@@ -173,8 +179,9 @@ public final class RpcPeer {
         try {
             call.timeout = node.timer().newTimeout(call, timeoutNanos, TimeUnit.NANOSECONDS);
         } catch (IllegalStateException stopped) {} // the node is closing, and fails the call
-        // Read after joining: a removal or a close either fails the call or is seen here.
-        WriteStatus status = removed || node.isClosed() ? WriteStatus.INACTIVE : connection.write(call);
+        // A disconnect or replacement before pending.add could not have drained this call.
+        WriteStatus status = removed || node.isClosed() || selected.session() != instance.session()
+                ? WriteStatus.INACTIVE : connection.write(call);
         if (status == WriteStatus.ACCEPTED) {
             meters.sent();
             return;
@@ -233,8 +240,9 @@ public final class RpcPeer {
         return (int) ((hash * count) >>> 32);
     }
 
-    /** The peer {@code connection} belongs to, or null before its handshake. */
     static RpcPeer of(Connection connection) { return connection.get(KEY); }
+
+    boolean current(Connection connection) { return !removed && instance.slotOf(connection) >= 0; }
 
     /**
      * Writes {@code response}, from any thread, to {@code connection}, the one its request came on, or, once that has
@@ -247,23 +255,31 @@ public final class RpcPeer {
      */
     public WriteStatus reply(Connection connection, RpcResponse response) {
         Objects.requireNonNull(response, "response");
-        Connection target = connection;
-        if (!connection.isActive()) {
-            Instance current = instance;
-            if (connection.get(SESSION) == current.session()) {
-                Connection other = connection(current.slots(), response.requestId());
-                if (other != null) target = other;
-            }
+        Instance current = instance;
+        Connection target = null;
+        if (!removed && connection.get(SESSION) == current.session()) {
+            target = current.slotOf(connection) >= 0 && connection.isActive()
+                    ? connection : connection(current.slots(), response.requestId());
         }
+        if (target == null) {
+            response.release();
+            meters.repliesLost.increment();
+            return WriteStatus.INACTIVE;
+        }
+        boolean busy = meters.repliesBusy != null && !target.isWritable();
         WriteStatus status = RpcCodec.writeEvenIfBusy(target, response);
         if (status != WriteStatus.ACCEPTED) meters.repliesLost.increment();
+        else if (busy) meters.repliesBusy.increment();
         return status;
     }
 
     /** An answer from the peer: it ends its call, if that still waits. */
     void answer(RpcResponse response) {
         Call call = pending.remove(response.requestId());
-        if (call == null) return;
+        if (call == null) {
+            meters.unmatched.increment();
+            return;
+        }
         meters.answered(call.start);
         if (!response.isSuccess()) failed(response.code());
         call.complete(response);
@@ -314,6 +330,7 @@ public final class RpcPeer {
             }
             metadata = theirs.metadata();
             beforeJoining.run();
+            if (!outbound) connection.set(RpcConnectionHandler.SLOT, slot);
             connection.set(SESSION, current.session());
             connection.set(KEY, this);
             Connection[] slots = current.slots().clone();
@@ -334,34 +351,46 @@ public final class RpcPeer {
         List<Call> disconnected = List.of();
         synchronized (this) {
             Instance current = instance;
-            Connection[] slots = current.slots();
-            for (int i = 0; i < slots.length; i++) {
-                if (slots[i] != connection) continue;
-                meters.disconnects.increment();
-                slots = slots.clone();
-                slots[i] = null;
-                boolean last = connectionCount(slots) == 0;
-                instance = new Instance(current.incarnation(), slots, last ? new Object() : current.session());
-                if (last) {
-                    // Detach this batch before another EventLoop can publish a new connection.
-                    disconnected = pending.drain();
+            int slot = current.slotOf(connection);
+            if (slot < 0) return;
+            meters.disconnects.increment();
+            Connection[] slots = current.slots().clone();
+            slots[slot] = null;
+            boolean last = connectionCount(slots) == 0;
+            instance = new Instance(current.incarnation(), slots, last ? new Object() : current.session());
+            if (last) {
+                // Detach this batch before another EventLoop can publish a new connection.
+                disconnected = pending.drain();
+                try {
                     node.fireDisconnected(this);
+                } finally {
+                    if (removed) notifyAll();
                 }
-                break;
             }
         }
         for (Call call : disconnected) call.fail(RPC_UNAVAILABLE);
     }
 
     /** Fails the waiting calls with RPC_UNAVAILABLE, then stops dialing and closes every connection. */
-    void remove() {
+    boolean remove() {
         Connection[] slots;
         synchronized (this) {
+            if (removed) return false;
             removed = true;
             slots = instance.slots();
         }
         close();
         for (Connection connection : slots) if (connection != null) connection.close();
+        // The last disconnect clears its slot and runs the callback under this same lock.
+        boolean interrupted = false;
+        synchronized (this) {
+            while (isConnected()) {
+                try { wait(); }
+                catch (InterruptedException e) { interrupted = true; }
+            }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+        return true;
     }
 
     /** The node is closing: the waiting calls fail with RPC_UNAVAILABLE, dialing stops and the peer lets go of its gauges. */

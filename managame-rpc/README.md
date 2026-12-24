@@ -186,7 +186,8 @@ The application drives membership from its own configuration or service discover
 - **`node.createPeer(id, address[, connections])`** dials a node with one or more connections and returns its
   peer at once. Each connection is dialed again whenever it fails or closes, from 100 ms doubling up to 10 seconds
   by default (`redialDelay`), and from 100 ms again once a connection has stayed up for those 10 seconds, so a node
-  refused in its handshake dials ever less often.
+  refused in its handshake dials ever less often. The actual delay varies by up to 20% from this base within the
+  configured bounds. Equal bounds keep the interval fixed.
 - **A node that dials in** joins by the id in its handshake. When all its connections are gone, its peer stays
   known, and the node dialing in again rejoins the same `RpcPeer` instance.
 - **`node.removePeer(id)`** forgets a peer, dialed or dialing in: its waiting calls fail with `RPC_UNAVAILABLE`,
@@ -194,9 +195,16 @@ The application drives membership from its own configuration or service discover
   stay known until removed, so a cluster whose nodes come and go under new ids removes them as service discovery
   sees them leave. The node keeps the request ID sequence for each peer ID until shutdown. Recreating a peer
   continues that sequence so a reply already in transit cannot complete the new peer's first call.
+  The id stays reserved until the last connection has closed and `onDisconnected` has returned. A concurrent
+  removal returns false. Reuse the id after the successful removal returns.
 - **`node.peer(id)`** is the peer with that id or null; **`node.peers()`** a snapshot of all.
 
 ### Connecting and disconnecting
+
+Before dispatch each frame is checked against the peer's current session and connection slot. Frames still
+waiting on an old connection are discarded after replacement or removal, even if the socket is still active.
+Replies for an expired session are released and return `INACTIVE`. Already dispatched work may overlap a
+restart. Capture any identity needed by asynchronous work in the handler.
 
 Every node hears its peers come and go, whichever side dialed, through the `RpcHandler` that receives their
 messages. It has two more methods, which do nothing unless implemented, so a handler that only receives stays a
@@ -322,8 +330,8 @@ RpcNode.builder()
 
 - A connection with more data queued than its high water mark is busy. The mark is
   `DEFAULT_WRITE_BUFFER_WATER_MARK` (1 MiB low, 4 MiB high) unless a bootstrap sets Netty's `WRITE_BUFFER_WATER_MARK`.
-  A busy connection refuses new calls (`RPC_OVERLOADED`) and notifies (`NOT_WRITABLE`) at once, so that a slow
-  peer cannot fill this node's memory, but takes answers written with `reply`. Messages from other threads
+  A busy connection refuses new calls (`RPC_OVERLOADED`) and notifies (`NOT_WRITABLE`) at once.
+  It still accepts answers from `reply`, so queued bytes can exceed the high water mark. Messages from other threads
   count by their size while they wait for the connection's EventLoop: the node sets an estimator that knows calls,
   notifies and answers, unless a bootstrap sets Netty's `MESSAGE_SIZE_ESTIMATOR`.
 - **A callee pushes back by pausing reads.** The handler returns at once and the socket is read empty, so TCP
@@ -337,6 +345,7 @@ RpcNode.builder()
 
   The peer's connection then fills and turns busy: its notifies return `NOT_WRITABLE` and its calls fail with
   `RPC_OVERLOADED`. Pause briefly: a side that reads nothing for three heartbeat intervals closes the connection.
+  Pausing also delays replies and heartbeats on that connection.
 - At most `maxPendingCalls` calls to one peer wait for their answer at a time (4096 by default); more fail with
   `RPC_OVERLOADED` until some end. The table reserves spare slots to keep lookups short under load.
   By default it holds 8192 references per peer, about 32 KiB with four-byte references.
@@ -344,6 +353,22 @@ RpcNode.builder()
 - Each node sends and receives frames up to its `maxFrameLength`, and the nodes of a cluster use the same value: a
   larger frame arriving closes the connection. A call or notify larger throws `IllegalArgumentException`, after its
   release; an answer larger goes out as `RPC_PROTOCOL_ERROR` instead.
+
+### Limiting calls with large answers
+
+If `managame.rpc.peer.write_queue_bytes` stays high while `managame.rpc.replies.busy` grows on the callee,
+limit the number of outstanding calls on the caller. For example, the following applies a limit of 32
+to each peer independently. Excess calls reach the usual callback with `RPC_OVERLOADED`.
+
+```java
+RpcNode node = RpcNode.builder().nodeId(2).maxPendingCalls(32).start();
+RpcPeer peer = node.createPeer(1, address);
+```
+
+The limit covers all commands. To limit only requests with large replies, the application can use
+[`Semaphore.tryAcquire()` before encoding](src/test/java/cn/managame/rpc/RpcNodeTest.java) as in
+`limitOnlyCallsWithLargeReplies`. A timeout cannot recall remote work. Bound retries too.
+Neither limit puts a hard byte cap on the write queue.
 
 ## Handshake and heartbeat
 
@@ -396,6 +421,8 @@ By peer, with the tag `node` for the peer's id:
 | `managame.rpc.requests.received`, `managame.rpc.notifies.received` | counter | What it sent this node |
 | `managame.rpc.handler.failed` | counter | Times this node's handler threw on what it sent, or on hearing it connect or disconnect |
 | `managame.rpc.replies.lost` | counter | Answers no connection of its instance could take |
+| `managame.rpc.replies.busy` | counter | Replies accepted when the connection was already unwritable just before submission |
+| `managame.rpc.replies.unmatched` | counter | Received answers with no waiting call, including late and duplicate answers |
 
 For the node, with no tag but where said:
 

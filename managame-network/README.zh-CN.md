@@ -150,7 +150,11 @@ ConnectionInitializer.tcp().connectionMapper(new SessionTable()).handler(gameHan
 - `onInActive`：每个 `onActive` 过的连接最多一次；只有映射已不再返回 Connection 时才会跳过。
 - `onEvent`：管线中的用户事件（如 `IdleStateEvent`），不含 TLS / WebSocket 握手事件。
 - `onException`：连接存活期间的异常（包括其它回调抛出的异常）。连接不会自动关闭，由业务决定。连接关闭时还在等待的写入失败后不会走到这里，不管有多少条：`onInActive` 会告知连接已断开。
-- `Connection.write` 返回 `ACCEPTED` / `INACTIVE` / `NOT_WRITABLE`（超过写缓冲高水位），不阻塞。
+- `Connection.write` 返回 `ACCEPTED` / `INACTIVE` / `NOT_WRITABLE`（超过写缓冲高水位），不阻塞。被拒绝的消息仍归调用方，不再使用时由调用方释放。
+
+跨线程写入时，在 EventLoop 上排队等待编码的消息也计入写水位。Netty 知道 `ByteBuf` 的大小。自定义消息应通过
+`ServerBootstrap.childOption` 和 `Bootstrap.option` 设置 `ChannelOption.MESSAGE_SIZE_ESTIMATOR`，计入帧头和消息体编码后的大小，
+其他消息交给 `DefaultMessageSizeEstimator.DEFAULT.newHandle()` 估算。否则大包在编码前可能只按一个小对象计算。高水位是背压信号，排队字节数仍可能超过它。
 
 ## HTTP 服务
 
@@ -176,7 +180,7 @@ NetworkServer http = NetworkServer.start(8080, admin);
 - `HttpHandler.handle(exchange)` 在连接的 EventLoop 上调用，不能阻塞。`HttpExchange` 代表一次请求和它的响应：
   - `request()`：聚合后的完整请求（`FullHttpRequest`），`handle` 返回后被释放，异步使用前要 `retain()` 或先取出数据；
   - `path()`：去掉 contextPath 和查询串后的路径，保持原始编码，例如 contextPath 为 `/admin` 时，`/admin/users?id=1` 得到 `/users`，`/admin` 本身得到 `/`；
-  - `respond(...)`：应答，可在任意线程调用，重复应答返回 false；未设置 `Content-Length` 时自动按内容长度补上（204/304 除外）；
+  - `respond(...)` 可在任意线程应答，重复应答返回 false。响应带有 `Transfer-Encoding` 时移除 `Content-Length`，否则按内容长度补上缺失的 `Content-Length`（204/304 除外）。
   - `remoteAddress()`：对端地址。
 - `contextPath` 默认为根路径；末尾的 `/` 会被忽略。不在其下的请求直接返回 404，不会进入 `HttpHandler`。`addLast` 段的 handler 不受它限制，能看到所有请求。
 - 每个请求必须恰好应答一次；`handle` 抛异常时返回 500。
@@ -191,9 +195,26 @@ NetworkServer http = NetworkServer.start(8080, admin);
 addFront… | [ssl] | http-codec, http-flow, http-exchange, http-keep-alive, http-aggregator | addLast… | http-handler
 ```
 
+### 限制异步应答的等待时间
+
+异步处理期间，同一连接上的下一个请求需要等待。可以用应用自己的 `ScheduledExecutorService` 安排超时应答。
+在处理器返回前取出需要的请求数据。迟到的应答由 `respond` 释放，超时不会取消已经开始的业务。
+
+```java
+HttpHandler admin = exchange -> {
+    String path = exchange.path();
+    var limit = scheduler.schedule(() -> exchange.respond(HttpResponseStatus.GATEWAY_TIMEOUT), 2, TimeUnit.SECONDS);
+    workers.execute(() -> {
+        try { exchange.respond(lookup(path)); }
+        catch (RuntimeException e) { exchange.respond(HttpResponseStatus.INTERNAL_SERVER_ERROR); }
+        finally { limit.cancel(false); }
+    });
+};
+```
+
 ## 客户端
 
-`NetworkClient` 维持到一个远端地址的连接：立即发起连接，之后连接失败或连接断开都会自动重连，每次等待时间翻倍，直到上限；连接稳定存活到上限时长后，才从下限重新开始，所以接受后立刻关闭的服务端（比如拒绝握手）被重连得越来越慢。每条连接做什么由传入的 handler 决定，通常就是一个 `ConnectionInitializer`，于是客户端连接和服务端连接用的是同一套 `ConnectionHandler` 语义：每次连上触发 `onActive`，断开触发 `onInActive`。
+`NetworkClient` 维持到一个远端地址的连接：立即发起连接，之后连接失败或连接断开都会自动重连，每次基础等待时间翻倍，直到上限；连接稳定存活到上限时长后，才从下限重新开始，所以接受后立刻关闭的服务端（比如拒绝握手）被重连得越来越慢。每条连接做什么由传入的 handler 决定，通常就是一个 `ConnectionInitializer`，于是客户端连接和服务端连接用的是同一套 `ConnectionHandler` 语义：每次连上触发 `onActive`，断开触发 `onInActive`。
 
 ```java
 ConnectionInitializer upstream = ConnectionInitializer.tcp()
@@ -207,7 +228,7 @@ client.isConnected();   // 当前连接是否可用
 client.close();         // 停止重连并关闭当前连接
 ```
 
-- 重连间隔默认 100 ms 到 10 秒，可用 `connect(bootstrap, address, minRetry, maxRetry)` 修改。
+- 重连间隔默认 100 ms 到 10 秒，可用 `connect(bootstrap, address, minRetry, maxRetry)` 修改。为了错开重连，实际等待在翻倍的基础间隔上下随机浮动最多 20%，始终在上下限内。上下限相同时使用固定间隔。
 - 传入自己的 `Bootstrap` 可以设置选项和线程组。和服务端一样，框架只在副本上补齐没设置的部分：没有线程组时自建 1 个 EventLoop（`close()` 时关闭），channel 类型按线程组选择，默认开启 `TCP_NODELAY`。同一个 bootstrap 可以用来建立多个客户端，例如到同一地址的多条连接。
 - 客户端只为了关闭而保存当前的 channel，连接本身仍由 `ConnectionHandler` 交给业务。
 - `ConnectionInitializer` 的 TLS 和 WebSocket 只实现了服务端一侧。TLS 或 WebSocket 客户端请传入自己的 `ChannelInitializer`（Netty 的客户端 `SslContext`、`WebSocketClientProtocolHandler` 等）。
@@ -273,6 +294,7 @@ Meter memory = NetworkMetrics.directMemory(metrics);
 | `managame.network.connections.active` | gauge | 当前打开的 TCP 连接数 |
 | `managame.network.connections.opened` | counter | 接受过的 TCP 连接数 |
 | `managame.network.connections.busy` | counter | 连接超过高水位的次数，此时写入返回 `NOT_WRITABLE`：客户端读得太慢 |
+| `managame.network.writes.refused` | counter | 每次 `NettyConnection.write` 被拒绝都计数，按 `status` 区分 `INACTIVE` 和 `NOT_WRITABLE` |
 | `managame.network.bytes.read`、`managame.network.bytes.written` | counter | 线上的字节数，包含 TLS |
 | `managame.network.handshakes.failed` | counter | 失败的 TLS 握手、超时的 WebSocket 握手 |
 | `managame.network.exceptions` | counter | 打开的连接上发生的异常，带 `kind` 标签：`io`、`decode` 或 `other`（包含 handler 抛出的异常） |

@@ -22,7 +22,10 @@ import cn.managame.runtime.RouteKeys;
 import cn.managame.runtime.annotation.Domain;
 import cn.managame.runtime.dispatch.Dispatcher;
 import cn.managame.runtime.executor.RouteExecutors;
+import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelOption;
+import java.net.InetSocketAddress;
 import java.util.function.Consumer;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Bean;
@@ -82,10 +85,12 @@ public class GameServerConfig {
                 npcAiService.onPlayerDisconnect(roleId);
             }
         };
-        return NetworkServer.start(port, ConnectionInitializer.tcp()
+        ConnectionInitializer gateway = ConnectionInitializer.tcp()
                 .addLast(NetworkHandlers.lengthFieldFraming(GamePacketCodec.MAX_FRAME_LENGTH))
                 .addLast("game-codec", new GamePacketCodec(protocols))
                 .handler(new GameGateway(dispatcher, protocols, onRoleDisconnect))
-                .build());
+                .build();
+        return NetworkServer.start(new ServerBootstrap().childHandler(gateway)
+                .childOption(ChannelOption.MESSAGE_SIZE_ESTIMATOR, GamePacketCodec.SIZES), new InetSocketAddress(port));
     }
 }

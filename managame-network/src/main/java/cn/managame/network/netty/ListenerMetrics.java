@@ -21,11 +21,14 @@ import java.util.concurrent.atomic.LongAdder;
 public final class ListenerMetrics extends ChannelDuplexHandler {
     public static final ListenerMetrics NONE = new ListenerMetrics(Metrics.noop(), "none");
     private final Counter opened, busy, bytesRead, bytesWritten, handshakesFailed, ioExceptions, decodeExceptions, otherExceptions;
+    final Counter inactiveWrites, busyWrites;
     private final LongAdder active = new LongAdder();
 
     private ListenerMetrics(Metrics metrics, String listener) {
         opened = metrics.counter("managame.network.connections.opened", "listener", listener);
         busy = metrics.counter("managame.network.connections.busy", "listener", listener);
+        inactiveWrites = metrics.counter("managame.network.writes.refused", "listener", listener, "status", "INACTIVE");
+        busyWrites = metrics.counter("managame.network.writes.refused", "listener", listener, "status", "NOT_WRITABLE");
         bytesRead = metrics.counter("managame.network.bytes.read", "listener", listener);
         bytesWritten = metrics.counter("managame.network.bytes.written", "listener", listener);
         handshakesFailed = metrics.counter("managame.network.handshakes.failed", "listener", listener);

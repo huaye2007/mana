@@ -1,8 +1,11 @@
 package cn.managame.benchmark.runtime;
 
+import static cn.managame.FrameworkErrorCodes.ROUTE_EXECUTOR_OVERLOADED;
+
 import cn.managame.IdLayout;
 import cn.managame.runtime.GameContext;
 import cn.managame.runtime.GameRuntime;
+import cn.managame.runtime.GameRuntimeException;
 import cn.managame.runtime.GameTask;
 import cn.managame.runtime.executor.RouteExecutors;
 import cn.managame.runtime.timer.GameTimer;
@@ -112,6 +115,27 @@ public class RouteLoadBenchmark {
         } finally {
             release.countDown();
         }
+        finish(done);
+    }
+
+    /** Fill a route, observe a refusal, drain it and complete a fresh request through normal admission. */
+    @Benchmark @BenchmarkMode(Mode.SampleTime) @OutputTimeUnit(TimeUnit.MICROSECONDS)
+    public void overloadRecovery() throws InterruptedException {
+        CountDownLatch release = new CountDownLatch(1), drained = new CountDownLatch(1), done = new CountDownLatch(1);
+        runtime.execute(FULL, context -> release.await());
+        try {
+            runtime.handOn(FULL, context -> drained.countDown());
+            try {
+                runtime.execute(FULL, context -> {});
+                throw new IllegalStateException("Full route accepted another request");
+            } catch (GameRuntimeException refused) {
+                if (refused.errorCode() != ROUTE_EXECUTOR_OVERLOADED) throw refused;
+            }
+        } finally {
+            release.countDown();
+        }
+        finish(drained);
+        runtime.execute(FULL, context -> done.countDown());
         finish(done);
     }
 

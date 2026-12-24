@@ -76,6 +76,27 @@ class HttpServerTest {
         }
     }
 
+    @Test void chunkedResponsesHaveNoContentLengthOnTheWire() throws Exception {
+        HttpInitializer http = HttpInitializer.http().handler(exchange -> {
+            FullHttpResponse response = text(HttpResponseStatus.OK, "hello");
+            HttpUtil.setTransferEncodingChunked(response, true);
+            if (exchange.path().equals("/both")) HttpUtil.setContentLength(response, 5);
+            exchange.respond(response);
+        }).build();
+        try (NetworkServer server = NetworkServer.start(LOCAL, http)) {
+            for (String path : List.of("/chunked", "/both")) {
+                try (Socket socket = new Socket("127.0.0.1", server.port())) {
+                    socket.setSoTimeout(5000);
+                    socket.getOutputStream().write(("GET " + path + " HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n").getBytes(UTF_8));
+                    String wire = new String(socket.getInputStream().readAllBytes(), UTF_8).toLowerCase(java.util.Locale.ROOT);
+                    assertTrue(wire.contains("transfer-encoding: chunked"), wire);
+                    assertFalse(wire.contains("content-length:"), wire);
+                    assertTrue(wire.endsWith("5\r\nhello\r\n0\r\n\r\n"), wire);
+                }
+            }
+        }
+    }
+
     @Test void answersLaterFromAnotherThread() throws Exception {
         HttpInitializer later = HttpInitializer.http()
                 .handler(exchange -> {

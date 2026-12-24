@@ -194,7 +194,13 @@ You can also skip `NettyConnection` and implement `Connection` yourself.
   is not closed automatically; the application decides. Writes still waiting when it closes fail without coming here,
   however many there were: `onInActive` tells it is gone.
 - `Connection.write` returns `ACCEPTED` / `INACTIVE` / `NOT_WRITABLE` (over the write buffer's high-water mark)
-  and never blocks.
+  and never blocks. On refusal the caller still owns the message and releases it if unused.
+
+For writes from other threads, the write buffer water marks also cover messages queued for the EventLoop.
+Netty knows the size of a `ByteBuf`. For your own packet type, supply a `ChannelOption.MESSAGE_SIZE_ESTIMATOR`
+through `ServerBootstrap.childOption` and `Bootstrap.option`. Include the framing bytes and the encoded body size
+and delegate other messages to `DefaultMessageSizeEstimator.DEFAULT.newHandle()`. Otherwise a large packet can
+count as just a small object until encoding. The high water mark signals back pressure and can be exceeded.
 
 ## HTTP server
 
@@ -225,8 +231,8 @@ NetworkServer http = NetworkServer.start(8080, admin);
     copy the data before using it asynchronously;
   - `path()`: the path without the context path and query, still encoded; with context path `/admin`,
     `/admin/users?id=1` gives `/users` and `/admin` itself gives `/`;
-  - `respond(...)`: answers, from any thread; a second answer returns false. `Content-Length` is added from the
-    content when missing (except for 204 / 304);
+  - `respond(...)` answers from any thread. A second answer returns false. With `Transfer-Encoding` the server
+    removes `Content-Length`. Otherwise it adds the missing length from the content except for 204 and 304.
   - `remoteAddress()`: the peer's address.
 - `contextPath` is the root by default, and a trailing `/` is ignored. Requests outside it get 404 without
   reaching the `HttpHandler`. Handlers in the `addLast` section are not limited by it and see every request.
@@ -248,10 +254,28 @@ Pipeline layout, see `PipelineNames`:
 addFront… | [ssl] | http-codec, http-flow, http-exchange, http-keep-alive, http-aggregator | addLast… | http-handler
 ```
 
+### Bounding asynchronous response time
+
+While an asynchronous handler is waiting, the next request on that connection cannot run. For example,
+schedule a fallback on an application-owned `ScheduledExecutorService`. Copy any required request data
+before leaving the handler. A late result is released by `respond`. The timeout does not cancel the work.
+
+```java
+HttpHandler admin = exchange -> {
+    String path = exchange.path();
+    var limit = scheduler.schedule(() -> exchange.respond(HttpResponseStatus.GATEWAY_TIMEOUT), 2, TimeUnit.SECONDS);
+    workers.execute(() -> {
+        try { exchange.respond(lookup(path)); }
+        catch (RuntimeException e) { exchange.respond(HttpResponseStatus.INTERNAL_SERVER_ERROR); }
+        finally { limit.cancel(false); }
+    });
+};
+```
+
 ## Client
 
 A `NetworkClient` keeps a connection to one remote address up: it connects at once, and whenever connecting
-fails or the connection closes it connects again, waiting twice as long each time up to a maximum, and from the
+fails or the connection closes it connects again. The base delay doubles up to a maximum and starts from the
 minimum again once a connection has stayed up for that maximum, so a server that accepts and closes at once, as one
 refusing a handshake does, is dialed ever less often. What each connection does is the handler you give it, normally a
 `ConnectionInitializer`, so client connections follow the same `ConnectionHandler` semantics as server ones:
@@ -270,7 +294,8 @@ client.close();         // stops reconnecting and closes the connection
 ```
 
 - Retry delays run from 100 ms to 10 seconds by default; `connect(bootstrap, address, minRetry, maxRetry)`
-  changes them.
+  changes them. Each retry varies the base by up to 20% within those bounds to spread reconnects.
+  Setting both bounds equal gives a fixed delay.
 - Your own `Bootstrap` sets options and threads. As with the server, only what it leaves unset is filled in, on a
   copy: one EventLoop of the client's own when there is no group (shut down on `close()`), the channel type
   matching the group, and `TCP_NODELAY`. One bootstrap can start several clients, for example several connections
@@ -361,6 +386,7 @@ does not has no such handler and pays nothing per message.
 | `managame.network.connections.active` | gauge | TCP connections open now |
 | `managame.network.connections.opened` | counter | TCP connections accepted |
 | `managame.network.connections.busy` | counter | Times a connection went over its high water mark, so that writes return `NOT_WRITABLE`: a client too slow to read |
+| `managame.network.writes.refused` | counter | Each refused `NettyConnection.write`, tagged by `status` (`INACTIVE` or `NOT_WRITABLE`) |
 | `managame.network.bytes.read`, `managame.network.bytes.written` | counter | Bytes on the wire, TLS included |
 | `managame.network.handshakes.failed` | counter | TLS handshakes that failed, WebSocket handshakes that timed out |
 | `managame.network.exceptions` | counter | Exceptions on open connections, with the tag `kind`: `io`, `decode` or `other`, which includes what a handler threw |

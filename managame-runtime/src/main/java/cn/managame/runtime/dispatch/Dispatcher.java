@@ -70,7 +70,8 @@ public final class Dispatcher {
      * handler gives the domain, and its routeKey member or the domain's resolver the route key. {@code onAnswer}
      * delivers its answer in the application's format, a success and a failure alike, at most once, from whichever
      * thread answers, and holds the way back, such as the connection; it must not block, since that may be an
-     * EventLoop. Null for a message that expects no answer.
+     * EventLoop. Null for a message that expects no answer. An IllegalArgumentException while routing answers
+     * INVALID_ROUTE_KEY. Any other RuntimeException is logged and answers RUNTIME_EXECUTION_ERROR.
      */
     public void dispatch(Context source, Object message, Consumer<HandleResult> onAnswer) {
         Objects.requireNonNull(source, "source");
@@ -83,8 +84,12 @@ public final class Dispatcher {
         Route route;
         try {
             route = handler.route(runtime, source, message);
+        } catch (IllegalArgumentException e) {
+            reject(message, onAnswer, INVALID_ROUTE_KEY, e);
+            return;
         } catch (RuntimeException e) {
-            reject(message, onAnswer, INVALID_ROUTE_KEY, String.valueOf(e));
+            LOG.log(Level.ERROR, "Cannot route message for " + handler, e);
+            if (onAnswer != null) onAnswer.accept(HandleResult.fail(RUNTIME_EXECUTION_ERROR));
             return;
         }
         HandleContext context = new HandleContext(route, source.metadata(), onAnswer);
@@ -140,7 +145,7 @@ public final class Dispatcher {
         if (thrown != null) throw (Exception) thrown;
     }
 
-    private static void reject(Object message, Consumer<HandleResult> onAnswer, int errorCode, String reason) {
+    private static void reject(Object message, Consumer<HandleResult> onAnswer, int errorCode, Object reason) {
         if (LOG.isLoggable(Level.DEBUG)) LOG.log(Level.DEBUG, "Rejected " + message.getClass().getName() + ": " + reason);
         if (onAnswer != null) onAnswer.accept(HandleResult.fail(errorCode));
     }
@@ -162,13 +167,15 @@ public final class Dispatcher {
         }
 
         /**
-         * Registers every {@link HandleMethod} of each object. Two handlers for one message class, a handler that
-         * returns anything but a HandleResult or void, declares a context other than HandleContext or its supertypes,
-         * runs in an unregistered domain or routes by a member its message lacks, throw IllegalArgumentException.
+         * Registers every {@link HandleMethod} of each object. A primitive message parameter, duplicate message
+         * class, return type other than HandleResult or void, incompatible context, unregistered domain or
+         * missing routeKey member throws IllegalArgumentException.
          */
         public Builder register(Collection<?> targets) {
             for (Object target : targets) {
                 for (AnnotatedMethod handler : AnnotatedMethod.scan(runtime, target, HandleMethod.class, HandleMethod::routeKey)) {
+                    if (handler.messageType().isPrimitive())
+                        throw new IllegalArgumentException(handler + " must take a reference type as its message");
                     Class<?> returned = handler.method().getReturnType();
                     if (returned != HandleResult.class && returned != void.class)
                         throw new IllegalArgumentException(handler + " must return HandleResult, or void to answer through its HandleContext");

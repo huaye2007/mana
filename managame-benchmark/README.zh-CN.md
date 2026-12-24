@@ -8,12 +8,16 @@
 | --- | --- | --- |
 | `cn.managame.benchmark.common` | `MetadataBenchmark`、`IdGeneratorBenchmark`、`MetricsBenchmark` | 构建 metadata、读取一个值、包装收到的字节、再设置一个值；生成 id；用 no-op 指标计数，与什么都不做对比；经 `Metrics` 用 LongAdder 计数，与直接用 LongAdder 对比，单线程和四线程（ns/op） |
 | `cn.managame.benchmark.network` | `EchoThroughputBenchmark`、`EchoLatencyBenchmark`，以及对应的 `…ProcessBenchmark` | 在回环地址上回显带长度前缀的消息：多个消息在途时的每秒吞吐，以及单条消息的往返时间 |
+| `cn.managame.benchmark.network` | `TransportLatencyBenchmark`、`TransportLatencyProcessBenchmark` | 64 字节消息在 TCP、TLS、二进制 WS、WSS 上的往返时间，以及 256 条 TCP 连接轮流收发的延迟 |
 | `cn.managame.benchmark.runtime` | `ExecuteThroughputBenchmark`、`DispatchThroughputBenchmark`、`RouteLoadBenchmark` | 带和不带拦截器或指标的任务与请求吞吐，跨路由调用、续接、热键、新键、雪花 ID、满队列交接，以及任务和定时器延迟 |
+| `cn.managame.benchmark.runtime` | `MixedLoadBenchmark` | 热键和阻塞任务混合时的往返延迟，以及开关排队计时的吞吐差异 |
+| `cn.managame.benchmark.runtime` | `GameTimerBenchmark` | 定时器注册和取消吞吐，以及保留 10,240 或 1,048,576 个定时器时的游戏调时延迟 |
 | `cn.managame.benchmark.runtime` | `StripedPurchaseBenchmark` | 通过 Dispatcher 在 4 或 8 个固定工作线程上执行内存购买逻辑，对比开启和关闭指标时的吞吐量 |
 | `cn.managame.benchmark.runtime` | `WorkerPurchaseBenchmark` | 逐条分发内存购买请求，对比单线程、多个发送方共享玩家和按工作线程分配玩家时各工作线程的完成量 |
 | `cn.managame.benchmark.runtime` | `PurchaseTcpBenchmark`、`PurchaseTcpProcessBenchmark` | 4 条本机回环 TCP 连接上的购买吞吐量和往返延迟，服务端与客户端同进程或分进程运行 |
 | `cn.managame.benchmark.rpc` | `CallThroughputBenchmark`、`CallLatencyBenchmark`、`NotifyThroughputBenchmark`，以及对应的 `…ProcessBenchmark` | 多个请求在途时每秒应答的调用数和处理的通知数，以及单个调用的往返时间 |
 | `cn.managame.benchmark.rpc` | `CallPressureBenchmark` | 比较连续键和低 10 位固定的键在四条连接上的吞吐，以及已有 0、3072、4095 个调用等待时 64 字节请求的往返延迟 |
+| `cn.managame.benchmark.rpc` | `CallBurstBenchmark`、`CallBurstProcessBenchmark` | 在一条 TCP 连接上发送带追踪和身份元数据的 1 KiB 请求，工作线程异步应答，覆盖慢读取和集中超时 |
 | `cn.managame.benchmark.ai` | `ToolInvokeBenchmark`、`SseParserBenchmark`、`AiHttpBenchmark`、`AiHttpProcessBenchmark` | 直接调用 `McpTools` 的开销（无参、显式参数、DTO record、带拦截器、带指标；ns/op）、W3C SSE 增量解析开销，以及回环 HTTP 下 `AiClient.call`、`AiClient.stream` 与 `McpHttpHandler`（`tools/call`）在单进程和双进程下的每秒吞吐 |
 | `cn.managame.benchmark.data` | `RepositoryBenchmark`、`UpdateThroughputBenchmark`、`WriteThroughputBenchmark`、`LogThroughputBenchmark` | 实体都在内存里时业务线程的开销（读取玩家或背包，登记玩家或背包里一件物品的修改，实体在手里或在同一次调用里按 key 取出；ns/op），四个线程同时登记修改的每秒次数，经一个什么都不保存的 Mapper 每秒写出的玩家更新数、同组道具分批替换数和新建对象保留原 id 的跨组道具转移数，以及四个线程入队、经一个什么都不保存的 Writer 写出的每秒日志数：不含数据库的 managame-data 自身开销 |
 | `cn.managame.benchmark.mysql` | `SaveThroughputBenchmark` | 经 managame-data-mysql 每秒写入 MySQL 模式的内存 H2 数据库的行数：更新，以及插入加删除 |
@@ -27,6 +31,12 @@ network 回显基准给传输层施加的负载和 rpc 基准相同，所以两�
 `RouteLoadBenchmark` 除 `concurrentNewKeys` 外都用一个提交线程。`hotKey` 和 `snowflake` 每批执行 1,024 个相同计算量的任务，分别发往一个热键和同一生成器在同一时刻生成的不同 ID。两者各测两档计算量（`Blackhole.consumeCPU` 的参数为 512 和 8,192）。任务极短时，唤醒更多线程的开销可能超过并行执行带来的收益。
 
 `newKeys` 每次都创建新上下文、使用新键，虚拟线程队列的空闲超时为 50 ms。`concurrentNewKeys` 用 4 个线程同时向同一个 domain 提交不同的新键。`handOnFull` 卡住正在执行的任务，让一个等待任务占满队列，再交接 1,024 个任务。这五项统计每秒任务数。`roundTrip` 测单个任务从提交到唤醒调用方的时间，`timerBurst` 测 1,024 个立即到期的定时器整批执行完成的时间，包含时间轮的 tick，均以微秒采样。吞吐基准的 Metered 版本也会为带拦截器的 runtime 开启计数器。旧版 `ExecuteThroughputMeteredBenchmark.executeIntercepted` 漏开了这些计数器。
+
+`RouteLoadBenchmark.overloadRecovery` 用微秒测量一次完整的过载恢复过程。先让一个阻塞任务和一个等待交接的任务占满路由，确认下一次普通请求因过载被拒绝。随后释放阻塞任务，等待交接任务执行，再按正常准入规则提交新请求，直到新请求唤醒调用方。
+
+`MixedLoadBenchmark` 把一半请求发给 1,000 个玩家中的 10 个。`roundTrip` 使用 32 个提交线程，每个线程等待当前请求完成后再发下一个。每个任务独立地以 5% 的概率休眠 10 ms，其余执行 `Blackhole.consumeCPU(512)`。JMH 输出的 P99 和 P99.9 包括排队、执行和唤醒调用方的时间。`queueTiming` 保留相同的键分布，改用 4 个线程各自提交并等待一批 1,000 个空任务，统计每秒任务数。两项都对比两种内置执行器关闭和开启 `slowQueue` 的表现。开启时阈值设为 10 秒，以单独观察计时开销。
+
+`GameTimerBenchmark.scheduleAndCancel` 每次设置一个延迟一小时的任务并立即取消，统计每秒完成的次数。`advance` 预先设置 10,240 或 1,048,576 个一年后到期的任务，分别测试只靠调时推进的固定时钟和正常走时的时钟。每次操作增加一个一分钟后到期的任务，将游戏时间拨快一分钟，等任务在所属路由上执行。结果以毫秒计，包含时间轮走格、重排和任务投递，不包含初始定时器的创建和时间轮关闭。
 
 runtime 的 Metered 基准测量任务执行期间更新指标的开销。`CountingMetrics` 不主动采集指标。固定线程执行器在采集时才汇总各工作线程的队列读取位置，虚拟线程在任务结束时累加一次域计数器。
 
@@ -46,6 +56,17 @@ JMH 汇总显示总吞吐。每轮另外输出每个工作线程每秒的成功�
 两项都包含组帧、分发和应答送达，不访问数据库。
 
 AI 的 HTTP 基准包含 128 KiB 的 JSON 响应和同等大小的强类型 SSE 事件。单进程和双进程测试都覆盖虚拟线程解码。
+
+用 `--include=TransportLatency` 比较传输方式。握手在采样前完成。TLS 测试用 JDK 的 `keytool` 生成临时证书，客户端只信任本次证书。
+`TCP_256` 每次只发送一条消息，轮流使用 256 条连接，模拟大部分连接空闲时的负载。
+
+`CallLatency` 和 `CallPressure.roundTrip` 的单调用线程复用同一个回调和信号量。
+分配量包含调用线程等待应答的开销，跨版本比较时请使用同一份基准代码。
+
+用 `--include=CallBurst` 测试异步应答。`callers16` 和 `callers32` 测量并发下单次调用的延迟，应答为 64 字节。
+其他方法每次采样包含整批调用，直到所有回调结束。`largeReplies` 连发 128 个请求，每次应答 64 KiB，合计 8 MiB。
+`slowReader` 在此基础上暂停调用端读取，提交完再等 10 ms 恢复。`timeouts` 连发 1024 个超时为 40 ms 的请求，接收端不应答。
+应答码或长度错误、回调缺失都会使测试失败。
 
 ## 运行
 

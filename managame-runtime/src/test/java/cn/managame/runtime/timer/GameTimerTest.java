@@ -56,10 +56,21 @@ class GameTimerTest {
     private GameRuntime runtime;
     private GameTimer timer;
 
+    @Test void aLateWheelSkipsWholePeriodsAfterOneAttempt() {
+        Instant due = Instant.EPOCH;
+        assertEquals(0, GameTimer.missedPeriods(due, due.minusNanos(1), 10));
+        assertEquals(0, GameTimer.missedPeriods(due, due, 10));
+        assertEquals(0, GameTimer.missedPeriods(due, due.plusNanos(9), 10));
+        assertEquals(1, GameTimer.missedPeriods(due, due.plusNanos(10), 10));
+        assertEquals(3, GameTimer.missedPeriods(due, due.plusNanos(39), 10));
+        assertEquals(1_000_000_000, GameTimer.missedPeriods(due, due.plusSeconds(10), 10));
+    }
+
     @Test void anUnknownDomainFailsBeforeAnyTimerIsScheduled() {
         GameContext unknown = GameContext.of(99, 1);
         assertThrows(IllegalArgumentException.class, () -> timer.after(unknown, Duration.ZERO, context -> {}));
         assertThrows(IllegalArgumentException.class, () -> timer.every(unknown, Duration.ofSeconds(1), context -> {}));
+        assertThrows(IllegalArgumentException.class, () -> timer.at(unknown, 0, context -> {}));
         assertThrows(IllegalArgumentException.class, () -> timer.cron(unknown, "* * * * * *", context -> {}));
     }
 
@@ -286,6 +297,7 @@ class GameTimerTest {
             // A task still finishing while the application shuts down, after its timers were closed.
             closing.execute(world, context -> {
                 late.add(closed.after(Duration.ofMillis(5), later -> fired.incrementAndGet()));
+                late.add(closed.at(GameTime.currentTimeMillis(), later -> fired.incrementAndGet()));
                 late.add(closed.every(Duration.ofMillis(5), later -> fired.incrementAndGet()));
                 late.add(closed.cron(world, "* * * * * *", later -> fired.incrementAndGet()));
                 set.countDown();
@@ -393,8 +405,11 @@ class GameTimerTest {
             timer.cron(GameContext.of(WORLD, 0), "0 0 5 * * *", context -> fired.add("five"));
             GameTime.setZone(ZoneId.of("Asia/Shanghai"));
             assertEquals("five", fired.poll(4, TimeUnit.SECONDS), "rescheduled for five in Shanghai, two seconds away");
-            GameTime.setClock(clockAt("2026-11-01T04:59:58", ZoneId.of("Asia/Shanghai")));
-            assertEquals("five", fired.poll(4, TimeUnit.SECONDS), "the clock set back before five: five again");
+            GameTime.setClock(Clock.fixed(Instant.parse("2026-10-31T20:59:58Z"), ZoneId.of("Asia/Shanghai")));
+            GameTime.advance(Duration.ofSeconds(3));
+            assertNull(fired.poll(150, TimeUnit.MILLISECONDS), "the same five o'clock cannot fire twice");
+            GameTime.advance(Duration.ofDays(1));
+            assertEquals("five", fired.poll(4, TimeUnit.SECONDS), "the next day can fire");
         } finally {
             GameTime.setClock(original);
         }

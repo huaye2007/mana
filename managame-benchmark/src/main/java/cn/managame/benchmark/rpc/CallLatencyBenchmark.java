@@ -1,6 +1,5 @@
 package cn.managame.benchmark.rpc;
 
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
@@ -40,9 +39,5 @@ public class CallLatencyBenchmark {
     /** Whether the world server runs in a process of its own; here it does not. */
     protected boolean otherProcess() { return false; }
 
-    @Benchmark public int call() throws Exception {
-        CompletableFuture<Integer> answer = new CompletableFuture<>();
-        fixture.peer.call(fixture.request(0), (request, response) -> answer.complete(response.code()));
-        return answer.get();
-    }
+    @Benchmark public int call() throws InterruptedException { return fixture.roundTrip(); }
 }

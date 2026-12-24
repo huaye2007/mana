@@ -71,13 +71,17 @@ final class EchoFixture implements AutoCloseable {
     static NetworkServer startServer() { return startServer(Metrics.noop()); }
 
     private static NetworkServer startServer(Metrics metrics) {
+        return startServer(ConnectionInitializer.tcp().addLast(NetworkHandlers.lengthFieldFraming(MAX_FRAME)), metrics);
+    }
+
+    static NetworkServer startServer(ConnectionInitializer.Builder transport, Metrics metrics) {
         return NetworkServer.start(new ServerBootstrap().childOption(ChannelOption.WRITE_BUFFER_WATER_MARK, WATER_MARK)
-                .childHandler(pipeline(metrics, new Handler() {
+                .childHandler(transport.handler(new Handler() {
                     @Override public void onRead(Connection connection, Object message) {
                         ByteBuf frame = ((ByteBuf) message).retain();
                         if (connection.write(frame) != WriteStatus.ACCEPTED) frame.release();
                     }
-                })), new InetSocketAddress("127.0.0.1", 0));
+                }).metrics(metrics, "echo").build()), new InetSocketAddress("127.0.0.1", 0));
     }
 
     private static ConnectionInitializer pipeline(Metrics metrics, ConnectionHandler handler) {

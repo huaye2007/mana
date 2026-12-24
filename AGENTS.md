@@ -142,6 +142,8 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   and a group keeps no context: each timer takes one as it is set, the calling task's or one passed with it, as every
   task goes to the runtime with its own. Cancelling a group's returned `Scheduled` from any thread removes only its
   own registration, even if the key has been reused. All timer types validate the domain before scheduling.
+  A late wheel attempts a periodic firing once, counts any further missed periods in one update and resumes
+  at the first future time on the original schedule.
   A request is answered whether its task is accepted or refused. What runs around every task (a trace id in the logs,
   `context.put`, saving what a task changed) is a `TaskInterceptor` of the runtime (`GameRuntime.builder().intercept`),
   around every task whatever its entry, a continuation included. What is about a request (a login check, a feature
@@ -166,6 +168,9 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   meaning (a guild's id in a guild domain).
 - **Handlers are annotated and registered in batches at startup:** `@HandleMethod`, `@EventMethod`,
   `@HttpMethod`, placed by `@Domain`. A handler takes one message parameter, optionally preceded by its context.
+  Dispatcher and EventBus match exact classes and reject primitive message parameters at registration.
+  During routing, Dispatcher answers INVALID_ROUTE_KEY for IllegalArgumentException and logs and answers
+  RUNTIME_EXECUTION_ERROR for other runtime exceptions. No task has started at that point.
   A `@HandleMethod` returns its `HandleResult` (`ok(data)`, `fail(code, args...)`), or is void when the answer
   comes later through its `HandleContext` (`reply` / `fail`), so success, failure and a later answer reach the
   application one way; only a void method answers later, and null from any other is a bug, answered with
@@ -177,9 +182,13 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   Registrations are immutable once built. `@Cron` methods (registered with `GameTimer.register`) are the exception:
   they run at calendar times on a fixed route, so the annotation carries `domain` and `routeKey`, and they take no
   message, only optionally their `GameContext`.
-- **One clock and time zone for the game.** Business code reads dates and times from `GameTime`, whose zone is set
-  once (`GameTime.setZone`), never per annotation or call. Cron timers read their times on it and reschedule within
-  a second when its clock or zone changes; delays, periodic timers and timeouts use the monotonic clock.
+- **One clock and time zone for the game.** Business code and all game timer deadlines use `GameTime`, whose zone
+  is set once (`GameTime.setZone`), never per annotation or call. `after` measures a game duration and `at` takes
+  epoch milliseconds. Both run once and bypass load limits. `advance` shifts the current clock cumulatively.
+  Clock changes signal each open wheel to reschedule pending deadlines asynchronously. A jump across several
+  periods or cron times attempts one firing. Rewinding leaves each registration's next deadline in place.
+  A zone change recalculates cron matches in that zone. Infrastructure timeouts, warning limits and elapsed
+  time measurements still use the monotonic clock.
 
 ## Names and API conventions
 
@@ -206,6 +215,12 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   listener, and it is where an application clears what it kept for a peer that left. The first completed handshake
   fires onConnected and the last disconnection fires onDisconnected. On replacement the disconnect callback
   sees the departing incarnation and metadata before the new instance becomes visible.
+  A frame awaiting dispatch must still belong to the current session and slot. Work already dispatched may
+  overlap a restart. Removal reserves the node id until its last disconnect callback returns. Retry delays
+  vary by up to 20% around exponential backoff within the configured bounds. Equal bounds give a fixed delay.
+  For application packet types, configure Netty's MESSAGE_SIZE_ESTIMATOR on the client and server to count
+  packets waiting for encoding against the write water marks. A refused Connection.write leaves ownership
+  with the caller. RPC takes ownership on refusal too.
 - data names and decisions the maintainer made: `GameData` with `GameData.builder()`, `SingleRepository<ID, E>`
   (by `@Id`), `GroupRepository<MK, E>` (groups by `@GroupKey`, `GroupKeys.of(...)`, a map per group by `@MapKey`,
   `MapKeys.of(...)` for several), `LogRepository<E>`, repositories as empty subclasses the builder creates, registered
@@ -305,8 +320,9 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   pending tasks. Bind `tasks.executed` to the executor's `completedTasks()` reader when available (striped), otherwise
   increment it once when a task finishes. On built-in executors, one scan supplies both pending gauges. The other
   gauge can reuse a scan once within 10 ms. Only collectors time these readings. Direct executor queries and
-  shutdown checks always use live queues. Only explicit slow-task logging times tasks,
-  with the route and business identity in the log. RPC reports
+  shutdown checks always use live queues. Only explicit `slowQueue` or `slowTask` logging times tasks.
+  Queue warnings at task start are limited to one per domain every five seconds. Execution warnings at
+  task completion are independent. Both include the route and business identity. RPC reports
   latency through common's `LatencyBuckets` as counters and reads no clock for metrics under `Metrics.noop()`.
 - Keep test fixtures small and readable; tests double as usage examples (for instance
   `PlayerGatewayExampleTest` shows an application-defined player gateway).

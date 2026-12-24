@@ -10,12 +10,16 @@ depends on it, and its benchmarks of one component never join it with another.
 | --- | --- | --- |
 | `cn.managame.benchmark.common` | `MetadataBenchmark`, `IdGeneratorBenchmark`, `MetricsBenchmark` | Building metadata, reading a value, wrapping received bytes, setting one more value; making ids; counting with the no-op metrics against doing nothing, and through `Metrics` over a LongAdder against the LongAdder alone, by one thread and by four (ns/op) |
 | `cn.managame.benchmark.network` | `EchoThroughputBenchmark`, `EchoLatencyBenchmark`, and the same as `…ProcessBenchmark` | Length-framed messages echoed over loopback: per second with many in flight, and the round trip of one |
+| `cn.managame.benchmark.network` | `TransportLatencyBenchmark`, `TransportLatencyProcessBenchmark` | 64-byte round trips over TCP, TLS, binary WS and WSS, plus one outstanding echo rotating over 256 TCP connections |
 | `cn.managame.benchmark.runtime` | `ExecuteThroughputBenchmark`, `DispatchThroughputBenchmark`, `RouteLoadBenchmark` | Task and request throughput with and without interceptors or metrics, cross-route calls, continuations, bursts on hot and new keys, Snowflake IDs, handoffs to a full route, task and timer latency |
+| `cn.managame.benchmark.runtime` | `MixedLoadBenchmark` | Round-trip latency with hot keys and blocking tasks, and throughput with queue timing off and on |
+| `cn.managame.benchmark.runtime` | `GameTimerBenchmark` | Registration and cancellation throughput, and a game clock change with 10,240 or 1,048,576 pending timers |
 | `cn.managame.benchmark.runtime` | `StripedPurchaseBenchmark` | In-memory purchases through the Dispatcher on four or eight fixed workers, with metrics off and on |
 | `cn.managame.benchmark.runtime` | `WorkerPurchaseBenchmark` | Completed in-memory purchases per worker with one sender, four senders sharing players, or one sender per worker |
 | `cn.managame.benchmark.runtime` | `PurchaseTcpBenchmark`, `PurchaseTcpProcessBenchmark` | Purchase throughput and round-trip latency over four loopback TCP connections, with the server in the same JVM or its own |
 | `cn.managame.benchmark.rpc` | `CallThroughputBenchmark`, `CallLatencyBenchmark`, `NotifyThroughputBenchmark`, and the same as `…ProcessBenchmark` | Calls answered and notifies handled per second with many in flight, and the round trip of one call |
 | `cn.managame.benchmark.rpc` | `CallPressureBenchmark` | Four-connection throughput with sequential keys or ten fixed low bits, and a 64-byte round trip with 0, 3072 or 4095 calls already waiting |
+| `cn.managame.benchmark.rpc` | `CallBurstBenchmark`, `CallBurstProcessBenchmark` | 1 KiB requests with trace and identity metadata, one shared TCP connection, and answers from a worker thread. Includes slow reads and simultaneous timeouts |
 | `cn.managame.benchmark.ai` | `ToolInvokeBenchmark`, `SseParserBenchmark`, `AiHttpBenchmark`, `AiHttpProcessBenchmark` | Direct `McpTools` invocation cost (no-arg, params, record DTO, intercepted, metered; ns/op), incremental W3C SSE event parsing, and loopback HTTP throughput of `AiClient.call`, `AiClient.stream` and `McpHttpHandler` (`tools/call`), both in one JVM and across two processes |
 | `cn.managame.benchmark.data` | `RepositoryBenchmark`, `UpdateThroughputBenchmark`, `WriteThroughputBenchmark`, `LogThroughputBenchmark` | What business threads pay with entities in memory (reading a player or a bag, recording a change of a player or of an item of a bag, with the entity in hand or got by its keys in the same call; ns/op), changes recorded per second by four threads at once, player updates, batched replacements within one group and cross-group transfers of copied items per second through a mapper that keeps nothing, and logs per second queued by four threads and written through a writer that keeps nothing: managame-data's own cost, without a database |
 | `cn.managame.benchmark.mysql` | `SaveThroughputBenchmark` | Rows written per second through managame-data-mysql into an in-memory H2 database in MySQL mode: updates, and inserts with deletes |
@@ -40,6 +44,25 @@ distinct keys to one domain. `handOnFull` holds a route with one task waiting wh
 and `timerBurst` measures the entire burst of 1,024 immediately due timers including the wheel tick. Both sample
 latency in microseconds. The metered variants of the throughput benchmarks enable counters on the intercepted
 runtime too. Older results for `ExecuteThroughputMeteredBenchmark.executeIntercepted` omitted those counters.
+
+`RouteLoadBenchmark.overloadRecovery` samples a complete cycle in microseconds. One blocked task and one
+waiting handoff fill a route. The next request must be refused for overload. The sender releases the blocked
+task, waits for the handoff and submits a fresh request through normal admission. The sample ends when
+the fresh request wakes the sender.
+
+`MixedLoadBenchmark` sends half of all requests to 10 of 1,000 players. `roundTrip` has 32 senders with
+one request outstanding each. Independently of the chosen player, 5% of tasks sleep for 10 ms and the rest
+consume 512 CPU tokens. The JMH p99 and p99.9 samples include waiting, service and waking the sender.
+`queueTiming` uses the same key distribution with four senders, each awaiting a batch of 1,000 empty tasks,
+and reports tasks per second. Both compare the built-in executors with `slowQueue` off and with a 10 s
+threshold to measure timing overhead without routine log writes.
+
+`GameTimerBenchmark.scheduleAndCancel` sets a one-hour delay and cancels it immediately, once per operation.
+`advance` keeps 10,240 or 1,048,576 absolute deadlines a year ahead. It tests both a fixed clock driven by
+explicit changes and a running clock with active wheel timeouts. Each operation adds one deadline a minute
+ahead, advances the clock by a minute and waits for that task on its route.
+The milliseconds include wheel ticks, rescheduling and delivery. Creating the initial timers and closing
+the wheel are outside the measurement.
 
 The runtime's metered benchmarks measure updates on the task path. `CountingMetrics` does not scrape meters.
 Striped executors sum the workers' queue positions at collection time. Virtual threads increment a
@@ -72,6 +95,19 @@ Both include framing, dispatch and reply delivery. Neither writes to a database.
 
 The AI HTTP benchmarks include a 128 KiB JSON reply and a typed SSE event of the same size.
 Both exercise decoding on a virtual thread in the single-process and two-process runs.
+
+The transport trials complete handshakes before sampling. TLS trials create a temporary localhost certificate
+with the JDK's `keytool`. The client trusts only that certificate. `TCP_256` spreads traffic across mostly idle
+connections. Use `--include=TransportLatency` to run these comparisons.
+
+The single-caller `CallLatency` and `CallPressure.roundTrip` trials reuse a callback and a semaphore.
+Their allocation figures include the caller's wait, so compare them across builds with the same benchmark code.
+
+In `--include=CallBurst`, `callers16` and `callers32` each measure one call with a 64-byte reply under concurrent
+load. The other methods measure the entire batch, including all callbacks. `largeReplies` submits 128 calls
+with 64 KiB answers (8 MiB total). `slowReader` pauses the caller's reads until 10 ms after submission.
+`timeouts` sends 1,024 calls with a 40 ms timeout to a handler that leaves them unanswered. A wrong response
+code, missing callback or wrong payload length fails the trial.
 
 ## Running
 

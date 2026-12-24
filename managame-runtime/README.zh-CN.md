@@ -109,7 +109,7 @@ runtime 把这次调用分成两个 `GameTask`。
 - `RouteKeys.businessId()`，即 `domain(id, executor)` 的默认值：当前操作的玩家，请求取会话里的，事件取发布任务的。大多数
   domain 用它就够了。
 - `RouteKeys.constant(key)`：所有消息走同一条路由。
-- 任意 lambda `(source, message) -> key`。抛 `IllegalArgumentException` 表示消息无法路由：Dispatcher 应答 `INVALID_ROUTE_KEY`，HttpRoutes 返回 400。
+- 自定义 lambda `(source, message) -> key`。解析器或路由键取值方法抛出 `IllegalArgumentException` 时，Dispatcher 应答 `INVALID_ROUTE_KEY`，HttpRoutes 返回 400。其他运行时异常会记录错误日志，分别应答 `RUNTIME_EXECUTION_ERROR` 和 HTTP 500。此时尚未提交任务，不会调用任务错误处理器。
 
 消息本身带着路由键的处理方法（比如捐献给哪个公会），在注解里写出这个成员，各个消息里叫什么名字都行：
 
@@ -148,7 +148,9 @@ class GuildHandle {
 | `@HttpMethod(path)` | HTTP 请求，默认 POST，可用 `method` 指定 | `HttpRoutes` |
 | `@Cron(domain, value)` | 日历时间，见[定时任务](#定时任务)；domain 和路由键写在注解里，方法不带消息 | `GameTimer` |
 
-处理器只有一个参数，即消息，按精确类型匹配。大多数处理器只需要消息；业务要读上下文里的字段（比如当前操作的玩家），或者要稍后应答时，才在消息前面多加一个上下文参数。`@HandleMethod` 返回 `HandleResult`，要稍后通过上下文应答时声明为 void；`@HttpMethod` 返回 `HttpResult`、编解码器能写出的自定义类型或 `FullHttpResponse`，稍后应答时同样声明为 void。只有 void 方法才算稍后应答：有返回类型的方法返回 null 是 bug，以 `RUNTIME_EXECUTION_ERROR` 应答，并交给错误处理器。注册时方法被编译成 method handle，调用时不走反射。注册时遇到以下情况抛 `IllegalArgumentException`：缺少 `@Domain`、参数不对、`@HandleMethod` 返回其它类型、消息里没有 `routeKey` 指定的成员、同一个消息有两个处理器、上下文类型入口给不了。
+大多数处理器只需要消息。`@HandleMethod` 和 `@EventMethod` 按精确类型匹配，注册时会拒绝基本类型的消息参数。整数消息请使用 `Integer`。HTTP 按请求方法和路径匹配，编解码器可以为基本类型参数提供包装值。需要读取上下文字段或稍后应答的处理器可以在消息前加一个上下文参数。
+
+`@HandleMethod` 返回 `HandleResult`，`@HttpMethod` 返回 `HttpResult`、编解码器能写出的自定义类型或 `FullHttpResponse`。两者只有声明为 void 时才能稍后通过上下文应答。有返回类型的方法返回 null 是 bug，以 `RUNTIME_EXECUTION_ERROR` 应答，并交给错误处理器。注册时方法被编译成 method handle，调用时不走反射。缺少 `@Domain`、参数不对、`@HandleMethod` 返回其他类型、消息里没有 `routeKey` 指定的成员、同一个消息有两个处理器或上下文类型不兼容时，注册会抛 `IllegalArgumentException`。
 
 ## Dispatcher：玩家请求与其它消息
 
@@ -213,7 +215,7 @@ class Gateway implements ConnectionHandler {
 - 回调最多调用一次，在应答发生的线程上执行，不能阻塞。单向消息不传回调。
 - 所有结果都以 `HandleResult` 交给回调，字段是 `code`、`data` 和 `args`：成功时是 `SUCCESS` 和返回结果；失败时是错误码和原样的参数，没有参数时是空数组，框架自己的失败也一样。它们放在包里的什么位置由业务决定，例如放在失败包的 body 里。
 - 处理器返回 `HandleResult.fail(code, args...)` 表示失败，处理器之下的业务逻辑像返回结果一样把它逐层返回。异常表示 bug，不是业务失败：以 `RUNTIME_EXECUTION_ERROR` 应答，并交给错误处理器。
-- 失败：`HANDLER_NOT_FOUND`、`INVALID_ROUTE_KEY`、runtime 拒绝（`RUNTIME_CLOSED`、`ROUTE_EXECUTOR_OVERLOADED`），处理器抛异常时为 `RUNTIME_EXECUTION_ERROR`。
+- 失败码包括 `HANDLER_NOT_FOUND`、`INVALID_ROUTE_KEY`、runtime 拒绝时的 `RUNTIME_CLOSED` 和 `ROUTE_EXECUTOR_OVERLOADED`，以及路由发生意外错误或处理器抛异常时的 `RUNTIME_EXECUTION_ERROR`。
 - 完整可运行的示例：`src/test/java/cn/managame/runtime/dispatch/PlayerGatewayExampleTest.java`。
 - 把消息交给同一个 Dispatcher 的所有入口共用它的处理器。
 
@@ -327,6 +329,7 @@ GameTimer timer = new GameTimer(runtime);    // 默认 10 ms 一格；new GameTi
 
 // 在任务中：在当前路由上执行，使用当前上下文的普通副本
 Scheduled expiry = timer.after(Duration.ofSeconds(30), context -> buffs.expire(context.businessId()));
+timer.at(building.finishMillis(), context -> building.complete());
 // 任意位置：使用自己给出的上下文
 timer.every(GameContext.of(WORLD, 0), Duration.ofMinutes(1), context -> world.tick());
 
@@ -334,14 +337,14 @@ expiry.cancel();
 timer.close();
 ```
 
-- `after`、`every` 和 `cron` 在创建定时器时检查 domain，未注册就立即抛出 `IllegalArgumentException`。
+- `after`、`at`、`every` 和 `cron` 在创建定时器时检查 domain，未注册就立即抛出 `IllegalArgumentException`。
 - Netty 的 `HashedWheelTimer` 每走一格检查一次到期定时器。大量定时器同时到期或路由繁忙时，任务实际开始执行可能晚于一格。
 - 时间轮的线程只负责把到期任务交给 runtime，业务逻辑和其它任务一样在路由上执行。
-- 延迟使用单调时钟，不受 `GameTime` 影响。
-- `every` 按固定频率执行，第一次在一个周期之后。上一次还没结束或路由已满时会跳过本次触发。做 tick 的业务要读实际经过的时间。每个时间轮每 5 秒最多告警一次，DEBUG 记录每次跳过的详情。runtime 关闭后定时器停止。
+- 所有定时器都按[游戏时间](#游戏时间)判断是否到期。`after` 从当前游戏时间起算一段时长。`at` 直接接受毫秒时间戳，适合用数据库里的到期时间恢复任务。已经到期的任务会排到下一次时间轮检查，两者都不会在调用线程直接执行业务。
+- `every` 按固定频率执行，第一次在一个周期之后。时间轮延迟时只尝试触发一次，然后按原计划调度下一个未来时刻。例如周期为 100 ms，原定 100 ms 的触发延迟到 350 ms，时间轮会跳过 200 和 300 ms 两次，下一次仍在 400 ms。上一次还没结束或路由已满时会跳过本次触发。做 tick 的业务要读实际经过的时间。每个时间轮每 5 秒最多告警一次，DEBUG 记录跳过的详情。runtime 关闭后定时器停止。
 - 用 `GameContext` 设置的 `every` 和 `cron`，每次触发用它的一份拷贝：每次触发都是一个独立的任务，所以一次触发放进上下文的东西（比如拦截器给它的 trace id）不会带到下一次。
-- `after` 只触发一次，被拒绝了没有下一次可补，所以路由再满它也会执行：任务为之设定时器的事，比如 buff 结束、建筑完工，一定会发生。只有到期时 runtime 已经关闭，它才会丢。
-- 任务拦截器拒绝某次触发时，在原路由调用 `GameTask.refused`。如果 runtime 拒绝提交，回调在定时器线程执行，只能做非阻塞清理。周期任务后续仍可触发。主动取消或因上一次尚未完成而跳过时，`run` 和 `refused` 都不会执行。
+- `after` 和 `at` 只触发一次，路由已满也能提交。到期时 runtime 已经关闭则无法提交。
+- 任务拦截器拒绝某次触发时，在原路由调用 `GameTask.refused`。如果 runtime 拒绝提交，回调在定时器线程执行，只能做非阻塞清理。周期任务后续仍可触发。主动取消、上次尚未完成或时间轮延迟而跳过的触发都不会执行 `run` 或 `refused`。
 - `close()` 之后仍然可以设定时器：拿到的是已取消的定时器，永远不会触发，所以应用关闭期间还在收尾的任务不会因为定时器先关了而失败。
 - 在定时器自己的路由上取消后，它不会再执行，已经排在路由上的那次也不会，所以关闭副本的任务取消心跳后就不用再管了。在别的线程上取消时，`cancel` 返回的同时可能正好有一次开始执行。
 
@@ -358,13 +361,14 @@ TimerGroup timers = timer.group();
 // 在玩家的任务里：带着当前任务上下文的普通副本
 timers.after(new BuffExpiry(buffId), buff.duration(), context -> buffs.expire(buffId));   // 再设一次就重新计时
 timers.every("regen", Duration.ofSeconds(5), context -> player.regenerate());
+timers.at("vip", player.vipUntilMillis(), context -> player.expireVip());
 // 或者带上自己构造的上下文，路由要和当前任务相同
 timers.after(GameContext.of(PLAYER, playerId, PLAYER_ID, playerId), "offline", Duration.ofMinutes(5), context -> player.unload());
 timers.cancel(new BuffExpiry(buffId));                                        // buff 被驱散
 timers.cancelAll();                                                           // 玩家下线
 ```
 
-- `after`、`every`、`cron` 就是定时器自己的那三个，前面多一个键。组和定时器一样不保存上下文：每个定时器在设定时拿到自己的上下文，是当前任务的，或者一起传进来的，runtime 就用它执行任务，和执行其它任务一样。上下文如果跟着玩家在线一直留着，那就成了会话。
+- 组内的 `after`、`at`、`every` 和 `cron` 多接受一个键。每个定时器在设定时使用当前任务的上下文，或显式传入的同路由上下文。组本身不保存上下文。
 - 一个键对应一个定时器。同一个键再设一次，原来的那个会被取消，所以给 buff 续期就是重新设它的定时器。一次性定时器在路由上执行任务或处理拦截器拒绝之前离开组，两个回调都可以再设同一个键。
 - 组由应用持有，和连接一样：放在这条路由的内存状态里，比如在线玩家或开着的副本的对象。`GameTimer` 不保存任何组，定时器都取消后丢掉组没有任何代价。
 - 组只能在同一条路由的任务里使用，定时器也在这条路由上执行。在任务之外调用组的方法会抛 `IllegalStateException`，传入别的路由的上下文会抛 `IllegalArgumentException`。在所属路由上取消或替换的定时器之后不会再执行。
@@ -387,7 +391,7 @@ timer.cron(GameContext.of(WORLD, 0), activity.cron(), context -> activity.open()
 
 - 表达式 6 段：秒、分、时、日、月、周。每段是 `*`、一个值、范围 `a-b`、列表 `a,b` 或步长（`*/15`、`5/20`、`9-17/2`）；月可写 `JAN`–`DEC`，周可写 `SUN`–`SAT` 或 `0`–`7`（0 和 7 都是周日）；`?` 等同于 `*`。日和周都写了具体值时，满足其一就触发，与 Unix cron 相同。不支持 `L`、`W`、`#`。
 - 方法不带参数，或带一个 `GameContext`（即 `GameContext.of(domain, routeKey)`），返回值忽略。方法签名、表达式不对或 domain 未注册时，`register` 抛 `IllegalArgumentException`，一个也不排。
-- 时间按 `GameTime` 的时钟和时区读取，见[游戏时间](#游戏时间)。定时任务至少每秒看一次 `GameTime`。到点触发后，在当前时间和计划触发时间中较晚者之后找下一次。`setClock`、`setZone`、`resetClock` 之后一秒内自动重排，不用取消再注册。夏令时跳过的本地时刻不触发，重复的只触发一次。晚了的那次只补一次，停机期间错过的不补。上一次还没结束或被 runtime 拒绝时，按 `every` 的规则跳过。
+- `cron` 和 `@Cron` 使用[游戏时间](#游戏时间)和游戏时区。在同一时区从 04:00 拨到 06:00，原定 05:00 的任务会尝试触发一次，跨过多天也只尝试一次。切换时区则从新时区的当前时间开始找下一次。夏令时跳过的本地时刻不触发，重复的只触发一次。停机期间错过的不补。上一次还没结束或被 runtime 拒绝时，按 `every` 的规则跳过。
 
 ## HTTP
 
@@ -491,11 +495,16 @@ public FullHttpResponse encodeFailure(int errorCode, String[] args) throws IOExc
 
 ```java
 GameTime.setZone(ZoneId.of("Asia/Shanghai"));   // 启动时设一次，日期和 cron 都按它读
-GameTime.setClock(Clock.offset(Clock.system(GameTime.zone()), Duration.ofDays(1)));   // 测试或活动：拨快一天
+GameTime.advance(Duration.ofDays(1));           // 拨快一天
+GameTime.advance(Duration.ofHours(-2));         // 在此基础上回拨两小时
 GameTime.resetClock();                           // 回到系统时钟，保留时区
 ```
 
-`setClock` 换掉时钟，时钟带的时区成为游戏时区。定时任务（`@Cron`、`timer.cron`）一秒内按新的时钟或时区重排；延迟、周期定时器和超时用单调时钟，不受影响。
+`setClock` 同时替换时钟和时区，清除之前累积的偏移。测试时可用 `GameTime.setClock(Clock.fixed(instant, GameTime.zone()))` 固定时间，再用 `advance` 逐步推进。此时尚未到期的任务只等待调时通知，不会轮询。对正常走时的时钟，调时后它会继续走时。`resetClock` 清除偏移，在当前游戏时区恢复系统时间。
+
+- 通过 `GameTime` 调时后，业务立即读到新时间。每个时间轮异步按最新时间重排待触发的任务，短时间内多次调时可能合并。测试时请等目标任务执行后再恢复时钟。已经交给 runtime 的任务不会因回拨而撤回。
+- 拨快跨过到期时间时，一次性任务触发一次，周期任务和日历任务最多尝试一次，然后按原计划找到下一个未来时刻。回拨时保留下次触发时间，同一次注册不会重复触发已经处理过的时刻。取消后重新注册会重新计算。
+- 如果直接修改了自定义时钟的内部时间，请再次调用 `GameTime.setClock` 通知时间轮。使用完应关闭 `GameTimer` 以注销通知。网络超时、任务耗时统计和告警限频仍按真实经过的时间计算。
 
 ## 日志
 
@@ -503,8 +512,8 @@ GameTime.resetClock();                           // 回到系统时钟，保留�
 
 | Logger | 内容 |
 | --- | --- |
-| `cn.managame.runtime` | INFO：runtime 启动（每个 domain 及其执行器，以及任务拦截器的数量）、开始关闭、关闭完成。DEBUG：每个被拒绝的任务、回收的空闲路由队列。WARNING：设置了 `slowTask` 时的慢任务。ERROR：默认错误处理器记录的失败任务。 |
-| `cn.managame.runtime.dispatch` | INFO：Dispatcher 的处理器和拦截器数量。DEBUG：每种消息对应的处理器、每条被拒绝的消息、每条被拦截器拦下的消息。ERROR：无法执行的处理器。 |
+| `cn.managame.runtime` | INFO 记录启动、开始关闭和关闭完成。DEBUG 记录被拒绝的任务、回收的空闲路由队列。WARNING 按 `slowQueue` 和 `slowTask` 的设置分别报告排队和执行耗时。默认错误处理器用 ERROR 记录失败任务。 |
+| `cn.managame.runtime.dispatch` | INFO 记录处理器和拦截器数量。DEBUG 记录消息映射、拒绝和拦截。ERROR 记录路由或提交任务时的意外错误。 |
 | `cn.managame.runtime.event` | INFO：事件总线的订阅者数量。DEBUG：每种事件的订阅者。 |
 | `cn.managame.runtime.http` | INFO：HTTP 接口数量。DEBUG：每个接口、每个错误请求。ERROR：无法执行或无法应答的请求。 |
 | `cn.managame.runtime.timer` | INFO 记录排上的 `@Cron` 方法。DEBUG 记录每次调度 cron 以及每次跳过或拒绝的路由键。跳过和拒绝在同一时间轮上每 5 秒最多打印一条 WARNING。触发失败记 ERROR。 |
@@ -523,7 +532,7 @@ GameTime.resetClock();                           // 回到系统时钟，保留�
 | `managame.runtime.tasks.executed` | counter | 在域内执行结束的任务数，包括抛异常或被拦截器中止的任务 |
 | `managame.runtime.tasks.failed` | counter | 任务或拦截器抛出异常的次数。业务返回失败码不计入 |
 | `managame.runtime.tasks.refused` | counter | 提交时因过载或关闭而被拒绝的任务数。这些任务不计入执行次数 |
-| `managame.runtime.timer.skipped` | counter | 上次触发尚未完成而跳过的定时器触发次数 |
+| `managame.runtime.timer.skipped` | counter | 上次尚未完成而跳过的次数，加上时间轮错过的完整周期数。提交被拒绝计入 `tasks.refused` |
 | `managame.runtime.tasks.pending` | gauge | 整个域内执行中和排队中的任务总数 |
 | `managame.runtime.routes.max_pending` | gauge | 单个路由键的最大积压。使用 striped 时取各线程积压的最大值 |
 
@@ -531,12 +540,19 @@ GameTime.resetClock();                           // 回到系统时钟，保留�
 采集时才读取执行器的积压。内置执行器一次扫描同时计算总积压和最大积压。先读任意一项，扫描结束后 10 毫秒内，另一项可以复用一次结果。重复读取同一项会重新扫描。直接查询执行器和停服检查始终读取实时状态。
 `close()` 会移除两个 gauge 和绑定到执行器的完成数计数器。要区分过载和关闭，可以看拒绝时返回的错误码。
 
-### 慢任务日志
+### 排队和执行耗时告警
 
-只有显式设置 `GameRuntime.builder().slowTask(Duration.ofMillis(100))` 才会在提交、开始和结束时读时钟。
-执行时间达到阈值时，日志会带上路由、业务标识、排队时间和执行时间。无需配置指标后端。
+两项配置独立生效，阈值必须为正，无需配置指标后端。默认都关闭，runtime 不为任务计时。
+
+```java
+GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads())
+        .slowQueue(Duration.ofMillis(200)).slowTask(Duration.ofMillis(100)).build();
+```
+
+`slowQueue` 记录从提交到开始执行的等待时间。上例中，等待达到 200 ms 的任务会在开始执行前告警，每个域每 5 秒最多一次。`slowTask` 还会在任务结束时读时钟，每个执行达到 100 ms 的任务都会告警。两种告警都包含路由和业务标识。
 
 ```
+WARNING Slow queue; domain=3, routeKey=88, businessType=1, businessId=10001, wait=240ms
 WARNING Slow task; domain=3, routeKey=88, businessType=1, businessId=10001, wait=12ms, run=340ms
 ```
 

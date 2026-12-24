@@ -4,7 +4,6 @@ import cn.managame.rpc.RpcCallback;
 import cn.managame.rpc.RpcRequest;
 import io.netty.buffer.Unpooled;
 import java.time.Duration;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -84,11 +83,5 @@ public class CallPressureBenchmark {
     }
 
     @Benchmark @Threads(1) @BenchmarkMode(Mode.SampleTime) @OutputTimeUnit(TimeUnit.MICROSECONDS)
-    public int roundTrip(Waiting waiting) throws Exception {
-        CompletableFuture<Integer> answer = new CompletableFuture<>();
-        waiting.fixture.peer.call(waiting.fixture.request(0), (request, response) -> answer.complete(response.code()));
-        int code = answer.get();
-        if (code != 0) throw new IllegalStateException("Call failed with code " + code);
-        return code;
-    }
+    public int roundTrip(Waiting waiting) throws InterruptedException { return waiting.fixture.roundTrip(); }
 }

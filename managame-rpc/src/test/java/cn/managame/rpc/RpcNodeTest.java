@@ -24,10 +24,14 @@ import cn.managame.metrics.Meter;
 import cn.managame.metrics.Metrics;
 import cn.managame.network.connection.Connection;
 import cn.managame.network.connection.WriteStatus;
+import cn.managame.network.netty.NettyConnection;
+import cn.managame.network.netty.PipelineNames;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
@@ -44,6 +48,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -56,6 +61,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -198,6 +204,32 @@ class RpcNodeTest {
         RpcPeer peer = game.createPeer(1, at(world), connections);
         await(() -> peer.connectionCount() == connections && world.peer(2) != null && world.peer(2).connectionCount() == connections);
         return peer;
+    }
+
+    /** Application example: only calls expecting large replies share these permits. */
+    @Test void limitOnlyCallsWithLargeReplies() throws Exception {
+        RpcPeer peer = connect(1);
+        Semaphore permits = new Semaphore(1);
+        RpcCallback callback = recorder();
+        for (int i = 0; i < 2; i++) {
+            if (!permits.tryAcquire()) continue;
+            try {
+                peer.call(RpcRequest.of(HOLD, text("large")), (request, response) -> {
+                    try { callback.onResponse(request, response); }
+                    finally { permits.release(); }
+                });
+            } catch (RuntimeException | Error e) {
+                permits.release();
+                throw e;
+            }
+        }
+        Held large = next(held);
+        assertEquals(1, peer.pendingCount());
+        peer.call(RpcRequest.of(ECHO, text("small")), callback);
+        assertEquals("ok world got small from 2", next(answers));
+        world.peer(2).reply(large.connection(), RpcResponse.of(large.requestId(), text("done")));
+        assertEquals("ok done", next(answers));
+        await(() -> permits.availablePermits() == 1);
     }
 
     @Test void aCallIsAnsweredAndItsCallbackGetsTheRequestBack() throws Exception {
@@ -566,6 +598,83 @@ class RpcNodeTest {
         assertEquals("ok newer got who from 1", next(answers));
     }
 
+    /** Allow a new connection to join while the previous one's EventLoop is paused. */
+    private RpcPeer connectOnSeparateWorkers(int connections) {
+        EventLoopGroup workers = new MultiThreadIoEventLoopGroup(connections + 1, NioIoHandler.newFactory());
+        closeables.add(() -> workers.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly());
+        world = start(node(1, "world").listen(LOOPBACK).serverBootstrap(new ServerBootstrap().group(workers)));
+        game = start(node(2, "game").redialDelay(Duration.ofSeconds(10), Duration.ofSeconds(10)));
+        RpcPeer peer = game.createPeer(1, at(world), connections);
+        await(() -> peer.connectionCount() == connections);
+        return peer;
+    }
+
+    @Test void aDecodedMessageCannotFollowItsReplacementIntoTheHandler() throws Exception {
+        RpcPeer older = connectOnSeparateWorkers(2);
+        older.call(RpcRequest.of(HOLD, 1, text("connection")), recorder());
+        Held first = next(held);
+        NettyConnection original = (NettyConnection) first.connection();
+        RpcPeer peer = world.peer(2);
+        CountDownLatch decoded = new CountDownLatch(1), release = new CountDownLatch(1);
+        AtomicInteger references = new AtomicInteger(-1);
+        original.channel().pipeline().addBefore(PipelineNames.CONNECTION, "hold", new ChannelInboundHandlerAdapter() {
+            @Override public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+                if (!(msg instanceof RpcNotify notify)) {
+                    ctx.fireChannelRead(msg);
+                    return;
+                }
+                decoded.countDown();
+                release.await(10, TimeUnit.SECONDS);
+                ctx.fireChannelRead(msg);
+                references.set(notify.refCnt());
+            }
+        });
+        try {
+            assertEquals(WriteStatus.ACCEPTED, older.notify(RpcNotify.of(NOTE, 1, text("old"))));
+            assertTrue(decoded.await(5, TimeUnit.SECONDS));
+            RpcNode restarted = start(node(2, "replacement"));
+            RpcPeer replacement = restarted.createPeer(1, at(world));
+            await(replacement::isConnected);
+            assertEquals(restarted.incarnation(), peer.incarnation());
+            assertFalse(peer.current(original), "the new instance has no slot 1");
+            ByteBuf late = text("old answer");
+            assertEquals(WriteStatus.INACTIVE, peer.reply(original, RpcResponse.of(first.requestId(), late)));
+            assertEquals(0, late.refCnt());
+            assertEquals(WriteStatus.ACCEPTED, replacement.notify(RpcNotify.of(NOTE, text("new"))));
+        } finally {
+            release.countDown();
+        }
+        assertTrue(original.channel().closeFuture().await(5, TimeUnit.SECONDS));
+        assertEquals(0, references.get());
+        assertEquals("world notified new from 2", next(seen));
+        assertTrue(seen.isEmpty());
+    }
+
+    @Test void aReplyFollowsAReplacedSlotInTheSameSession() throws Exception {
+        RpcPeer peer = connectOnSeparateWorkers(1);
+        peer.call(RpcRequest.of(HOLD, text("first")), recorder());
+        Held request = next(held);
+        NettyConnection original = (NettyConnection) request.connection();
+        CountDownLatch release = new CountDownLatch(1);
+        original.channel().eventLoop().execute(() -> {
+            try { release.await(10, TimeUnit.SECONDS); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        });
+        try (Socket replacement = socket(world)) {
+            writeHandshake(replacement, RpcCodec.VERSION, 2, 0, 1, game.incarnation());
+            DataInputStream in = new DataInputStream(replacement.getInputStream());
+            assertEquals(0, readFrame(in)[0]);
+            await(() -> !world.peer(2).current(original));
+            assertTrue(original.isActive());
+            assertEquals(WriteStatus.ACCEPTED, world.peer(2).reply(original, RpcResponse.of(request.requestId(), text("ok"))));
+            ByteBuffer response = ByteBuffer.wrap(readFrame(in));
+            assertEquals(3, response.get());
+            assertEquals(request.requestId(), response.getInt());
+        } finally {
+            release.countDown();
+        }
+    }
+
     @Test void twoNodesMustNotDialEachOther() throws Exception {
         world = start(node(1, "world").listen(LOOPBACK));
         game = start(node(2, "game").listen(LOOPBACK));
@@ -721,6 +830,8 @@ class RpcNodeTest {
         await(() -> peer.pendingCount() == 1);
         assertTrue(game.removePeer(1));
         assertEquals("on the caller fail " + RPC_UNAVAILABLE, next(answers), "failed by the removal, on its thread");
+        assertTrue(events.contains("game disconnected 1"));
+        assertFalse(peer.isConnected());
         assertFalse(game.removePeer(1));
         assertNull(game.peer(1));
         await(() -> world.peer(2) != null && !world.peer(2).isConnected());
@@ -732,6 +843,38 @@ class RpcNodeTest {
         game.createPeer(1, at(world));
         await(() -> world.peer(2) != null && world.peer(2).isConnected());
         assertNotSame(dialingIn, world.peer(2), "a node dialing in after its removal joins as a new peer");
+    }
+
+    @Test void inboundRemovalWaitsForDisconnectBeforeAllowingTheIdToBeReused() throws Exception {
+        CountDownLatch disconnecting = new CountDownLatch(1), release = new CountDownLatch(1);
+        world = start(node(1, "world").listen(LOOPBACK).handler(new Handler("world") {
+            @Override public void onDisconnected(RpcPeer peer) {
+                disconnecting.countDown();
+                try { release.await(10, TimeUnit.SECONDS); }
+                catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+                super.onDisconnected(peer);
+            }
+        }));
+        game = start(node(2, "game").redialDelay(Duration.ofSeconds(10), Duration.ofSeconds(10)));
+        RpcPeer outgoing = game.createPeer(1, at(world), 2);
+        await(() -> outgoing.connectionCount() == 2);
+        RpcPeer inbound = world.peer(2);
+        BlockingQueue<Boolean> removed = new LinkedBlockingQueue<>();
+        Thread removal = Thread.ofVirtual().start(() -> removed.add(world.removePeer(2)));
+        try {
+            assertTrue(disconnecting.await(5, TimeUnit.SECONDS));
+            removal.interrupt();
+            assertTrue(removal.isAlive());
+            assertThrows(IllegalStateException.class, () -> world.createPeer(2, at(world)));
+        } finally {
+            release.countDown();
+        }
+        assertTrue(removal.join(Duration.ofSeconds(5)));
+        assertTrue(removed.remove());
+        assertTrue(removal.isInterrupted());
+        assertTrue(events.contains("world disconnected 2"));
+        assertFalse(inbound.isConnected());
+        assertNull(world.peer(2));
     }
 
     @Test void closingTheNodeFailsItsCallsAndLaterOnes() throws Exception {
@@ -856,6 +999,23 @@ class RpcNodeTest {
         assertEquals("fail 999", next(answers));
         assertEquals(1, metrics.failed(1, RPC_HANDLER_ERROR));
         assertEquals(5, metrics.counts.keySet().stream().filter(key -> key.startsWith("managame.rpc.calls.failed")).count(), "the framework's codes, none made for the application's");
+    }
+
+    @Test void duplicateAndLateRepliesAreCountedWithoutCallingBackAgain() throws Exception {
+        Backend metrics = new Backend();
+        world = start(node(1, "world").listen(LOOPBACK));
+        game = start(node(2, "game").metrics(metrics));
+        RpcPeer peer = game.createPeer(1, at(world));
+        await(peer::isConnected);
+        peer.call(RpcRequest.of(TWICE, text("")), recorder());
+        assertEquals("ok first", next(answers));
+        peer.call(RpcRequest.of(HOLD, text("late")), Duration.ofMillis(250), recorder());
+        Held late = next(held);
+        assertEquals("fail " + RPC_TIMEOUT, next(answers));
+        world.peer(2).reply(late.connection(), RpcResponse.of(late.requestId(), text("late")));
+        await(() -> metrics.count("managame.rpc.replies.unmatched", "node", "1") == 2);
+        assertTrue(answers.isEmpty());
+        assertEquals(1, metrics.answered(1));
     }
 
     @Test void bothSidesReportWhatGoesThroughThem() throws Exception {
@@ -1117,6 +1277,37 @@ class RpcNodeTest {
         assertThrows(IllegalArgumentException.class, () -> start(node(2, "game").metadata(tooLarge).maxFrameLength(64)));
     }
 
+    @Test void queuedRepliesRemainVisibleAndDrainEvenAfterTheHighWaterMark() throws Exception {
+        Backend metrics = new Backend();
+        world = start(node(1, "world").listen(LOOPBACK).metrics(metrics).serverBootstrap(new ServerBootstrap()
+                .childOption(ChannelOption.WRITE_BUFFER_WATER_MARK, new WriteBufferWaterMark(1024, 2048))));
+        game = start(node(2, "game"));
+        RpcPeer peer = game.createPeer(1, at(world));
+        await(peer::isConnected);
+        for (int i = 0; i < 2; i++)
+            peer.call(RpcRequest.of(HOLD, text("q")), (r, s) -> answers.add(s.code() + "/" + s.body().readableBytes()));
+        Held first = next(held), second = next(held);
+        NettyConnection connection = (NettyConnection) first.connection();
+        CountDownLatch release = new CountDownLatch(1);
+        connection.channel().eventLoop().execute(() -> {
+            try { release.await(5, TimeUnit.SECONDS); }
+            catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        });
+        try {
+            RpcPeer inbound = world.peer(2);
+            assertEquals(WriteStatus.ACCEPTED, inbound.reply(connection, RpcResponse.of(first.requestId(), text("a".repeat(4096)))));
+            assertFalse(connection.isWritable());
+            assertEquals(WriteStatus.ACCEPTED, inbound.reply(connection, RpcResponse.of(second.requestId(), text("b".repeat(4096)))));
+            assertTrue(metrics.gauge("managame.rpc.peer.write_queue_bytes", 2) >= 8192);
+            assertEquals(1, metrics.count("managame.rpc.replies.busy", "node", "2"));
+        } finally {
+            release.countDown();
+        }
+        assertEquals("0/4096", next(answers));
+        assertEquals("0/4096", next(answers));
+        await(() -> metrics.gauge("managame.rpc.peer.write_queue_bytes", 2) == 0 && connection.isWritable());
+    }
+
     @Test void aBusyConnectionRefusesCallsAndNotifies() throws Exception {
         EventLoopGroup loop = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
         closeables.add(() -> loop.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly());
@@ -1249,12 +1440,16 @@ class RpcNodeTest {
 
     /** A handshake frame inside the length framing, with no metadata. */
     private static void writeHandshake(Socket socket, int version, int nodeId, int slot, int slots) throws IOException {
+        writeHandshake(socket, version, nodeId, slot, slots, System.currentTimeMillis() * 1000);
+    }
+
+    private static void writeHandshake(Socket socket, int version, int nodeId, int slot, int slots, long incarnation) throws IOException {
         DataOutputStream out = new DataOutputStream(socket.getOutputStream());
         out.writeInt(20);
         out.writeByte(0);
         out.writeByte(version);
         out.writeInt(nodeId);
-        out.writeLong(System.currentTimeMillis() * 1000);
+        out.writeLong(incarnation);
         out.writeShort(slot);
         out.writeShort(slots);
         out.writeShort(0);

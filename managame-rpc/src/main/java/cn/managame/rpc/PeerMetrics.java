@@ -23,7 +23,9 @@ import java.util.function.DoubleSupplier;
 final class PeerMetrics {
     /** The failures counted, the framework's own; an application's codes make no series of their own. */
     private static final int[] FAILURES = {RPC_UNAVAILABLE, RPC_OVERLOADED, RPC_TIMEOUT, RPC_HANDLER_ERROR, RPC_PROTOCOL_ERROR};
-    final Counter requestsReceived, notifiesReceived, handlerFailed, repliesLost, disconnects, restarts;
+    final Counter requestsReceived, notifiesReceived, handlerFailed, repliesLost, unmatched, disconnects, restarts;
+    /** Skip even the writability check when metrics are off. */
+    final Counter repliesBusy;
     private final Counter notifiesSent, notifiesBusy, notifiesInactive;
     private final Map<Integer, Counter> failures;
     private final List<Meter> meters = new ArrayList<>();
@@ -37,6 +39,8 @@ final class PeerMetrics {
         notifiesReceived = metrics.counter("managame.rpc.notifies.received", "node", id);
         handlerFailed = metrics.counter("managame.rpc.handler.failed", "node", id);
         repliesLost = metrics.counter("managame.rpc.replies.lost", "node", id);
+        repliesBusy = metrics == Metrics.noop() ? null : metrics.counter("managame.rpc.replies.busy", "node", id);
+        unmatched = metrics.counter("managame.rpc.replies.unmatched", "node", id);
         disconnects = metrics.counter("managame.rpc.peer.disconnects", "node", id);
         restarts = metrics.counter("managame.rpc.peer.restarts", "node", id);
         notifiesSent = metrics.counter("managame.rpc.notifies.sent", "node", id);

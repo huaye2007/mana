@@ -20,7 +20,7 @@ import java.lang.System.Logger.Level;
 final class RpcConnectionHandler implements ConnectionHandler {
     /** The peer a connection was dialed to; unset on connections peers dial in. */
     static final AttributeKey<RpcPeer> DIALED = AttributeKey.valueOf("cn.managame.rpc.dialed");
-    /** The slot of a connection this node dialed, among the connections to its peer. */
+    /** Set on the bootstrap when dialing, or by the handshake on an accepted connection. */
     static final AttributeKey<Integer> SLOT = AttributeKey.valueOf("cn.managame.rpc.slot");
     private static final System.Logger LOG = System.getLogger("cn.managame.rpc");
     private final RpcNode node;
@@ -45,7 +45,7 @@ final class RpcConnectionHandler implements ConnectionHandler {
             handshake(connection, peer, theirs);
         } else if (peer == null) {
             refuse(connection, new Refusal(Reason.PROTOCOL, "a frame came before the handshake"));
-        } else {
+        } else if (peer.current(connection)) {
             switch (frame) {
                 case RpcResponse response -> peer.answer(response);
                 case RpcRequest request -> {
