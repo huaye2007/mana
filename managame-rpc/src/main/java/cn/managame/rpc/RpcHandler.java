@@ -32,8 +32,9 @@ public interface RpcHandler {
      * is the node that sent it, for instance to call it back. Runs on the connection's EventLoop, in the order the
      * messages arrived on it, and must not block: hand the work to wherever the application runs its logic. The
      * message is released when this returns, so decode it here, or retain it to keep it longer and release it when
-     * done. An exception thrown here fails a request with RPC_HANDLER_ERROR, unless it was answered already; for a
-     * notify it is logged.
+     * done. Frames awaiting dispatch when the connection is replaced or the peer removed are dropped.
+     * Work already dispatched can overlap a disconnect or restart. An exception thrown here fails a request
+     * with RPC_HANDLER_ERROR, unless it was answered already. For a notify it is logged.
      */
     void handleMessage(RpcPeer rpcPeer, Connection connection, Object msg);
 

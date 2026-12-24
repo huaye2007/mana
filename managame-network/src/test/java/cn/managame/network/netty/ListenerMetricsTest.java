@@ -12,6 +12,7 @@ import cn.managame.metrics.Counter;
 import cn.managame.metrics.Meter;
 import cn.managame.metrics.Metrics;
 import cn.managame.network.connection.Connection;
+import cn.managame.network.connection.WriteStatus;
 import cn.managame.network.http.HttpInitializer;
 import cn.managame.network.netty.TestSupport.RecordingHandler;
 import cn.managame.network.netty.TestSupport.TestClient;
@@ -152,6 +153,32 @@ class ListenerMetricsTest {
              TestClient client = new TestClient(server.port(), p -> {})) {
             client.send(Unpooled.copiedBuffer("more than two bytes", UTF_8));
             await(() -> metrics.count("managame.network.connections.busy", "listener", "game") >= 1);
+        }
+    }
+
+    @Test void countsEachRefusedWriteAndLeavesTheBufferWithTheCaller() throws Exception {
+        Backend metrics = new Backend();
+        RecordingHandler handler = new RecordingHandler();
+        try (NetworkServer server = serve(ConnectionInitializer.tcp().handler(handler).metrics(metrics, "game"));
+             TestClient client = new TestClient(server.port(), p -> {})) {
+            assertEquals("active", handler.next());
+            NettyConnection connection = (NettyConnection) handler.connections.remove();
+            ByteBuf body = Unpooled.buffer().writeInt(1);
+            try {
+                connection.channel().eventLoop().submit(() -> {
+                    connection.channel().unsafe().outboundBuffer().setUserDefinedWritability(1, false);
+                    assertEquals(WriteStatus.NOT_WRITABLE, connection.write(body));
+                    assertEquals(WriteStatus.NOT_WRITABLE, connection.write(body));
+                }).sync();
+                client.close();
+                assertEquals("inactive", handler.next());
+                assertEquals(WriteStatus.INACTIVE, connection.write(body));
+                assertEquals(1, body.refCnt());
+                assertEquals(2, metrics.count("managame.network.writes.refused", "listener", "game", "status", "NOT_WRITABLE"));
+                assertEquals(1, metrics.count("managame.network.writes.refused", "listener", "game", "status", "INACTIVE"));
+            } finally {
+                body.release();
+            }
         }
     }
 

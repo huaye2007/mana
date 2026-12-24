@@ -3,6 +3,7 @@ package cn.managame.benchmark.rpc;
 import cn.managame.benchmark.CountingSocketChannel;
 import cn.managame.benchmark.PeerProcess;
 import cn.managame.metrics.Metrics;
+import cn.managame.rpc.RpcCallback;
 import cn.managame.rpc.RpcNode;
 import cn.managame.rpc.RpcNotify;
 import cn.managame.rpc.RpcPeer;
@@ -40,6 +41,12 @@ final class RpcFixture implements AutoCloseable {
     final RpcPeer peer;
     final ByteBuf payload;
     final Semaphore notified = new Semaphore(0);
+    private final Semaphore answered = new Semaphore(0);
+    private int code;
+    private final RpcCallback answer = (request, response) -> {
+        code = response.code();
+        answered.release();
+    };
 
     RpcFixture(int payloadSize, int connections, boolean otherProcess) throws IOException, InterruptedException {
         this(payloadSize, connections, otherProcess, Metrics.noop());
@@ -73,6 +80,14 @@ final class RpcFixture implements AutoCloseable {
 
     /** A request with its own duplicate of the payload, keyed so that callers spread over the connections. */
     RpcRequest request(long routeKey) { return RpcRequest.of(ECHO, routeKey, payload.retainedDuplicate()); }
+
+    /** Single-caller latency trials only. The callback publishes the code before waking the caller. */
+    int roundTrip() throws InterruptedException {
+        peer.call(request(0), answer);
+        answered.acquire();
+        if (code != 0) throw new IllegalStateException("Call failed with code " + code);
+        return code;
+    }
 
     RpcNotify notify(long routeKey) { return RpcNotify.of(NOTE, routeKey, payload.retainedDuplicate()); }
 

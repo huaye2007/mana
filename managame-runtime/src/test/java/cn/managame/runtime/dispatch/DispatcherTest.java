@@ -229,6 +229,38 @@ class DispatcherTest {
         assertEquals("fail:" + RUNTIME_CLOSED, answer());
     }
 
+    @Test void routingRejectsInvalidInputButReportsBugsAsExecutionErrorsWithoutSubmittingATask() {
+        record Broken() {
+            Long guildId() { throw new NullPointerException("broken getter"); }
+        }
+        @Domain(PLAYER) class Handler {
+            @HandleMethod void buy(Buy buy) { notes.add("buy"); }
+            @HandleMethod(routeKey = "guildId") void broken(Broken message) { notes.add("broken"); }
+        }
+        try (GameRuntime routes = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads(), (source, message) -> {
+            if (((Buy) message).item() < 0) throw new IllegalArgumentException("bad key");
+            throw new IllegalStateException("broken resolver");
+        }).errorHandler((context, cause) -> errors.add(cause)).build()) {
+            Dispatcher dispatcher = Dispatcher.builder(routes).register(List.of(new Handler())).build();
+            dispatch(dispatcher, new Buy(-1));
+            dispatch(dispatcher, new Buy(1));
+            dispatch(dispatcher, new Broken());
+            dispatcher.dispatch(role, new Broken(), null);
+        }
+        assertEquals(List.of("fail:" + INVALID_ROUTE_KEY, "fail:" + RUNTIME_EXECUTION_ERROR,
+                "fail:" + RUNTIME_EXECUTION_ERROR), List.copyOf(answers));
+        assertTrue(notes.isEmpty());
+        assertTrue(errors.isEmpty());
+    }
+
+    @Test void exactClassDispatchRequiresTheBoxedMessageType() throws Exception {
+        @Domain(PLAYER) class Primitive { @HandleMethod void buy(int item) {} }
+        @Domain(PLAYER) class Boxed { @HandleMethod HandleResult buy(Integer item) { return HandleResult.ok(item); } }
+        assertThrows(IllegalArgumentException.class, () -> Dispatcher.builder(runtime).register(List.of(new Primitive())));
+        dispatch(Dispatcher.builder(runtime).register(List.of(new Boxed())).build(), 7);
+        assertEquals("ok:7", answer());
+    }
+
     @Test void aBrokenFailureReplyCannotPreventCleanupOrHideTheRefusal() {
         AssertionError reply = new AssertionError("reply failed");
         IllegalStateException cleanup = new IllegalStateException("cleanup failed");

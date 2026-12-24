@@ -156,7 +156,9 @@ tolerate. For example, 100 tasks ahead taking 1 ms each already add 100 ms. Chec
   the publishing task's for an event. Most domains need nothing more.
 - `RouteKeys.constant(key)`: one route for everything.
 - Any lambda `(source, message) -> key`. Throwing `IllegalArgumentException` means the message cannot be routed:
-  the Dispatcher answers `INVALID_ROUTE_KEY`, HttpRoutes answers 400.
+  the Dispatcher answers `INVALID_ROUTE_KEY`, HttpRoutes answers 400. Other runtime exceptions from the resolver
+  or a route key getter are logged and answered with `RUNTIME_EXECUTION_ERROR` or HTTP 500 respectively.
+  Routing happens before submission, so no task runs and the task error handler is not called.
 
 A handler whose message carries its key, such as the guild a donation goes to, names that member in its annotation
 instead, whatever each message calls it:
@@ -201,8 +203,10 @@ registrations do not change afterwards.
 | `@HttpMethod(path)` | HTTP requests, POST unless `method` says otherwise | `HttpRoutes` |
 | `@Cron(domain, value)` | Calendar times, see [Cron](#cron); domain and route key in the annotation, no message | `GameTimer` |
 
-A handler takes one parameter, the message, matched by its exact class. Most need nothing else; one that reads a field
-of its context, such as whom it acts for, or that answers later, takes the context before the message.
+A handler usually takes just the message. `@HandleMethod` and `@EventMethod` match its exact class and reject
+primitive parameters at registration. Use `Integer` for an integer message. HTTP matches by verb and path,
+so a codec can supply a boxed value for a primitive parameter. A handler that reads its context or answers
+later takes the context before the message.
 A `@HandleMethod` returns a `HandleResult`, or is void when it answers later through its context. An `@HttpMethod`
 returns an `HttpResult`, any type of its own that the codec writes, or a `FullHttpResponse`, or is void likewise. Only a
 void method answers later: null from one with a return type is a bug, answered with `RUNTIME_EXECUTION_ERROR` and
@@ -287,7 +291,7 @@ class Gateway implements ConnectionHandler {
 - A handler fails by returning `HandleResult.fail(code, args...)`, and the logic below it hands that up as it hands up
   its results. An exception is a bug, not a failure: it answers `RUNTIME_EXECUTION_ERROR` and goes to the error handler.
 - Failures: `HANDLER_NOT_FOUND`, `INVALID_ROUTE_KEY`, the runtime's refusal (`RUNTIME_CLOSED`,
-  `ROUTE_EXECUTOR_OVERLOADED`), and `RUNTIME_EXECUTION_ERROR` when the handler throws.
+  `ROUTE_EXECUTOR_OVERLOADED`), and `RUNTIME_EXECUTION_ERROR` for unexpected routing or handler exceptions.
 - A complete, runnable example: `src/test/java/cn/managame/runtime/dispatch/PlayerGatewayExampleTest.java`.
 - Every entry that hands messages to the same Dispatcher shares its handlers.
 
@@ -439,6 +443,7 @@ GameTimer timer = new GameTimer(runtime);    // 10 ms tick; new GameTimer(runtim
 
 // In a task: on the current route, with a plain copy of its context
 Scheduled expiry = timer.after(Duration.ofSeconds(30), context -> buffs.expire(context.businessId()));
+timer.at(building.finishMillis(), context -> building.complete());
 // Anywhere: with a context of your own
 timer.every(GameContext.of(WORLD, 0), Duration.ofMinutes(1), context -> world.tick());
 
@@ -446,21 +451,24 @@ expiry.cancel();
 timer.close();
 ```
 
-- `after`, `every` and `cron` reject an unregistered domain with `IllegalArgumentException` before scheduling.
+- `after`, `at`, `every` and `cron` reject an unregistered domain with `IllegalArgumentException` before scheduling.
 - Netty's `HashedWheelTimer` checks for due timers once per tick. Many timers due together or a busy route can
   delay the start of the task beyond one tick.
 - The wheel's thread only hands due tasks to the runtime; business logic runs on the route like any other task.
-- Delays use the monotonic clock and are unaffected by `GameTime`.
-- `every` keeps a fixed rate and fires first after one period. It skips a firing if the previous one is still
-  running or the runtime refuses it for load. Use elapsed time for ticks. Each wheel warns at most once every
-  five seconds and logs each skip at DEBUG. The timer stops when the runtime shuts down.
+- All deadlines follow [game time](#game-time). `after` adds a duration to the current game time.
+  `at` takes an absolute deadline in epoch milliseconds, useful for restoring an expiry from storage.
+  A past deadline is scheduled for the next tick. Neither method runs the task on the calling thread.
+- `every` fires first after one period and keeps the original schedule. A late wheel attempts one firing and
+  skips to the first future period. For a 100 ms period, waking at 350 ms for the 100 ms firing skips 200 and
+  300 ms and schedules 400 ms. A firing is also skipped if the previous one is unfinished or the runtime
+  refuses it for load. Use elapsed time for ticks. Each wheel warns at most once every five seconds and logs
+  details at DEBUG. The timer stops when the runtime shuts down.
 - Each firing of `every` or `cron` set with a `GameContext` runs with a copy of it: a firing is a task of its own, so
   what one puts in its context, such as a trace id an interceptor gives it, is not the next one's.
-- `after` has no later firing to make up for one refused, so it runs however full its route is: what a task set a timer
-  for, a buff ending or a building finished, happens. It is lost only when it comes due after the runtime shut down.
+- The runtime accepts `after` and `at` even on a full route. A one-shot timer is lost if it comes due after shutdown.
 - A firing refused by a task interceptor calls `GameTask.refused` on its route. If the runtime refuses submission,
   the callback runs on the timer thread and must only do non-blocking cleanup. A periodic timer can fire again.
-  Cancellation and a firing skipped while the previous one is still running call neither `run` nor `refused`.
+  Cancellation, overlap and periods missed by the wheel call neither `run` nor `refused`.
 - After `close()` a timer can still be set: it comes back cancelled and never fires, so a task still finishing while
   the application shuts down is not failed by a timer closed before it.
 - A timer cancelled on its own route does not run afterwards, even when a firing already waits there, so a task closing
@@ -479,15 +487,15 @@ TimerGroup timers = timer.group();
 // In the player's tasks: with a plain copy of the task's context
 timers.after(new BuffExpiry(buffId), buff.duration(), context -> buffs.expire(buffId));   // set again, it starts anew
 timers.every("regen", Duration.ofSeconds(5), context -> player.regenerate());
+timers.at("vip", player.vipUntilMillis(), context -> player.expireVip());
 // Or with a context of your own, on the task's route
 timers.after(GameContext.of(PLAYER, playerId, PLAYER_ID, playerId), "offline", Duration.ofMinutes(5), context -> player.unload());
 timers.cancel(new BuffExpiry(buffId));                                        // the buff was dispelled
 timers.cancelAll();                                                           // the player logs out
 ```
 
-- `after`, `every` and `cron` are the timer's own with a key before them, and a group keeps no context, as the timer
-  keeps none: each timer takes its context as it is set, the calling task's or one passed with it, and the runtime runs
-  its task with that one, as it runs every task. A context kept for as long as a player is online would be a session.
+- `after`, `at`, `every` and `cron` take an extra key in a group. Each registration takes the current task's
+  context or an explicit one on the same route. The group itself keeps no context.
 - A key names one timer. Setting it again cancels the one it named, so renewing a buff is setting its timer. A timer
   due once leaves the group before its task runs or an interceptor refusal reaches the task on its route.
   Either callback may set the same key again.
@@ -523,12 +531,10 @@ timer.cron(GameContext.of(WORLD, 0), activity.cron(), context -> activity.open()
 - The method takes nothing or its `GameContext`, `GameContext.of(domain, routeKey)`, and what it returns is ignored.
   A wrong method, a bad expression or an unregistered domain makes `register` throw
   `IllegalArgumentException`, and nothing is scheduled.
-- Times are read on `GameTime`'s clock and zone, see [Game time](#game-time). A cron timer looks at `GameTime` at
-  least once a second: it fires when its time has come and finds the next one after the later of now and the time
-  just due; when the clock or zone has changed, it finds its next time again on the new one, so `setClock`, `setZone`
-  and `resetClock` reschedule it within a second, with nothing to cancel or register again. A local time daylight
-  saving skips does not fire and one it repeats fires once. A late firing runs once, times while the process was down
-  are not made up, and overlaps and refusals follow the same rules as `every`.
+- `cron` and `@Cron` use the [game clock and zone](#game-time). Advancing from 04:00 to 06:00 in the same
+  zone triggers a 05:00 job once, even if the jump spans several days. Changing zones finds the next match
+  in the new zone. Daylight saving gaps are skipped and a repeated local time fires once. Times while the
+  process was down are not made up. Overlap and refusal follow the same rules as `every`.
 
 ## HTTP
 
@@ -674,13 +680,25 @@ once, the system's by default:
 
 ```java
 GameTime.setZone(ZoneId.of("Asia/Shanghai"));   // once at startup: dates and cron times are read in it
-GameTime.setClock(Clock.offset(Clock.system(GameTime.zone()), Duration.ofDays(1)));   // tests or events: a day ahead
+GameTime.advance(Duration.ofDays(1));           // move the game forward one day
+GameTime.advance(Duration.ofHours(-2));         // move back two hours from there
 GameTime.resetClock();                           // back to the system clock, keeping the zone
 ```
 
-`setClock` replaces the clock, and the clock's zone becomes the game's. Cron timers (`@Cron`, `timer.cron`)
-reschedule on a new clock or zone within a second; delays, periodic timers and timeouts use the monotonic clock and
-do not move.
+`setClock` replaces the clock and its zone, clearing earlier shifts. For deterministic tests, install
+`Clock.fixed(instant, GameTime.zone())` and call `advance` to step it. Future deadlines on that fixed clock
+wait for a clock notification without polling. A running clock keeps running.
+`resetClock` clears all shifts and restores real time in the game's current zone.
+
+- Changes through `GameTime` take effect for readers immediately. Each wheel revisits its pending deadlines
+  asynchronously using the latest clock. Rapid changes can coalesce. Wait for the expected task before
+  resetting time in a test. A change does not recall work already handed to the runtime.
+- Advancing past a deadline schedules a one-shot once. Periodic and cron tasks attempt at most one firing
+  per jump and resume at the next future time. Rewinding leaves the next deadline in place, so the same
+  registration does not replay past firings. This guarantee ends when a timer is cancelled or replaced.
+- Use the `GameTime` setters to signal a change, including after changing a custom clock in place.
+  Close each `GameTimer` to detach it from clock changes. Network timeouts, task timing and warning
+  limits continue to measure real elapsed time.
 
 ## Logging
 
@@ -688,8 +706,8 @@ Through `System.Logger`, so any backend can take it; see the workspace README.
 
 | Logger | Logs |
 | --- | --- |
-| `cn.managame.runtime` | INFO: the runtime started (each domain and its executor, and how many task interceptors), shutting down and closed. DEBUG: each refused task, idle route queues retired. WARNING: a slow task, with `slowTask` set. ERROR: a task that failed, from the default error handler. |
-| `cn.managame.runtime.dispatch` | INFO: the Dispatcher's handlers and interceptors. DEBUG: each message's handler, each rejected message, each message an interceptor refused. ERROR: a handler that could not run. |
+| `cn.managame.runtime` | INFO logs startup, shutdown and close. DEBUG shows refused tasks and retired idle queues. WARNING reports long waits with `slowQueue` and long executions with `slowTask`. The default error handler logs failed tasks at ERROR. |
+| `cn.managame.runtime.dispatch` | INFO reports handlers and interceptors. DEBUG lists handler mappings, rejections and interceptor refusals. ERROR reports unexpected routing and submission failures. |
 | `cn.managame.runtime.event` | INFO: the event bus's subscribers. DEBUG: each event's subscribers. |
 | `cn.managame.runtime.http` | INFO: the HTTP endpoints. DEBUG: each endpoint, each bad request. ERROR: a request that could not run or be answered. |
 | `cn.managame.runtime.timer` | INFO records scheduled `@Cron` methods. DEBUG includes individual skips and refusals with route keys. Each wheel logs at most one WARNING every five seconds for these events. Failed firings log at ERROR. |
@@ -708,7 +726,7 @@ a completion reader, the runtime increments one counter per completed task.
 | `managame.runtime.tasks.executed` | counter | Tasks finished in this domain, including tasks that threw or were stopped by an interceptor |
 | `managame.runtime.tasks.failed` | counter | Tasks whose execution or interceptors threw. Business failure codes do not count |
 | `managame.runtime.tasks.refused` | counter | Submissions refused for overload or shutdown. These do not count as executions |
-| `managame.runtime.timer.skipped` | counter | Timer firings skipped because the previous firing was still pending |
+| `managame.runtime.timer.skipped` | counter | Overlapping firings skipped and whole periods missed by the wheel. Refused submissions count in `tasks.refused` |
 | `managame.runtime.tasks.pending` | gauge | Tasks running or waiting in this domain |
 | `managame.runtime.routes.max_pending` | gauge | The largest number of pending tasks on one route key, or one thread in a striped domain |
 
@@ -720,13 +738,22 @@ Reading the same gauge again starts a fresh scan. Direct executor queries and sh
 `close()` removes both gauges and any executor-backed counter. The refusal code
 distinguishes overload from shutdown.
 
-### Slow-task logging
+### Queue and execution warnings
 
-Task timing is off by default. `GameRuntime.builder().slowTask(Duration.ofMillis(100))` reads the clock at submission,
-start and finish. When execution reaches the threshold, the warning includes the route, business identity,
-queue time and execution time. This works without a metrics backend.
+Both settings are optional, require a positive duration and work independently without a metrics backend.
+With both disabled, the runtime reads no clock for task timing.
+
+```java
+GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads())
+        .slowQueue(Duration.ofMillis(200)).slowTask(Duration.ofMillis(100)).build();
+```
+
+`slowQueue` measures submission to start. A wait of at least 200 ms here triggers a warning before execution,
+at most once per domain every five seconds. `slowTask` also reads the clock at completion and warns for
+every task that runs for at least 100 ms. Both warnings include the route and business identity.
 
 ```
+WARNING Slow queue; domain=3, routeKey=88, businessType=1, businessId=10001, wait=240ms
 WARNING Slow task; domain=3, routeKey=88, businessType=1, businessId=10001, wait=12ms, run=340ms
 ```
 

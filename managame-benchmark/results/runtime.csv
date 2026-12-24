@@ -1,4 +1,4 @@
-# recorded 2026-12-12 on Windows 11 amd64, the 8 faster of 18 CPUs, Java 25.0.3
+# recorded 2026-12-24 on Windows 11 amd64, the 8 faster of 18 CPUs, Java 25.0.3
 benchmark,params,mode,score,error,unit,alloc_bytes_per_op,p50,p99,alloc_mb_per_s,gc_count,gc_ms,cpu_ns_per_op,cpu_caller_ns_per_op,cpu_eventloop_ns_per_op,cpu_other_ns_per_op,cpu_jvm_ns_per_op,direct_mib,sent_bytes_per_op,received_bytes_per_op,busy_percent,peer_cpu_ns_per_op,peer_cpu_eventloop_ns_per_op,peer_cpu_other_ns_per_op,peer_cpu_jvm_ns_per_op,peer_alloc_bytes_per_op,peer_gc_count,peer_gc_ms,peer_direct_mib
 DispatchThroughputBenchmark.dispatch,executor=virtualThreads window=4096,thrpt,1529271.361,318288.521,ops/s,747.295,,,1013.646,18.000,18.000,3722.777,1537.865,0.000,2159.155,25.757,0.000,,,7.020,,,,,,,,
 DispatchThroughputBenchmark.dispatch,executor=striped window=4096,thrpt,3963057.444,467499.002,ops/s,262.359,,,918.797,17.000,25.000,1437.305,805.282,0.000,630.445,1.578,0.000,,,7.938,,,,,,,,
@@ -48,3 +48,10 @@ RouteLoadBenchmark.snowflake,executor=virtualThreads tokens=512,thrpt,2295393.49
 RouteLoadBenchmark.snowflake,executor=virtualThreads tokens=8192,thrpt,601214.494,26922.130,ops/s,640.895,,,362.767,3.000,8.000,12603.253,207.533,0.000,12369.582,26.137,0.000,,,3.640,,,,,,,,
 RouteLoadBenchmark.timerBurst,executor=striped,sample,9967.052,164.333,us/op,294084.119,9977.856,12361.073,27.756,0.000,,4053217.822,30940.594,0.000,4053217.822,0.000,0.000,,,2.846,,,,,,,,
 RouteLoadBenchmark.timerBurst,executor=virtualThreads,sample,9968.350,150.109,us/op,812496.206,9977.856,12270.633,76.721,1.000,2.000,3898514.851,61881.188,0.000,3743811.881,92821.782,0.000,,,2.581,,,,,,,,
+MixedLoadBenchmark.roundTrip,executor=virtualThreads slowQueue=false,sample,2080.943,59.754,us/op,1303.947,33.664,21987.328,16.660,0.000,,17531.751,9579.187,0.000,6537.804,1607.009,0.000,,,4.874,,,,,,,,
+MixedLoadBenchmark.roundTrip,executor=virtualThreads slowQueue=true,sample,2126.361,62.747,us/op,1334.210,32.960,22413.312,16.892,0.000,,15385.951,4317.882,0.000,8164.159,2903.910,0.000,,,5.709,,,,,,,,
+MixedLoadBenchmark.roundTrip,executor=striped slowQueue=false,sample,4593.580,126.912,us/op,1719.166,43.648,31031.296,9.957,0.000,,24774.832,10268.509,0.000,9317.214,5189.110,0.000,,,3.192,,,,,,,,
+MixedLoadBenchmark.roundTrip,executor=striped slowQueue=true,sample,4645.731,133.529,us/op,1796.164,43.776,31555.584,10.301,0.000,,32960.380,17475.241,0.000,12348.092,3137.047,0.000,,,5.648,,,,,,,,
+RouteLoadBenchmark.overloadRecovery,executor=virtualThreads,sample,14.011,0.163,us/op,2424.060,13.200,35.726,164.497,1.000,3.000,22295.527,7274.048,0.000,14140.182,881.298,0.000,,,9.299,,,,,,,,
+RouteLoadBenchmark.overloadRecovery,executor=striped,sample,13.184,0.084,us/op,918.199,13.200,37.760,66.232,1.000,3.000,16428.922,6633.272,0.000,9465.081,330.569,0.000,,,5.148,,,,,,,,
+GameTimerBenchmark.scheduleAndCancel,,thrpt,5979778.080,339681.509,ops/s,192.017,,,1075.975,10.000,38.000,212.064,164.495,0.000,34.487,13.082,0.000,,,8.843,,,,,,,,

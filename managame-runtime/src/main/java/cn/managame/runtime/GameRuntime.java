@@ -21,6 +21,7 @@ import java.util.Objects;
 import java.util.TreeMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.LongFunction;
@@ -45,16 +46,18 @@ public final class GameRuntime implements AutoCloseable {
     static final ScopedValue<Context> CURRENT = ScopedValue.newInstance();
     private static final ScopedValue<GameRuntime> REPORTING_FAILURE = ScopedValue.newInstance();
     private static final System.Logger LOG = System.getLogger("cn.managame.runtime");
+    private static final long QUEUE_WARNING_INTERVAL = TimeUnit.SECONDS.toNanos(5);
     private final Map<Integer, RouteDomain> domains;
     private final BiConsumer<? super Context, ? super Throwable> errorHandler;
     private final TaskInterceptor[] interceptors;
-    private final long slowNanos;
+    private final long slowNanos, slowQueueNanos;
     private volatile boolean shutdown;
     /** Set when a task is handed on or finishes during shutdown, so scanning {@code pending()} cannot miss work in motion. */
     private volatile boolean movedDuringShutdown;
 
     private GameRuntime(Builder b) {
         slowNanos = b.slowTask == null ? 0 : b.slowTask.toNanos();
+        slowQueueNanos = b.slowQueue == null ? 0 : b.slowQueue.toNanos();
         Map<Integer, RouteDomain> built = new HashMap<>();
         b.executors.forEach((domain, executor) -> built.put(domain, new RouteDomain(domain, executor, b.resolvers.get(domain), b.metrics)));
         domains = Map.copyOf(built);
@@ -262,7 +265,10 @@ public final class GameRuntime implements AutoCloseable {
     }
 
     /** Records a timer firing skipped on its wheel before submission. Not API. */
-    public void timerSkipped(int domain) { count(domains.get(domain).timerSkipped); }
+    public void timerSkipped(int domain) { timerSkipped(domain, 1); }
+
+    /** Records whole periods missed by a late wheel in a single counter update. Not API. */
+    public void timerSkipped(int domain, long amount) { count(domains.get(domain).timerSkipped, amount); }
 
     /** {@code pastLimits} takes the work past the executor's limits on load, as a game task's own always is. */
     private <C extends Context> void submit(C context, GameTask<? super C> task, boolean pastLimits) {
@@ -363,9 +369,11 @@ public final class GameRuntime implements AutoCloseable {
     }
 
     /** A backend failure must not interrupt an answer, refusal or the next task on this route. */
-    private static void count(Counter counter) {
+    private static void count(Counter counter) { count(counter, 1); }
+
+    private static void count(Counter counter, long amount) {
         try {
-            counter.increment();
+            counter.increment(amount);
         } catch (Throwable failure) {
             LOG.log(Level.ERROR, "Runtime counter update failed", failure);
         }
@@ -470,6 +478,7 @@ public final class GameRuntime implements AutoCloseable {
         final PendingTasks pending;
         final RouteKeyResolver resolver;
         final Counter executed, failed, refused, timerSkipped;
+        final AtomicLong lastQueueWarning = slowQueueNanos == 0 ? null : new AtomicLong(System.nanoTime() - QUEUE_WARNING_INTERVAL);
         final List<Meter> meters = new ArrayList<>(3);
 
         RouteDomain(int domain, RouteExecutor executor, RouteKeyResolver resolver, Metrics metrics) {
@@ -492,17 +501,31 @@ public final class GameRuntime implements AutoCloseable {
         }
 
         <C extends Context> Runnable bind(C context, GameTask<? super C> task) {
-            if (slowNanos == 0) return () -> run(this, context, task);
+            if (slowNanos == 0 && slowQueueNanos == 0) return () -> run(this, context, task);
             long submitted = System.nanoTime();
             return () -> {
                 long started = System.nanoTime();
+                long wait = started - submitted;
+                if (slowQueueNanos != 0 && wait >= slowQueueNanos && warnQueue(started)) {
+                    LOG.log(Level.WARNING, "Slow queue" + timings(context, wait));
+                    if (slowNanos != 0) started = System.nanoTime();
+                }
                 run(this, context, task);
+                if (slowNanos == 0) return;
                 long ran = System.nanoTime() - started;
-                if (ran >= slowNanos) LOG.log(Level.WARNING, "Slow task; domain=" + context.domain()
-                        + ", routeKey=" + context.routeKey() + ", businessType=" + context.businessType()
-                        + ", businessId=" + context.businessId() + ", wait=" + TimeUnit.NANOSECONDS.toMillis(started - submitted)
-                        + "ms, run=" + TimeUnit.NANOSECONDS.toMillis(ran) + "ms");
+                if (ran >= slowNanos) LOG.log(Level.WARNING, "Slow task" + timings(context, wait)
+                        + ", run=" + TimeUnit.NANOSECONDS.toMillis(ran) + "ms");
             };
+        }
+
+        private boolean warnQueue(long now) {
+            long last = lastQueueWarning.get();
+            return now - last >= QUEUE_WARNING_INTERVAL && lastQueueWarning.compareAndSet(last, now);
+        }
+
+        private static String timings(Context context, long wait) {
+            return "; domain=" + context.domain() + ", routeKey=" + context.routeKey() + ", businessType=" + context.businessType()
+                    + ", businessId=" + context.businessId() + ", wait=" + TimeUnit.NANOSECONDS.toMillis(wait) + "ms";
         }
 
         @Override public String toString() { return executor.toString(); }
@@ -514,7 +537,7 @@ public final class GameRuntime implements AutoCloseable {
         private final Map<RouteExecutor, Integer> owners = new IdentityHashMap<>();
         private final List<TaskInterceptor> interceptors = new ArrayList<>();
         private Metrics metrics = Metrics.noop();
-        private Duration slowTask;
+        private Duration slowTask, slowQueue;
         private BiConsumer<? super Context, ? super Throwable> errorHandler = (context, cause) ->
                 LOG.log(Level.ERROR, "Game task failed; domain=" + context.domain() + ", routeKey=" + context.routeKey()
                         + ", businessType=" + context.businessType() + ", businessId=" + context.businessId(), cause);
@@ -579,6 +602,16 @@ public final class GameRuntime implements AutoCloseable {
         public Builder slowTask(Duration threshold) {
             if (threshold.toNanos() <= 0) throw new IllegalArgumentException("The slow task threshold must be positive");
             slowTask = threshold;
+            return this;
+        }
+
+        /**
+         * Warns when a task starts after waiting at least {@code threshold}, at most once per domain every five
+         * seconds. Disabled by default. Reads the clock at submission and start, independently of {@link #slowTask}.
+         */
+        public Builder slowQueue(Duration threshold) {
+            if (threshold.toNanos() <= 0) throw new IllegalArgumentException("The slow queue threshold must be positive");
+            slowQueue = threshold;
             return this;
         }
 

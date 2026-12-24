@@ -15,11 +15,13 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 
 /**
  * A connection to one remote address that stays up: the client connects at once, and whenever connecting fails
- * or the connection closes it tries again, waiting twice as long each time up to a maximum, and from the minimum
+ * or the connection closes it tries again. The base delay doubles up to the maximum, with up to 20% jitter
+ * within the configured bounds. The base starts from the minimum
  * again once a connection has stayed up for that maximum, so a server that accepts and closes at once, as one
  * refusing a handshake does, is not dialed at the shortest wait for ever. What each connection does is its handler,
  * normally a {@link ConnectionInitializer}, whose ConnectionHandler sees every connection come and go:
@@ -98,8 +100,7 @@ public final class NetworkClient implements AutoCloseable {
         attempt.addListener((ChannelFuture connected) -> {
             if (closed) return;
             if (!connected.isSuccess()) {
-                LOG.log(Level.DEBUG, () -> "Cannot connect to " + remote + "; trying again in " + TimeUnit.NANOSECONDS.toMillis(retryNanos)
-                        + " ms: " + connected.cause());
+                LOG.log(Level.DEBUG, () -> "Cannot connect to " + remote + ": " + connected.cause());
                 retryLater();
                 return;
             }
@@ -116,9 +117,16 @@ public final class NetworkClient implements AutoCloseable {
 
     private synchronized void retryLater() {
         if (closed) return;
-        long delay = retryNanos;
-        retryNanos = Math.min(delay * 2, maxRetryNanos);
+        long delay = retryDelay(retryNanos, minRetryNanos, maxRetryNanos);
+        retryNanos += Math.min(retryNanos, maxRetryNanos - retryNanos);
+        LOG.log(Level.DEBUG, () -> "Retrying " + remote + " in " + TimeUnit.NANOSECONDS.toMillis(delay) + " ms");
         retry = loop.schedule(this::connectNow, delay, TimeUnit.NANOSECONDS);
+    }
+
+    static long retryDelay(long base, long min, long max) {
+        long low = Math.max(min, base - base / 5);
+        long high = base + Math.min(base / 5, max - base);
+        return low == high ? low : ThreadLocalRandom.current().nextLong(low, high);
     }
 
     public boolean isConnected() {

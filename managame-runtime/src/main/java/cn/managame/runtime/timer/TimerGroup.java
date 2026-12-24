@@ -19,7 +19,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * timers.cancelAll();                                                                       // the player logs out
  * }</pre>
  *
- * A group is {@link GameTimer}'s {@code after}, {@code every} and {@code cron} with a key before them, and like them
+ * A group is {@link GameTimer}'s {@code after}, {@code at}, {@code every} and {@code cron} with a key before them, and like them
  * it keeps no context: each timer is given its context as it is set, the calling task's or one passed with it, and that
  * is what the runtime runs its task with, as with every task. A key is anything with {@code equals} and
  * {@code hashCode}, a record or a string, and names one timer: setting it again cancels the one it named. A timer due
@@ -53,8 +53,23 @@ public final class TimerGroup {
     /** Runs {@code task} once after {@code delay} with {@code context}, as {@code key}'s timer in place of the one it had. */
     public <C extends Context> Scheduled after(C context, Object key, Duration delay, GameTask<? super C> task) {
         check(context, key);
+        return replace(key, timer.after(context, delay, once(key, task)));
+    }
+
+    /** Runs once at the game time in epoch milliseconds on a plain copy of the current context, replacing this key. */
+    public Scheduled at(Object key, long epochMillis, GameTask<? super GameContext> task) {
+        return at(GameContext.copyOf(Context.current()), key, epochMillis, task);
+    }
+
+    /** Runs once at the given game deadline with this route's context. See {@link GameTimer#at(Context, long, GameTask)}. */
+    public <C extends Context> Scheduled at(C context, Object key, long epochMillis, GameTask<? super C> task) {
+        check(context, key);
+        return replace(key, timer.at(context, epochMillis, once(key, task)));
+    }
+
+    private <C extends Context> GameTask<C> once(Object key, GameTask<? super C> task) {
         Objects.requireNonNull(task, "task");
-        return replace(key, timer.after(context, delay, new GameTask<C>() {
+        return new GameTask<>() {
             @Override public void run(C fired) throws Exception {
                 timers.remove(key);   // before the task, which may set the key again
                 task.run(fired);
@@ -64,7 +79,7 @@ public final class TimerGroup {
                 if (Context.hasCurrent()) timers.remove(key);
                 task.refused(fired);
             }
-        }));
+        };
     }
 
     /**

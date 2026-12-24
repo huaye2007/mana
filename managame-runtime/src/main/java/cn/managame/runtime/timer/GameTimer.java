@@ -21,11 +21,17 @@ import java.lang.reflect.Modifier;
 import java.lang.reflect.UndeclaredThrowableException;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -41,9 +47,12 @@ import java.util.concurrent.atomic.AtomicInteger;
  * Timers live on a hashed timing wheel, so adding and cancelling one costs the same however many there are,
  * which suits a timer per player. The default tick is 10 ms. A burst of due timers or a busy route can delay execution.
  * The wheel's single thread only hands due tasks to the runtime, so business logic never runs on it and
- * ordering with the route's other tasks holds. Delays use the monotonic clock, unaffected by changes to
- * GameTime. A periodic timer keeps a fixed rate. It skips a firing when the previous firing has not finished or
- * the runtime refuses it for load. Each wheel warns at most once every five seconds and logs details at DEBUG.
+ * ordering with the route's other tasks holds. All deadlines follow {@link GameTime}. On a clock change the
+ * wheel reschedules pending deadlines asynchronously. Moving back leaves the next deadline in place, so a
+ * registration does not repeat times it already handled. A periodic timer keeps a fixed rate. A late wheel
+ * tries one firing and skips to the first future period on the original schedule. A firing is also skipped
+ * if the previous one has not finished or the runtime
+ * refuses it for load. Each wheel warns at most once every five seconds and logs details at DEBUG.
  * The timer stops when the runtime shuts down.
  * A timer due once has no later firing, so it runs however full its route is, and is lost only to a runtime shut down.
  * A timer cancelled on its own route does not run afterwards, even when a firing already waits there. Each firing of a
@@ -56,12 +65,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class GameTimer implements AutoCloseable {
     public static final Duration DEFAULT_TICK = Duration.ofMillis(10);
     private static final int WHEEL_SIZE = 512;
-    /** A cron timer looks at GameTime at least this often, so a new clock or zone reschedules it within this long. */
-    private static final long CRON_WAKE_MILLIS = 1000;
     private static final System.Logger LOG = System.getLogger("cn.managame.runtime.timer");
     private static final long WARNING_INTERVAL = TimeUnit.SECONDS.toNanos(5);
     private final GameRuntime runtime;
     private final HashedWheelTimer wheel;
+    private final Set<Firing<?>> pending = ConcurrentHashMap.newKeySet();
+    private final Runnable unsubscribe;
+    private final AtomicBoolean refreshQueued = new AtomicBoolean();
+    private volatile boolean closed;
     /** Only the wheel thread reports skipped and refused firings. */
     private long lastWarning = System.nanoTime() - WARNING_INTERVAL;
 
@@ -73,6 +84,7 @@ public final class GameTimer implements AutoCloseable {
         if (tick.toMillis() < 1) throw new IllegalArgumentException("tick must be at least one millisecond");
         wheel = new HashedWheelTimer(Thread.ofPlatform().name("game-timer").daemon().factory(),
                 tick.toNanos(), TimeUnit.NANOSECONDS, WHEEL_SIZE, false, -1);
+        unsubscribe = GameTime.onChange(this::clockChanged);
     }
 
     /**
@@ -84,11 +96,30 @@ public final class GameTimer implements AutoCloseable {
         return after(GameContext.copyOf(Context.current()), delay, task);
     }
 
-    /** Runs once after {@code delay}. An unregistered domain throws IllegalArgumentException before scheduling. */
+    /** Runs once after {@code delay} in game time. An unregistered domain throws IllegalArgumentException. */
     public <C extends Context> Scheduled after(C context, Duration delay, GameTask<? super C> task) {
         runtime.checkDomain(context.domain());
         Firing<C> firing = new Firing<>(context, task, 0, null);
-        firing.arm(nanos(delay));
+        long nanos = nanos(delay);
+        if (nanos == 0) firing.arm(0);
+        else firing.start(GameTime.clock().instant().plusNanos(nanos));
+        return firing;
+    }
+
+    /** Runs once at the given game time in epoch milliseconds, on a plain copy of the calling task's context. */
+    public Scheduled at(long epochMillis, GameTask<? super GameContext> task) {
+        return at(GameContext.copyOf(Context.current()), epochMillis, task);
+    }
+
+    /**
+     * Runs once on the given route when {@link GameTime#currentTimeMillis()} reaches {@code epochMillis}.
+     * A deadline already reached is submitted on the next wheel tick. An unregistered domain throws
+     * IllegalArgumentException. As with {@code after}, load cannot refuse the firing.
+     */
+    public <C extends Context> Scheduled at(C context, long epochMillis, GameTask<? super C> task) {
+        runtime.checkDomain(context.domain());
+        Firing<C> firing = new Firing<>(context, task, 0, null);
+        firing.start(Instant.ofEpochMilli(epochMillis));
         return firing;
     }
 
@@ -97,14 +128,16 @@ public final class GameTimer implements AutoCloseable {
         return every(GameContext.copyOf(Context.current()), period, task);
     }
 
-    /** Runs first after one period and then every period. An unregistered domain throws IllegalArgumentException. */
+    /**
+     * Runs first after one period of game time and then at a fixed rate, skipping missed periods without a burst of catch-up
+     * firings. An unregistered domain throws IllegalArgumentException.
+     */
     public <C extends Context> Scheduled every(C context, Duration period, GameTask<? super C> task) {
         runtime.checkDomain(context.domain());
         long nanos = nanos(period);
         if (nanos <= 0) throw new IllegalArgumentException("period must be positive");
         Firing<C> firing = new Firing<>(context, task, nanos, null);
-        firing.nextDue = System.nanoTime() + nanos;
-        firing.arm(nanos);
+        firing.start(GameTime.clock().instant().plusNanos(nanos));
         return firing;
     }
 
@@ -117,17 +150,15 @@ public final class GameTimer implements AutoCloseable {
      * {@code L}, {@code W} and {@code #} are not supported. A malformed expression, one naming no day that exists, or an
      * unregistered domain throws IllegalArgumentException.
      * <p>
-     * A cron timer looks at GameTime at least once a second. It fires when its time has come and then finds the next
-     * one, after the later of now and the time just due; when GameTime's clock or zone has changed since, it finds its
-     * next time again on the new one, so {@code setClock}, {@code setZone} and {@code resetClock} reschedule it within a
-     * second. A local time daylight saving skips does not fire, one it repeats fires once, a firing late for a pause runs
-     * once, times while the process was down are not made up, and a firing whose last one has not finished, or that the
-     * runtime refuses, is skipped with the same warning limit as a periodic timer.
+     * Crossing one or more scheduled times in the same zone attempts one firing, then resumes after the new
+     * time. Moving back does not repeat a firing. Changing zone finds the next match in the new zone.
+     * A local time daylight saving skips does not fire, one it repeats fires once. Times while the process was
+     * down are not made up. Overlap and load follow the same rules as for a periodic timer.
      */
     public <C extends Context> Scheduled cron(C context, String expression, GameTask<? super C> task) {
         runtime.checkDomain(context.domain());
         Firing<C> firing = new Firing<>(context, task, 0, CronExpression.parse(expression));
-        firing.wakeCron();
+        firing.start(null);
         LOG.log(Level.DEBUG, () -> "Scheduled a task at '" + expression + "' in domain " + context.domain() + ", route key " + context.routeKey());
         return firing;
     }
@@ -145,7 +176,7 @@ public final class GameTimer implements AutoCloseable {
         List<Scheduled> scheduled = new ArrayList<>(jobs.size());
         for (CronJob job : jobs) {
             Firing<GameContext> firing = new Firing<>(job.context(), job.task(), 0, job.cron());
-            firing.wakeCron();
+            firing.start(null);
             scheduled.add(firing);
             LOG.log(Level.INFO, () -> "Scheduled " + job.name() + " at '" + job.cron() + "' in domain " + job.context().domain()
                     + ", route key " + job.context().routeKey());
@@ -165,7 +196,29 @@ public final class GameTimer implements AutoCloseable {
      * as it is made and never fires, so a task still finishing while the application shuts down sets its timers as ever.
      */
     @Override public void close() {
-        for (Timeout pending : wheel.stop()) ((Firing<?>) pending.task()).state.set(Firing.CANCELLED);
+        closed = true;
+        unsubscribe.run();
+        for (Timeout timeout : wheel.stop())
+            if (timeout.task() instanceof Firing<?> firing) firing.state.set(Firing.CANCELLED);
+        for (Firing<?> firing : pending) firing.state.set(Firing.CANCELLED);
+        pending.clear();
+    }
+
+    /** Clock setters only signal the wheel. Only its thread replaces timeouts or hands off due work. */
+    private void clockChanged() {
+        if (pending.isEmpty() || !refreshQueued.compareAndSet(false, true)) return;
+        try {
+            wheel.newTimeout(ignored -> {
+                refreshQueued.set(false);
+                Clock clock = GameTime.clock();
+                for (Firing<?> firing : pending) {
+                    if (closed || clock != GameTime.clock()) break;
+                    firing.reschedule(clock);
+                }
+            }, 0, TimeUnit.NANOSECONDS);
+        } catch (IllegalStateException closed) {
+            // A clock change raced with close.
+        }
     }
 
     /** A checked {@link Cron} method, ready to schedule. */
@@ -206,6 +259,11 @@ public final class GameTimer implements AutoCloseable {
         return duration.toNanos();
     }
 
+    /** Whole periods after the firing already attempted, including one due exactly now. */
+    static long missedPeriods(Instant due, Instant now, long period) {
+        return now.isAfter(due) ? due.until(now, ChronoUnit.NANOS) / period : 0;
+    }
+
     private void warn(Context context, String reason) {
         long now = System.nanoTime();
         if (now - lastWarning >= WARNING_INTERVAL) {
@@ -225,12 +283,9 @@ public final class GameTimer implements AutoCloseable {
         private final long periodNanos;
         /** Null unless a cron timer. */
         private final CronExpression cron;
-        /** When the next periodic firing is due on the monotonic clock; used by the wheel's thread only. */
-        long nextDue;
-        /** The GameTime clock a cron timer's next time was found on; null before its first wake-up. */
-        private Clock clock;
-        /** When the next cron firing is due on that clock, in epoch milliseconds. */
-        private long dueMillis;
+        /** Absolute game deadline. Only a zero-delay handoff goes straight onto the wheel without one. */
+        private Instant due;
+        private ZoneId zone;
         private volatile Timeout timeout;
         /** Whether the last firing was handed to the runtime and has not finished: set on the wheel's thread, cleared on the route. */
         private volatile boolean handed;
@@ -242,45 +297,85 @@ public final class GameTimer implements AutoCloseable {
             this.cron = cron;
         }
 
+        /** Publish before reading the clock so a concurrent change either sees this timer or is already visible. */
+        synchronized void start(Instant deadline) {
+            due = deadline;
+            pending.add(this);
+            if (closed) {
+                pending.remove(this);
+                state.set(CANCELLED);
+                return;
+            }
+            try {
+                Clock clock = GameTime.clock();
+                schedule(clock, clock.instant());
+            } catch (RuntimeException failure) {
+                pending.remove(this);
+                throw failure;
+            }
+        }
+
+        synchronized void reschedule(Clock clock) {
+            if (state.get() == ACTIVE && (timeout == null || timeout.cancel())) schedule(clock, clock.instant());
+        }
+
+        private void schedule(Clock clock, Instant now) {
+            if (cron != null && !clock.getZone().equals(zone)) {
+                zone = clock.getZone();
+                due = Instant.ofEpochMilli(cron.next(now.toEpochMilli(), zone));
+            }
+            if (!due.isAfter(now)) arm(0);
+            else if (GameTime.isFixed(clock)) timeout = null;
+            else if (due.getEpochSecond() - now.getEpochSecond() >= TimeUnit.NANOSECONDS.toSeconds(Long.MAX_VALUE))
+                arm(Long.MAX_VALUE);
+            else arm(now.until(due, ChronoUnit.NANOS));
+        }
+
         void arm(long delayNanos) {
             try {
                 timeout = wheel.newTimeout(this, delayNanos, TimeUnit.NANOSECONDS);
             } catch (IllegalStateException closed) { // the wheel takes none once stopped
-                state.set(CANCELLED);
+                cancel();
                 return;
             }
             // A cancel racing with re-arming may have missed the new timeout.
             if (state.get() == CANCELLED) timeout.cancel();
         }
 
-        /**
-         * A cron timer's wake-up: on a clock or zone it has not seen, finds its next time; else fires when that time has
-         * come and finds the one after. Then sleeps until that time, a second at most, to look at GameTime again.
-         */
-        void wakeCron() {
-            Clock now = GameTime.clock();
-            long nowMillis = now.millis();
-            if (now != clock) {
-                clock = now;
-                dueMillis = cron.next(nowMillis, now.getZone());
-            } else if (nowMillis >= dueMillis) {
-                fire();
-                if (state.get() != ACTIVE) return;
-                dueMillis = cron.next(Math.max(nowMillis, dueMillis), now.getZone());
-            }
-            arm(TimeUnit.MILLISECONDS.toNanos(Math.min(CRON_WAKE_MILLIS, dueMillis - nowMillis)));
-        }
-
         @Override public void run(Timeout expired) {
             if (state.get() != ACTIVE) return;
-            if (cron != null) {
-                wakeCron();
+            if (due == null) {
+                fire();
                 return;
             }
+            // Wait for initial registration if the first tick raced with newTimeout returning.
+            synchronized (this) {
+                if (expired != timeout) return;
+            }
+            Clock clock = GameTime.clock();
+            Instant now = clock.instant();
+            if (now.isBefore(due) || cron != null && !clock.getZone().equals(zone)) {
+                schedule(clock, now);
+                return;
+            }
+            if (once()) pending.remove(this);
             fire();
             if (once() || state.get() != ACTIVE) return;
-            nextDue += periodNanos; // a fixed rate: late firings do not shift later ones
-            arm(Math.max(0, nextDue - System.nanoTime()));
+            clock = GameTime.clock();
+            now = clock.instant();
+            if (cron != null) {
+                if (clock.getZone().equals(zone))
+                    due = Instant.ofEpochMilli(cron.next(Math.max(now.toEpochMilli(), due.toEpochMilli()), zone));
+                schedule(clock, now);
+                return;
+            }
+            long missed = missedPeriods(due, now, periodNanos);
+            due = due.plusNanos(missed * periodNanos).plusNanos(periodNanos);
+            schedule(clock, now);
+            if (missed != 0) {
+                runtime.timerSkipped(context.domain(), missed);
+                warn(context, "skipped because the wheel missed one or more periods");
+            }
         }
 
         private boolean once() { return periodNanos == 0 && cron == null; }
@@ -339,6 +434,7 @@ public final class GameTimer implements AutoCloseable {
 
         @Override public boolean cancel() {
             if (!state.compareAndSet(ACTIVE, CANCELLED)) return false;
+            if (due != null) pending.remove(this);
             Timeout current = timeout;
             if (current != null) current.cancel();
             return true;

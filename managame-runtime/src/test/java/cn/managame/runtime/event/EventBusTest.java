@@ -138,6 +138,14 @@ class EventBusTest {
         assertThrows(IllegalArgumentException.class, () -> EventBus.builder(runtime).register(List.of(new GuildRest())));
     }
 
+    @Test void exactClassPublicationRequiresTheBoxedEventType() throws Exception {
+        @Domain(PLAYER) class Primitive { @EventMethod void on(Context context, long id) {} }
+        @Domain(PLAYER) class Boxed { @EventMethod void on(Long id) { seen.add(id.toString()); } }
+        assertThrows(IllegalArgumentException.class, () -> EventBus.builder(runtime).register(List.of(new Primitive())));
+        EventBus.builder(runtime).register(List.of(new Boxed())).build().publish(7L);
+        assertEquals("7", seen.poll(5, TimeUnit.SECONDS));
+    }
+
     @Test void subscribersReceiveOnlyTheirExactClassAndTakeOnlyAGameContext() throws Exception {
         @Domain(PLAYER) class Everything { @EventMethod void on(Object event) { seen.add("object"); } }
         EventBus.builder(runtime).register(List.of(new Everything())).build().publish(new LevelUp(1, 0, 1));

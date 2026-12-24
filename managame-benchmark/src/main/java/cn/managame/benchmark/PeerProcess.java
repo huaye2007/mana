@@ -46,10 +46,16 @@ public final class PeerProcess implements AutoCloseable {
 
     /** Starts {@code main} in a new JVM with this JVM's settings, but no agents, and returns once it listens. */
     public static PeerProcess start(Class<?> main) throws IOException {
+        return start(main, List.of());
+    }
+
+    /** Supplies trial settings to the server without changing the fork's JVM arguments. */
+    public static PeerProcess start(Class<?> main, List<String> args) throws IOException {
         List<String> command = new ArrayList<>(List.of(Path.of(System.getProperty("java.home"), "bin", "java").toString()));
         for (String arg : ManagementFactory.getRuntimeMXBean().getInputArguments())
             if (!arg.startsWith("-agent") && !arg.startsWith("-javaagent") && !arg.startsWith("-Xrun")) command.add(arg);
         command.addAll(List.of("-cp", System.getProperty("java.class.path"), main.getName()));
+        command.addAll(args);
         PeerProcess peer = new PeerProcess(new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT).start());
         current = peer;
         return peer;

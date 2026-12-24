@@ -16,6 +16,9 @@ Reference game server application assembled with plain Spring (`spring-context`)
   ```
 - [ClientMain](src/main/java/cn/managame/example/client/ClientMain.java): sample TCP client that connects to the game server, logs in, and enters the world via RPC.
 
+The gateway and client both set Netty's `MESSAGE_SIZE_ESTIMATOR` to `GamePacketCodec.SIZES`. While a packet
+waits for encoding, its estimated size includes the 4-byte length, 12-byte header and serialized protobuf body.
+
 The world server maintains the online roster in memory on a single route. One fixed worker serves it with
 a limit of 4,096 waiting tasks. The game server uses virtual threads for `LOGIN` and `PLAYER` because a cache
 miss can block on a database read.

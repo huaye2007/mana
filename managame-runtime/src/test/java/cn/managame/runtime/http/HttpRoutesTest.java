@@ -151,6 +151,21 @@ class HttpRoutesTest {
         assertEquals(400, send("POST", "/room", "x").statusCode());
     }
 
+    @Test void aPathCanStillSelectAnEndpointWithAPrimitiveArgument() throws Exception {
+        @Domain(PLAYER) class Admin {
+            @HttpMethod("/double") String twice(int value) { return Integer.toString(value * 2); }
+        }
+        HttpCodec codec = new HttpCodec() {
+            @Override public Object decode(FullHttpRequest request, Type type) {
+                assertEquals(int.class, type);
+                return Integer.valueOf(HttpRequests.text(request));
+            }
+            @Override public FullHttpResponse encode(Object result) throws Exception { return HttpCodec.basic().encode(result); }
+        };
+        serve(HttpRoutes.builder(runtime).codec(codec).register(List.of(new Admin())).build());
+        assertEquals("14", send("POST", "/double", "7").body());
+    }
+
     @Test void aMissingBoxedKeyIsBadInputButABrokenGetterIsAServerError() throws Exception {
         record Target(String text) {
             Long roleId() {

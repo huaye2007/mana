@@ -10,7 +10,8 @@ public interface RouteKeyResolver {
     /**
      * The route key for {@code message} arriving from {@code source}: the context of the connection, the publishing
      * task or the calling node, and an empty one for an HTTP request. Runs on the receiving thread and must not block;
-     * an exception means the message cannot be routed.
+     * throw IllegalArgumentException for invalid input. Dispatcher and HTTP routes treat other runtime exceptions
+     * as execution errors. EventBus propagates routing failures to the publisher.
      */
     long routeKey(Context source, Object message);
 }

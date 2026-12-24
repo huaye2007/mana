@@ -17,6 +17,8 @@ import cn.managame.runtime.GameRuntime;
 import cn.managame.runtime.GameTask;
 import cn.managame.runtime.RequestContext;
 import cn.managame.runtime.executor.RouteExecutors;
+import cn.managame.runtime.time.GameTime;
+import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -94,6 +96,31 @@ class TimerGroupTest {
             }
         });
         assertTrue(done.await(5, TimeUnit.SECONDS));
+    }
+
+    @Test void aGroupedDeadlineCanReplaceADelayAndBeReplacedByAnotherDeadline() throws Exception {
+        Clock original = GameTime.clock();
+        try {
+            long due = GameTime.currentTimeMillis() + Duration.ofHours(1).toMillis();
+            BlockingQueue<String> fired = new LinkedBlockingQueue<>();
+            onRoute(context -> {
+                Scheduled old = timers.after("buff", Duration.ofMinutes(30), c -> fired.add("old"));
+                Scheduled next = timers.at("buff", due, c -> fired.add("replaced"));
+                timers.at(context, "buff", due, c -> {
+                    assertSame(context, c);
+                    assertEquals(0, timers.size());
+                    fired.add("current");
+                });
+                assertTrue(old.isDone());
+                assertFalse(next.cancel());
+                assertEquals(1, timers.size());
+            });
+            GameTime.advance(Duration.ofHours(2));
+            assertEquals("current", fired.poll(5, TimeUnit.SECONDS));
+            assertEquals(0, timers.size());
+        } finally {
+            GameTime.setClock(original);
+        }
     }
 
     @Test void aTimerRunsWithAPlainCopyOfTheContextOfTheTaskThatSetIt() throws Exception {

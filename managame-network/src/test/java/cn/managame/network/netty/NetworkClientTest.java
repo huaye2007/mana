@@ -63,6 +63,20 @@ class NetworkClientTest {
         }
     }
 
+    @Test void retryJitterRespectsBothBoundsEvenAtTheCap() {
+        assertEquals(100, NetworkClient.retryDelay(100, 100, 100));
+        for (long base : List.of(100L, 200L, 1000L)) {
+            Set<Long> delays = new HashSet<>();
+            for (int i = 0; i < 100; i++) {
+                long delay = NetworkClient.retryDelay(base, 100, 1000);
+                assertTrue(delay >= Math.max(100, base - base / 5));
+                assertTrue(delay <= Math.min(1000, base + base / 5));
+                delays.add(delay);
+            }
+            assertTrue(delays.size() > 1);
+        }
+    }
+
     @Test void aConnectionClosedAtOnceWaitsLongerEachTime() throws Exception {
         AtomicInteger accepted = new AtomicInteger();
         RecordingHandler refusing = new RecordingHandler() {   // as a server refusing a handshake does

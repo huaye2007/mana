@@ -222,15 +222,16 @@ public final class RpcNode implements AutoCloseable {
     /**
      * Forgets node {@code nodeId}, dialed or dialing in: fails its waiting calls with RPC_UNAVAILABLE, on this
      * thread, stops dialing it and closes its connections. A node that dials in again afterwards joins as a new
-     * peer. False when there was no such peer. Blocks until the connections are closed, so it must not run on the
+     * peer. False when absent or already being removed. The id stays reserved until the connections close
+     * and the last disconnect callback returns. This blocks, so it must not run on the
      * node's EventLoops, where its handler and answered callbacks run (IllegalStateException).
      */
     public boolean removePeer(int nodeId) {
         checkNotOnEventLoop();
         RpcPeer peer;
-        synchronized (lifecycle) { peer = peers.remove(nodeId); } // after a createPeer in progress has its dialers
-        if (peer == null) return false;
-        peer.remove();
+        synchronized (lifecycle) { peer = peers.get(nodeId); } // after a createPeer in progress has its dialers
+        if (peer == null || !peer.remove()) return false;
+        peers.remove(nodeId, peer);
         LOG.log(Level.INFO, () -> "Removed node " + nodeId);
         return true;
     }
@@ -415,8 +416,7 @@ public final class RpcNode implements AutoCloseable {
 
         /**
          * How long a dialed connection waits before dialing again: from {@code min}, doubling up to {@code max}, and
-         * from {@code min} again once a connection has stayed up for {@code max}, so a node refused in its handshake
-         * dials ever less often.
+         * from {@code min} again once a connection has stayed up for {@code max}, with up to 20% jitter within these bounds.
          */
         public Builder redialDelay(Duration min, Duration max) {
             if (min.toMillis() < 1 || max.compareTo(min) < 0)

@@ -134,13 +134,17 @@ body 是 Netty 的 `ByteBuf`，一路都不拷贝。三种记录遵循 Netty 的
 
 成员关系由业务根据自己的配置或服务发现来驱动。
 
-- **`node.createPeer(id, address[, connections])`** 用一条或多条连接主动连接一个节点，并立即返回它的对端对象。每条连接失败或断开后都会重连，默认间隔从 100 毫秒开始翻倍，最长 10 秒（可用 `redialDelay` 设置）；连接稳定存活 10 秒后才从 100 毫秒重新开始，所以握手被拒的节点重连得越来越慢。
+- **`node.createPeer(id, address[, connections])`** 用一条或多条连接主动连接一个节点，并立即返回它的对端对象。每条连接失败或断开后都会重连，默认基础间隔从 100 毫秒开始翻倍，最长 10 秒（可用 `redialDelay` 设置）；连接稳定存活 10 秒后才从 100 毫秒重新开始，所以握手被拒的节点重连得越来越慢。实际延迟在基础间隔上下浮动最多 20%，始终位于上下限内。上下限相同时间隔固定。
 - **主动连进来的节点**按握手里的 id 加入。它的连接全部断开后，对端对象仍然保留；该节点再次连进来时，会重新挂到同一个 `RpcPeer` 实例上。
 - **`node.removePeer(id)`** 移除一个对端，不论连接由哪一方发起：等待中的调用以 `RPC_UNAVAILABLE` 失败，停止重连，关闭它的连接。该节点之后再连进来，会作为新的对端加入。连进来的对端在被移除前一直保留，所以节点会以新 id 上下线的集群，要在服务发现看到节点离开时移除它。
   节点为每个对端 id 保留请求编号序列直到本节点关闭。重建同一对端时沿用该序列，避免在途的旧应答被当作新调用的结果。
+  移除期间保留对端 id，直到最后一条连接关闭且 `onDisconnected` 返回。并发重复移除返回 false。成功移除返回后才能复用该 id。
 - **`node.peer(id)`** 返回该 id 的对端，没有则返回 null；**`node.peers()`** 返回所有对端的快照。
 
 ### 连接和断开
+
+分发每一帧前会检查当前会话和连接槽。连接被替换或对端被移除后，即使旧 socket 还没关闭，等待分发的旧帧也会被丢弃。
+对已失效会话的应答会被释放并返回 `INACTIVE`。已分发的业务可能与重启同时进行，异步工作需要的身份信息应在回调中取出。
 
 每个节点都能知道对端的连接和断开，不论连接由哪一方发起：通知交给接收对端消息的那个 `RpcHandler`。它另有两个方法，不实现就什么都不做，所以只收消息的处理器仍然可以写成 lambda：
 
@@ -239,7 +243,7 @@ RpcNode.builder()
 
 ## 背压与上限
 
-- 一条连接排队的数据超过高水位后，会被视为繁忙。水位默认取 `DEFAULT_WRITE_BUFFER_WATER_MARK`（低 1 MiB，高 4 MiB），除非 bootstrap 设置了 Netty 的 `WRITE_BUFFER_WATER_MARK`。繁忙的连接会立即拒绝新调用（`RPC_OVERLOADED`）和通知（`NOT_WRITABLE`），这样慢对端不会撑爆本节点的内存；但通过 `reply` 写出的应答照样接收。从其他线程发出的消息在等待连接的 EventLoop 时，按实际大小计入水位：除非 bootstrap 自己设置了 Netty 的 `MESSAGE_SIZE_ESTIMATOR`，节点会设置一个认识调用、通知和应答的估算器。
+- 一条连接排队的数据超过高水位后，会被视为繁忙。水位默认取 `DEFAULT_WRITE_BUFFER_WATER_MARK`（低 1 MiB，高 4 MiB），除非 bootstrap 设置了 Netty 的 `WRITE_BUFFER_WATER_MARK`。繁忙的连接会立即拒绝新调用（`RPC_OVERLOADED`）和通知（`NOT_WRITABLE`）。通过 `reply` 写出的应答仍会被接收，因此写队列可能超过高水位。从其他线程发出的消息在等待连接的 EventLoop 时，按实际大小计入水位：除非 bootstrap 自己设置了 Netty 的 `MESSAGE_SIZE_ESTIMATOR`，节点会设置一个认识调用、通知和应答的估算器。
 - **被调用方靠暂停读取来反压。** 处理器总是立即返回，socket 一直被读空，所以对端发得比本节点业务处理得快时，光靠 TCP 不会让它慢下来。业务队列快满时，在消息到达的那条连接上关掉 Netty 自带的开关，处理完积压后再打开：
 
   ```java
@@ -247,9 +251,24 @@ RpcNode.builder()
   ```
 
   对端的这条连接随之写满、变为繁忙：它的通知返回 `NOT_WRITABLE`，调用以 `RPC_OVERLOADED` 失败。只能短暂停顿：任何一方连续三个心跳间隔读不到数据，就会关闭连接。
+  暂停读取还会延迟该连接上的应答和心跳。
 - 每个对端同时等待应答的调用最多 `maxPendingCalls` 个（默认 4096），超出的调用以 `RPC_OVERLOADED` 失败，直到有调用结束。等待表预留空槽以减少高负载时的冲突。每个对端默认有 8192 个引用，按每个引用 4 字节计算约 32 KiB。
 - 握手帧需要 24 字节加上编码后的节点元数据。若超过本节点的帧长上限，启动时就会报错。
 - 每个节点只发送和接收不超过自己 `maxFrameLength` 的帧，集群里各节点用同一个值：收到更长的帧就关闭连接。调用或通知超过上限时，先释放消息，再抛 `IllegalArgumentException`；应答超过上限时，改为发出 `RPC_PROTOCOL_ERROR`。
+
+### 大应答的调用端限流
+
+如果被调用端的 `managame.rpc.peer.write_queue_bytes` 持续偏高，且 `managame.rpc.replies.busy` 不断增长，
+可以在调用端限制等待应答的调用数。下面的配置对每个对端分别限制为 32 个，超出的调用通过原回调收到 `RPC_OVERLOADED`。
+
+```java
+RpcNode node = RpcNode.builder().nodeId(2).maxPendingCalls(32).start();
+RpcPeer peer = node.createPeer(1, address);
+```
+
+上限由所有命令共用。如果只想限制应答大的请求，应用可以在编码前用 `Semaphore.tryAcquire()` 申请许可，
+见 [`limitOnlyCallsWithLargeReplies`](src/test/java/cn/managame/rpc/RpcNodeTest.java)。
+超时无法撤回远端工作，重试也要限量。两种并发限制都无法保证写队列的字节数上限。
 
 ## 握手与心跳
 
@@ -291,6 +310,8 @@ RpcNode.builder()
 | `managame.rpc.requests.received`、`managame.rpc.notifies.received` | counter | 它发给本节点的请求和通知数 |
 | `managame.rpc.handler.failed` | counter | 本节点的处理器处理它发来的消息、或得知它连接和断开时抛异常的次数 |
 | `managame.rpc.replies.lost` | counter | 它的这个实例没有连接可以写出的应答数 |
+| `managame.rpc.replies.busy` | counter | 提交前连接已不可写、仍被接收的应答数 |
+| `managame.rpc.replies.unmatched` | counter | 找不到等待调用的应答数，包括迟到和重复的应答 |
 
 节点自身的指标，除注明的以外没有标签：
 

@@ -7,7 +7,7 @@ import java.net.SocketAddress;
 public interface Connection {
     boolean isActive();
     boolean isWritable();
-    /** Writes and flushes the message. */
+    /** Writes and flushes the message. On refusal the caller still owns it and must release it if unused. */
     WriteStatus write(Object message);
     /** Nonblocking and idempotent; disconnection is reported after channel inactivity. */
     void close();

@@ -7,7 +7,8 @@ import java.lang.annotation.Target;
 
 /**
  * Marks a method a Dispatcher calls for messages of its parameter's exact class: {@code (Message)}, or
- * {@code (HandleContext, Message)} when it reads a field of the context or answers later. It returns its
+ * {@code (HandleContext, Message)} when it reads a field of the context or answers later.
+ * The message must be a reference type, such as Integer for a boxed int. The handler returns its
  * {@link cn.managame.runtime.dispatch.HandleResult}, the one shape of every answer:
  *
  * <pre>{@code

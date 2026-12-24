@@ -5,6 +5,8 @@ import com.google.protobuf.Message;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.DefaultMessageSizeEstimator;
+import io.netty.channel.MessageSizeEstimator;
 import io.netty.handler.codec.MessageToMessageCodec;
 import java.io.IOException;
 import java.util.List;
@@ -26,6 +28,13 @@ public final class GamePacketCodec extends MessageToMessageCodec<ByteBuf, GamePa
     public static final int HEADER_LENGTH = 12;
     /** 一帧的最大长度，给 lengthFieldFraming 用；超过时报 TooLongFrameException。 */
     public static final int MAX_FRAME_LENGTH = 1 << 20;
+    /** 跨线程写入时就把长度头、包头和 protobuf 消息体计入写水位。编码后的 ByteBuf 仍由 Netty 估算。 */
+    public static final MessageSizeEstimator SIZES = () -> {
+        MessageSizeEstimator.Handle fallback = DefaultMessageSizeEstimator.DEFAULT.newHandle();
+        return msg -> msg instanceof GamePacket packet
+                ? Integer.BYTES + HEADER_LENGTH + (packet.getBody() instanceof Message body ? body.getSerializedSize() : 0)
+                : fallback.size(msg);
+    };
     private final Protocols protocols;
 
     public GamePacketCodec(Protocols protocols) { this.protocols = Objects.requireNonNull(protocols, "protocols"); }

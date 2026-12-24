@@ -10,6 +10,8 @@ import cn.managame.network.netty.ConnectionInitializer;
 import cn.managame.network.netty.NetworkClient;
 import cn.managame.network.netty.NetworkHandlers;
 import com.google.protobuf.Message;
+import io.netty.bootstrap.Bootstrap;
+import io.netty.channel.ChannelOption;
 import java.io.IOException;
 import java.lang.System.Logger.Level;
 import java.net.SocketAddress;
@@ -44,11 +46,13 @@ public final class GameClient implements AutoCloseable {
     private GameClient(SocketAddress server, Protocols protocols, Consumer<GamePacket> onPush) {
         this.protocols = protocols;
         this.onPush = onPush;
-        this.network = NetworkClient.connect(server, ConnectionInitializer.tcp()
+        ConnectionInitializer pipeline = ConnectionInitializer.tcp()
                 .addLast(NetworkHandlers.lengthFieldFraming(GamePacketCodec.MAX_FRAME_LENGTH))
                 .addLast("game-codec", new GamePacketCodec(protocols))
                 .handler(new Handler())
-                .build());
+                .build();
+        this.network = NetworkClient.connect(new Bootstrap().handler(pipeline)
+                .option(ChannelOption.MESSAGE_SIZE_ESTIMATOR, GamePacketCodec.SIZES), server);
     }
 
     /** 连上 server 后返回；timeout 内连不上时关闭客户端，抛 IllegalStateException。 */

@@ -13,8 +13,12 @@ import java.util.Objects;
  */
 public class NettyConnection implements Connection {
     private final Channel channel;
+    private final ListenerMetrics metrics;
 
-    public NettyConnection(Channel channel) { this.channel = Objects.requireNonNull(channel, "channel"); }
+    public NettyConnection(Channel channel) {
+        this.channel = Objects.requireNonNull(channel, "channel");
+        metrics = Objects.requireNonNullElse(channel.pipeline().get(ListenerMetrics.class), ListenerMetrics.NONE);
+    }
 
     public final Channel channel() { return channel; }
 
@@ -22,8 +26,14 @@ public class NettyConnection implements Connection {
     @Override public boolean isWritable() { return channel.isWritable(); }
     @Override public WriteStatus write(Object message) {
         Objects.requireNonNull(message, "message");
-        if (!channel.isActive()) return WriteStatus.INACTIVE;
-        if (!channel.isWritable()) return WriteStatus.NOT_WRITABLE;
+        if (!channel.isActive()) {
+            metrics.inactiveWrites.increment();
+            return WriteStatus.INACTIVE;
+        }
+        if (!channel.isWritable()) {
+            metrics.busyWrites.increment();
+            return WriteStatus.NOT_WRITABLE;
+        }
         // The void promise reports write failures through exceptionCaught, without a listener per write.
         channel.writeAndFlush(message, channel.voidPromise());
         return WriteStatus.ACCEPTED;

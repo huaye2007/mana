@@ -22,7 +22,8 @@ public interface HttpExchange {
     String path();
 
     /**
-     * Sends the final response and takes ownership of it; Content-Length is set from the content when absent.
+     * Sends the final response and takes ownership of it. Transfer-Encoding removes Content-Length.
+     * Otherwise a missing Content-Length is set from the content except for 204 and 304.
      * Returns false, releasing the response, when the request was already answered. A 1xx status is rejected
      * with IllegalArgumentException.
      */
