@@ -374,6 +374,22 @@ class DispatcherTest {
     static class NoDomain { @HandleMethod void buy(Buy buy) {} }
     @Domain(PLAYER) static class TooMany { @HandleMethod void buy(HandleContext context, Buy buy, int extra) {} }
 
+    @Test void aFailedBatchLeavesEarlierHandlersAndCanBeRetried() throws Exception {
+        Dispatcher.Builder builder = Dispatcher.builder(runtime).register(List.of(new Guild()));
+        Shop shop = new Shop();
+        assertThrows(IllegalArgumentException.class, () -> builder.register(List.of(shop, new NoDomain())));
+        dispatch(builder.build(), new Buy(1));
+        assertEquals("fail:" + HANDLER_NOT_FOUND, answer());
+
+        assertThrows(IllegalArgumentException.class, () -> builder.register(List.of(shop, new Duplicate())));
+        assertThrows(IllegalArgumentException.class, () -> builder.register(List.of(shop, new Guild())));
+        Dispatcher dispatcher = builder.register(List.of(shop)).build();
+        dispatch(dispatcher, new Donate(7));
+        assertEquals("ok:donated to 7 by 1001", answer());
+        dispatch(dispatcher, new Buy(1));
+        assertEquals("ok:bought 1 by 1001 on 1:1001", answer());
+    }
+
     @Test void registrationRejectsWhatCannotWork() {
         assertThrows(IllegalArgumentException.class, () -> Dispatcher.builder(runtime).register(List.of(new Shop(), new Duplicate())));
         assertThrows(IllegalArgumentException.class, () -> Dispatcher.builder(runtime).register(List.of(new Returning())),

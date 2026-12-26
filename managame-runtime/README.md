@@ -217,8 +217,10 @@ supply an explicit context to `runtime.execute`. Annotated entries use `Annotate
 
 ## Handlers: annotated, registered in batches
 
-Handlers are methods marked with annotations and registered at startup by passing the objects that declare them;
-registrations do not change afterwards.
+At startup, pass the objects that declare annotated methods to `register`. The builders for `Dispatcher`,
+`EventBus` and `HttpRoutes` add each batch only after the entire batch passes validation. If a call fails,
+earlier batches stay in place. Correct the failed batch and retry just that batch on the same builder.
+The registrations in each built instance are fixed.
 
 | Annotation | Called for | Entry |
 | --- | --- | --- |

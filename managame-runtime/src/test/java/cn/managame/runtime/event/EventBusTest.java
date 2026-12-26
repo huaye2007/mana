@@ -68,6 +68,22 @@ class EventBusTest {
         assertTrue(received.contains("guild 7 by 2002 t1"), received.toString());
     }
 
+    @Test void retryingAFailedBatchDeliversOnceInRegistrationOrder() {
+        @Domain(value = PLAYER, routeKey = 1)
+        class First { @EventMethod void on(Unheard event) { seen.add("first"); } }
+        @Domain(value = PLAYER, routeKey = 1)
+        class Second { @EventMethod void on(Unheard event) { seen.add("second"); } }
+        @Domain(PLAYER)
+        class Invalid { @EventMethod void on(HandleContext context, Unheard event) {} }
+
+        EventBus.Builder builder = EventBus.builder(runtime).register(List.of(new First()));
+        Second second = new Second();
+        assertThrows(IllegalArgumentException.class, () -> builder.register(List.of(second, new Invalid())));
+        builder.register(List.of(second)).build().publish(new Unheard());
+        runtime.close();
+        assertEquals(List.of("first", "second"), List.copyOf(seen));
+    }
+
     @Test void subscribersRunAfterThePublishingTaskInPublishOrder() throws Exception {
         List<String> order = new CopyOnWriteArrayList<>();
         CountDownLatch done = new CountDownLatch(3);

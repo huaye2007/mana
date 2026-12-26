@@ -152,8 +152,10 @@ public final class HttpRoutes implements HttpHandler {
          * starting with a slash, a context other than HttpRequestContext or its supertypes, an unregistered domain,
          * or an invalid route key throws IllegalArgumentException. HTTP has no source business id, so each endpoint
          * needs a routeKey member on its argument or a fixed key on its Domain.
+         * If registration fails, this call leaves earlier registrations unchanged and adds no endpoints.
          */
         public Builder register(Collection<?> targets) {
+            Map<String, Map<String, Endpoint>> batch = new HashMap<>();
             for (Object target : targets) {
                 for (AnnotatedMethod method : AnnotatedMethod.scan(runtime, target, HttpMethod.class, HttpMethod::routeKey)) {
                     method.requireContext(HttpRequestContext.class);
@@ -163,11 +165,14 @@ public final class HttpRoutes implements HttpHandler {
                     if (!path.startsWith("/")) throw new IllegalArgumentException(method + ": path must start with /");
                     Type[] parameters = method.method().getGenericParameterTypes();
                     Endpoint endpoint = new Endpoint(method, parameters[parameters.length - 1]);
-                    Endpoint existing = endpoints.computeIfAbsent(path, p -> new LinkedHashMap<>()).putIfAbsent(verb, endpoint);
+                    Map<String, Endpoint> methods = batch.computeIfAbsent(path,
+                            p -> new LinkedHashMap<>(endpoints.getOrDefault(p, Map.of())));
+                    Endpoint existing = methods.putIfAbsent(verb, endpoint);
                     if (existing != null)
                         throw new IllegalArgumentException(verb + " " + path + " is handled by both " + existing.method() + " and " + method);
                 }
             }
+            endpoints.putAll(batch);
             return this;
         }
 

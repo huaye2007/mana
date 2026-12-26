@@ -156,6 +156,26 @@ class HttpRoutesTest {
         assertEquals(400, send("POST", "/mail?roleId=abc", "x").statusCode(), "not a number");
     }
 
+    @Test void aFailedBatchAddsNeitherNewPathsNorMethodsToExistingPaths() throws Exception {
+        @Domain(value = WORLD, routeKey = 1) class Update {
+            @HttpMethod("/extra") String extra(String body) { return body; }
+            @HttpMethod("/status") String update(String body) { return body; }
+        }
+        @Domain(value = WORLD, routeKey = 1) class Invalid {
+            @HttpMethod("missing-slash") String invalid(String body) { return body; }
+        }
+        HttpRoutes.Builder builder = HttpRoutes.builder(runtime).register(List.of(new WorldAdmin()));
+        Update update = new Update();
+        assertThrows(IllegalArgumentException.class, () -> builder.register(List.of(update, new Invalid())));
+        assertThrows(IllegalArgumentException.class, () -> builder.register(List.of(update, update)));
+        assertThrows(IllegalArgumentException.class, () -> builder.register(List.of(update, new WorldAdmin())));
+        serve(builder.register(List.of(update)).build());
+        assertEquals("up for gm", send("GET", "/status?who=gm", null).body());
+        assertEquals("ready", send("POST", "/status", "ready").body());
+        assertEquals("new", send("POST", "/extra", "new").body());
+        assertEquals("GET, POST", send("PUT", "/status", "x").headers().firstValue("allow").orElseThrow());
+    }
+
     @Test void aPathsMethodsAndAllowHeaderAreFixedAtBuild() throws Exception {
         @Domain(value = WORLD, routeKey = 1) class Post { @HttpMethod("/status") String update(String body) { return body; } }
         @Domain(value = WORLD, routeKey = 1) class Put { @HttpMethod(value = "/status", method = "PUT") String update(String body) { return body; } }

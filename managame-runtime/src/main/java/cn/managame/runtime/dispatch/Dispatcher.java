@@ -170,8 +170,10 @@ public final class Dispatcher {
          * Registers every {@link HandleMethod} of each object. A message must have a concrete class or array type.
          * An invalid or duplicate message type, return type other than HandleResult or void, incompatible context,
          * unregistered domain or missing routeKey member throws IllegalArgumentException.
+         * If registration fails, this call leaves earlier registrations unchanged and adds no handlers.
          */
         public Builder register(Collection<?> targets) {
+            Map<Class<?>, AnnotatedMethod> batch = new HashMap<>();
             for (Object target : targets) {
                 for (AnnotatedMethod handler : AnnotatedMethod.scan(runtime, target, HandleMethod.class, HandleMethod::routeKey)) {
                     handler.requireExactMessageType();
@@ -179,11 +181,13 @@ public final class Dispatcher {
                     if (returned != HandleResult.class && returned != void.class)
                         throw new IllegalArgumentException(handler + " must return HandleResult, or void to answer through its HandleContext");
                     handler.requireContext(HandleContext.class);
-                    AnnotatedMethod existing = handlers.putIfAbsent(handler.messageType(), handler);
+                    AnnotatedMethod existing = handlers.get(handler.messageType());
+                    if (existing == null) existing = batch.putIfAbsent(handler.messageType(), handler);
                     if (existing != null)
                         throw new IllegalArgumentException(handler.messageType().getName() + " is handled by both " + existing + " and " + handler);
                 }
             }
+            handlers.putAll(batch);
             return this;
         }
 
