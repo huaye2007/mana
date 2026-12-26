@@ -7,10 +7,13 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.netty.buffer.Unpooled;
+import io.netty.util.HashedWheelTimer;
+import io.netty.util.Timeout;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 
@@ -73,6 +76,32 @@ class PendingCallsTest {
         }
         assertTrue(last < 4096 * 5, "too many slot probes: " + last);
         assertEquals(4095, calls.size());
+    }
+
+    @Test void aCallDrainedBeforeTimeoutRegistrationCancelsItsLateTimeout() {
+        PendingCalls calls = new PendingCalls(1, new AtomicInteger(), code -> {});
+        AtomicInteger callbacks = new AtomicInteger();
+        Call call = call(calls, (request, response) -> callbacks.incrementAndGet());
+        HashedWheelTimer timer = new HashedWheelTimer();
+        try {
+            assertTrue(calls.add(call));
+            calls.failAll(77);
+            Timeout timeout = timer.newTimeout(call, 1, TimeUnit.HOURS);
+            call.setTimeout(timeout);
+            assertTrue(timeout.isCancelled());
+            assertEquals(1, callbacks.get());
+            assertEquals(0, calls.size());
+
+            Call next = call(calls);
+            assertTrue(calls.add(next));
+            Timeout active = timer.newTimeout(next, 1, TimeUnit.HOURS);
+            next.setTimeout(active);
+            assertFalse(active.isCancelled());
+            calls.failAll(77);
+            assertTrue(active.isCancelled());
+        } finally {
+            timer.stop();
+        }
     }
 
     @Test void failAllEndsEveryCallWithTheCode() {

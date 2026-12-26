@@ -27,7 +27,9 @@ import java.net.InetSocketAddress;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
@@ -89,8 +91,8 @@ public final class RpcNode implements AutoCloseable {
     private final Metrics metrics;
     private final NodeMetrics meters;
     private final ConcurrentHashMap<Integer, RpcPeer> peers = new ConcurrentHashMap<>();
-    /** Only the request sequence survives removal, so a late reply cannot name a new peer's first call. */
-    private final ConcurrentHashMap<Integer, AtomicInteger> requestIds = new ConcurrentHashMap<>();
+    /** Guarded by lifecycle. Only the sequence survives removal, so a late reply cannot name a new call. */
+    private final Map<Integer, AtomicInteger> requestIds = new HashMap<>();
     /** Every connection, dialed or accepted, to close them all on close whoever owns their EventLoops. */
     private final ChannelGroup channels = new DefaultChannelGroup("rpc", GlobalEventExecutor.INSTANCE);
     private final HashedWheelTimer timer;
@@ -211,20 +213,29 @@ public final class RpcNode implements AutoCloseable {
             RpcPeer existing = peers.get(nodeId);
             if (existing != null)
                 throw new IllegalStateException("Node " + nodeId + " is a peer already, " + (existing.isOutbound() ? "dialed by this node" : "dialing in"));
-            boolean hasSequence = requestIds.containsKey(nodeId);
-            RpcPeer peer = new RpcPeer(this, nodeId, true, connections);
+            RpcPeer peer = addPeer(nodeId, address, connections);
+            LOG.log(Level.INFO, () -> "Dialing node " + nodeId + " at " + address + " over " + connections + (connections == 1 ? " connection" : " connections"));
+            return peer;
+        }
+    }
+
+    /** Under lifecycle. Publish the sequence and the peer only after every dial has been scheduled. */
+    private RpcPeer addPeer(int nodeId, InetSocketAddress address, int connections) {
+        AtomicInteger sequence = requestIds.get(nodeId);
+        if (sequence == null) sequence = new AtomicInteger();
+        RpcPeer peer = new RpcPeer(this, nodeId, connections, sequence);
+        if (address != null) {
             try {
                 Bootstrap bootstrap = dialing.clone().attr(RpcConnectionHandler.DIALED, peer);
                 peer.dial(ClientBatch.connect(bootstrap, address, redialMin, redialMax, RpcConnectionHandler.SLOT, connections));
             } catch (RuntimeException | Error failure) {
                 peer.meters().close();
-                if (!hasSequence) requestIds.remove(nodeId);
                 throw failure;
             }
-            peers.put(nodeId, peer);
-            LOG.log(Level.INFO, () -> "Dialing node " + nodeId + " at " + address + " over " + connections + (connections == 1 ? " connection" : " connections"));
-            return peer;
         }
+        requestIds.put(nodeId, sequence);
+        peers.put(nodeId, peer);
+        return peer;
     }
 
     /**
@@ -302,8 +313,6 @@ public final class RpcNode implements AutoCloseable {
 
     int maxPendingCalls() { return maxPendingCalls; }
 
-    AtomicInteger requestIds(int peerId) { return requestIds.computeIfAbsent(peerId, _ -> new AtomicInteger()); }
-
     Metrics metrics() { return metrics; }
 
     NodeMetrics meters() { return meters; }
@@ -326,7 +335,8 @@ public final class RpcNode implements AutoCloseable {
         if (known != null) return known;
         synchronized (lifecycle) {
             if (closed) return null;
-            return peers.computeIfAbsent(nodeId, id -> new RpcPeer(this, id, false, 0));
+            known = peers.get(nodeId);
+            return known != null ? known : addPeer(nodeId, null, 0);
         }
     }
 
@@ -499,7 +509,10 @@ public final class RpcNode implements AutoCloseable {
             return this;
         }
 
-        /** Listens, when asked to, and returns the running node. A bind failure throws NetworkException. */
+        /**
+         * Listens, when asked to, and returns the running node. A bind failure throws NetworkException.
+         * Starting a listener on its own listener or worker EventLoop throws IllegalStateException before binding.
+         */
         public RpcNode start() {
             if (nodeId == null) throw new IllegalStateException("nodeId is required");
             if (!RpcCodec.handshakeFits(metadata, maxFrameLength))

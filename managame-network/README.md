@@ -347,8 +347,10 @@ client.close();         // stops reconnecting and closes the connection
 - With server-owned EventLoops, `close()` closes the remaining connections and waits for their `onInActive`
   callbacks, even if shutdown begins while a worker is running a task. With application-owned EventLoops,
   `server.close()` closes only the listener. The application closes its connections and EventLoops.
-- A `NetworkServer` is bound when `start` returns; there is no "not started" state. A bind failure throws
-  `NetworkException` (and shuts down threads the framework created).
+- A `NetworkServer` is bound when `start` returns. A bind failure throws `NetworkException`. If startup fails,
+  the server closes the listener and shuts down only the EventLoops it created.
+- `start` blocks. Calling it from an EventLoop in the supplied listener or worker group throws
+  `IllegalStateException` before creating a listener or queuing a bind.
 - On the listener's EventLoop or any worker, including ones supplied by the application, `close()` throws
   `IllegalStateException` before changing the server's state.
 

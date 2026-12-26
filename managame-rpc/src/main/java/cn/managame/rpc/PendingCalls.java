@@ -48,6 +48,8 @@ final class PendingCalls {
         return true;
     }
 
+    boolean contains(Call call) { return slots.get(slot(call.id)) == call; }
+
     /** Takes out the call waiting under {@code id}; null when none does, as it ended or the id is unknown. */
     Call remove(int id) {
         int slot = slot(id);

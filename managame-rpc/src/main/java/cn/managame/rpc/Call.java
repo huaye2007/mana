@@ -24,8 +24,7 @@ final class Call implements ReferenceCounted, TimerTask {
     final long deadline;
     /** Assigned by {@link PendingCalls#add}, before the call joins them, which publishes it. */
     int id;
-    /** Set once the call waits in its table, and cancelled when it ends otherwise. */
-    Timeout timeout;
+    private volatile Timeout timeout;
 
     Call(PendingCalls calls, RpcRequest request, RpcCallback callback, long start, long deadline) {
         this.calls = calls;
@@ -33,6 +32,12 @@ final class Call implements ReferenceCounted, TimerTask {
         this.callback = callback;
         this.start = start;
         this.deadline = deadline != 0 ? deadline : 1;
+    }
+
+    /** A disconnect may already have taken the call out and completed it before the timer returned. */
+    void setTimeout(Timeout timeout) {
+        this.timeout = timeout;
+        if (!calls.contains(this)) timeout.cancel();
     }
 
     /** The time wheel: no answer in time. */

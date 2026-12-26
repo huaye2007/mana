@@ -74,6 +74,7 @@ public final class NetworkServer implements AutoCloseable {
      * <li>no TCP_NODELAY child option: true.</li>
      * </ul>
      * Port 0 binds an ephemeral port; see {@link #port}. A bind failure throws NetworkException.
+     * This blocks. Calling from a supplied listener or worker EventLoop throws IllegalStateException before binding.
      */
     public static NetworkServer start(ServerBootstrap bootstrap, SocketAddress address) {
         ServerBootstrapConfig config = bootstrap.config();
@@ -83,25 +84,37 @@ public final class NetworkServer implements AutoCloseable {
             owned = List.of(NetworkTransports.newEventLoopGroup(1, "network-boss"),
                     NetworkTransports.newEventLoopGroup(0, "network-worker"));
             completed.group(owned.get(0), owned.get(1));
+        } else {
+            checkNotOnEventLoop(config.group());
+            if (config.childGroup() != config.group()) checkNotOnEventLoop(config.childGroup());
         }
+        ChannelFuture bind = null;
         try {
             if (config.channelFactory() == null)
                 completed.channelFactory(NetworkTransports.serverChannelFactory(completed.config().group()));
             if (!config.childOptions().containsKey(ChannelOption.TCP_NODELAY))
                 completed.childOption(ChannelOption.TCP_NODELAY, true);
-            NetworkServer server = new NetworkServer(bind(completed, address), completed.config().childGroup(), owned);
+            bind = completed.bind(address);
+            bind.awaitUninterruptibly();
+            if (!bind.isSuccess()) throw new NetworkException("Bind failed: " + address, bind.cause());
+            NetworkServer server = new NetworkServer(bind.channel(), completed.config().childGroup(), owned);
             LOG.log(Level.INFO, () -> "Listening on " + server.localAddress() + " (" + config.childHandler() + ")");
             return server;
         } catch (Throwable cause) {
-            owned.forEach(NetworkServer::shutdown);
+            try {
+                if (bind != null && bind.channel().isOpen()) bind.channel().close().awaitUninterruptibly();
+            } catch (RuntimeException cleanup) {
+                cause.addSuppressed(cleanup);
+            } finally {
+                owned.forEach(NetworkServer::shutdown);
+            }
             throw cause;
         }
     }
 
-    private static Channel bind(ServerBootstrap bootstrap, SocketAddress address) {
-        ChannelFuture bind = bootstrap.bind(address).awaitUninterruptibly();
-        if (!bind.isSuccess()) throw new NetworkException("Bind failed: " + address, bind.cause());
-        return bind.channel();
+    private static void checkNotOnEventLoop(EventLoopGroup group) {
+        for (EventExecutor loop : group)
+            if (loop.inEventLoop()) throw new IllegalStateException("Cannot start or close a server on its own EventLoop");
     }
 
     public boolean isActive() { return listener.isActive(); }
@@ -119,9 +132,8 @@ public final class NetworkServer implements AutoCloseable {
      * application-supplied EventLoops, before changing the server's state.
      */
     @Override public void close() {
-        if (listener.eventLoop().inEventLoop()) throw new IllegalStateException("Cannot close a server on its listener EventLoop");
-        for (EventExecutor worker : workers)
-            if (worker.inEventLoop()) throw new IllegalStateException("Cannot close a server on its worker EventLoop");
+        checkNotOnEventLoop(listener.eventLoop());
+        checkNotOnEventLoop(workers);
         boolean open = listener.isOpen();
         try {
             listener.close().awaitUninterruptibly();

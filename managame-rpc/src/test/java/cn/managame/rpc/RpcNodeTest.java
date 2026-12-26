@@ -1008,6 +1008,20 @@ class RpcNodeTest {
         }
     }
 
+    @Test void refusedListenerStartupReleasesMetersAndAllowsRetry() throws Exception {
+        EventLoopGroup group = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+        closeables.add(() -> group.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly());
+        Backend metrics = new Backend();
+        RpcNode.Builder builder = node(1, "world").listen(LOOPBACK).metrics(metrics)
+                .bootstrap(new Bootstrap().group(group)).serverBootstrap(new ServerBootstrap().group(group));
+        group.submit(() -> assertThrows(IllegalStateException.class, builder::start)).sync();
+        assertTrue(metrics.gauges.isEmpty());
+        assertFalse(group.isShuttingDown());
+        world = start(builder);
+        game = start(node(2, "game"));
+        await(game.createPeer(1, at(world))::isConnected);
+    }
+
     @Test void closingOnTheSeparateAcceptorIsRefusedBeforeShutdown() throws Exception {
         EventLoopGroup boss = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
         EventLoopGroup workers = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
