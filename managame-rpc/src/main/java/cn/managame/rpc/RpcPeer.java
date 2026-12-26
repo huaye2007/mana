@@ -15,6 +15,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Another node, known by its id, one to one with the process running it, whichever side dialed: one this node
@@ -84,12 +85,12 @@ public final class RpcPeer {
         }
     }
 
-    RpcPeer(RpcNode node, int nodeId, boolean outbound, int slots) {
+    RpcPeer(RpcNode node, int nodeId, int dialedSlots, AtomicInteger requestIds) {
         this.node = node;
         this.nodeId = nodeId;
-        this.outbound = outbound;
-        pending = new PendingCalls(node.maxPendingCalls(), node.requestIds(nodeId), this::failed);
-        instance = new Instance(0, slots);
+        outbound = dialedSlots != 0;
+        pending = new PendingCalls(node.maxPendingCalls(), requestIds, this::failed);
+        instance = new Instance(0, dialedSlots);
         meters = new PeerMetrics(node.metrics(), nodeId, pending::size, this::connectionCount, this::queuedBytes);
     }
 
@@ -177,7 +178,7 @@ public final class RpcPeer {
             return;
         }
         try {
-            call.timeout = node.timer().newTimeout(call, timeoutNanos, TimeUnit.NANOSECONDS);
+            call.setTimeout(node.timer().newTimeout(call, timeoutNanos, TimeUnit.NANOSECONDS));
         } catch (IllegalStateException stopped) {} // the node is closing, and fails the call
         // A disconnect or replacement before pending.add could not have drained this call.
         WriteStatus status = removed || node.isClosed() || selected.session() != instance.session()

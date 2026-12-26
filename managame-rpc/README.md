@@ -112,6 +112,7 @@ fails with `RPC_OVERLOADED` and a notify returns `NOT_WRITABLE`.
   `RPC_UNAVAILABLE` rather than wait out their timeouts: answers written while no connection is up are lost
   anyway. A call ends when its answer arrives, when it times out, when the peer's last connection closes, when a
   new instance of the peer replaces the one asked, or when the peer is removed or this node closed.
+  If a call ends before its timeout is registered, registration cancels that timeout immediately.
 - The caller checks its monotonic deadline when it processes an answer. If the deadline has passed, the
   call fails with `RPC_TIMEOUT` even if the time wheel has yet to run. The 10 ms wheel expires calls still
   waiting. Thread scheduling can delay the callback. A late answer counts as unmatched and contributes no latency sample.
@@ -477,7 +478,8 @@ None of them may block: business logic belongs on the application's own threads,
 | `metrics(Metrics)` | `Metrics.noop()` | Where the node reports, see [Observability](#observability) |
 
 `start()` listens when asked to and returns the running node. A failed bind releases what it started and throws
-`NetworkException`.
+`NetworkException`. When listening, call `start()` outside the supplied server's listener and worker
+EventLoops. Calling it on one of them throws `IllegalStateException` before binding.
 
 The bootstraps are Netty's, so whatever Netty offers is set there: EventLoops shared with the application's other
 servers, epoll or io_uring channels, socket buffers, write water marks. EventLoops the application passes stay

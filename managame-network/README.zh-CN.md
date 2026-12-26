@@ -265,7 +265,8 @@ client.close();         // 停止重连并关闭当前连接
 
   `NetworkServer.start(port, initializer)` 等同于用一个只设置了 child handler 的 bootstrap，所有设置都取默认值。
 - 使用框架自建的线程组时，`close()` 会关闭仍在使用的连接，等待它们的 `onInActive` 执行完毕后返回。即使开始关服时工作线程正在执行任务，也遵守这个顺序。使用业务提供的线程组时，`server.close()` 只关闭监听端口，连接和线程组由业务关闭。
-- `NetworkServer` 返回时已绑定完成，没有"未启动"状态。绑定失败抛 `NetworkException`（框架自建的线程组随之关闭）。
+- `NetworkServer.start` 返回时已绑定完成。绑定失败会抛出 `NetworkException`。启动失败时，框架会关闭已创建的监听 Channel，只关闭自己创建的线程组。
+- `start` 会阻塞。在应用提供的监听线程组或工作线程组内调用时，会在创建监听 Channel 和提交绑定任务之前抛出 `IllegalStateException`。
 - 在监听端口的 EventLoop 或任一工作线程上调用 `close()` 会抛出 `IllegalStateException`，服务器状态保持不变。应用提供的线程组也遵守此约定。
 
 ## 当前范围

@@ -26,6 +26,7 @@ import java.net.Socket;
 import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.LockSupport;
 import org.junit.jupiter.api.Test;
 
@@ -97,6 +98,8 @@ class TcpServerTest {
         EventLoopGroup worker = NetworkTransports.newEventLoopGroup(1, "app-worker");
         RecordingHandler handler = new RecordingHandler();
         try {
+            worker.submit(() -> assertThrows(IllegalStateException.class,
+                    () -> serve(boss, worker, strings(handler)))).sync();
             NetworkServer server = serve(boss, worker, strings(handler));
             try (TestClient client = stringClient(server)) {
                 assertEquals("active", handler.next());
@@ -214,6 +217,29 @@ class TcpServerTest {
             client.send(Unpooled.buffer().writeInt(0).writeInt(1).writeByte(42));
             assertEquals("read:", handler.next());
             assertEquals("exception:TooLongFrameException", handler.next());
+        }
+    }
+
+    @Test void startingOnTheListenerLoopDoesNotLeaveAPortOpen() throws Exception {
+        EventLoopGroup group = NetworkTransports.newEventLoopGroup(1, "app-boss");
+        AtomicInteger created = new AtomicInteger();
+        var factory = NetworkTransports.serverChannelFactory(group);
+        ServerBootstrap bootstrap = new ServerBootstrap().group(group).channelFactory(() -> {
+            created.incrementAndGet();
+            return factory.newChannel();
+        }).childHandler(strings(new RecordingHandler()).build());
+        try {
+            group.submit(() -> assertThrows(IllegalStateException.class,
+                    () -> NetworkServer.start(bootstrap, TestSupport.LOCAL))).sync();
+            assertEquals(0, created.get(), "reject before Netty queues a bind");
+            try (NetworkServer server = NetworkServer.start(bootstrap, TestSupport.LOCAL);
+                 TestClient client = stringClient(server)) {
+                client.send("retry");
+                assertEquals("echo:retry", client.next());
+            }
+            assertFalse(group.isShuttingDown());
+        } finally {
+            group.shutdownGracefully(0, 5, TimeUnit.SECONDS).syncUninterruptibly();
         }
     }
 
