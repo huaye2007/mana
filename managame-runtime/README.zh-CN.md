@@ -69,6 +69,8 @@ runtime 把这次调用分成两个 `GameTask`。
 
 目标任务使用 `GameContext.of(domain, key)`。要指定业务身份或传递 metadata，仍可用 `runtime.call(target, task, onResult)`，传入完整的 `Context` 和无参的 `Callable`。两种写法都会将结果排回原路由，并恢复原上下文。
 
+如果目标 domain 未注册或路由键为 0，两种写法都会在提交前抛出 `IllegalArgumentException`。调用方可以捕获异常，用自己的错误码应答原请求。
+
 两步之间原路由可能先执行其他任务，处理结果时要重新读取当前状态。两个任务互不等待，虚拟线程和普通线程都适用。目标任务抛异常或被拦截器拒绝时，回调不执行，请求以 `RUNTIME_EXECUTION_ERROR` 失败。
 如果发送失败应答时也抛出异常，错误处理器收到的仍是原始业务异常，调用它的 `getSuppressed()` 可以查看应答异常。
 

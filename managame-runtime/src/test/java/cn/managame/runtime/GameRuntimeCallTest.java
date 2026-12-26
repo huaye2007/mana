@@ -23,12 +23,15 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class GameRuntimeCallTest {
-    private static final int PLAYER = 1, NOT_ENOUGH = 10_001;
+    private static final int PLAYER = 1, NOT_ENOUGH = 10_001, INVALID_TARGET = 10_002;
     private static final GameContext ME = GameContext.of(PLAYER, 1, (byte) 1, 1), OTHER = GameContext.of(PLAYER, 2, (byte) 1, 2);
 
     record Trade(long with, boolean has) {}
+    record Visit(GameContext target, boolean explicit) {}
     record Broken() {}
     record BrokenAfter() {}
 
@@ -55,6 +58,16 @@ class GameRuntimeCallTest {
             assertSame(request, Context.current());
             if (!taken) request.fail(NOT_ENOUGH);
             else request.reply("traded");
+        }
+
+        @HandleMethod void visit(HandleContext request, Visit visit) {
+            GameContext target = visit.target();
+            try {
+                if (visit.explicit()) runtime.call(target, () -> ran.add("visit"), request::reply);
+                else runtime.call(target.domain(), target.routeKey(), id -> ran.add("visit")).then(request::reply);
+            } catch (IllegalArgumentException invalid) {
+                request.fail(INVALID_TARGET);
+            }
         }
 
         @HandleMethod void broken(HandleContext request, Broken broken) {
@@ -113,6 +126,21 @@ class GameRuntimeCallTest {
         }));
         runtime.close();
         assertEquals(List.of("visited 2"), ran);
+        assertTrue(errors.isEmpty(), errors.toString());
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void invalidRoutesLeaveTheRequestForTheCallerToAnswer(boolean virtual) throws Exception {
+        Dispatcher dispatcher = start(virtual ? RouteExecutors.virtualThreads() : RouteExecutors.striped(1), List.of());
+        for (GameContext target : List.of(GameContext.of(PLAYER, 0), GameContext.of(99, 2))) {
+            for (Visit visit : List.of(new Visit(target, false), new Visit(target, true))) {
+                dispatcher.dispatch(ME, visit, answers::add);
+                assertEquals(INVALID_TARGET, answer().code(), visit::toString);
+            }
+        }
+        runtime.close();
+        assertTrue(answers.isEmpty());
+        assertTrue(ran.isEmpty());
         assertTrue(errors.isEmpty(), errors.toString());
     }
 
