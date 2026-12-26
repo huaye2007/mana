@@ -94,6 +94,7 @@ class GameTimerTest {
         assertSame(world, seen.poll(5, TimeUnit.SECONDS));
         assertTrue(System.nanoTime() - start >= TimeUnit.MILLISECONDS.toNanos(100));
         assertTrue(scheduled.isDone());
+        assertFalse(scheduled.cancel(), "a one-shot timer cannot be cancelled after its task starts");
         assertNull(seen.poll(200, TimeUnit.MILLISECONDS), "a one-shot timer fires once");
     }
 

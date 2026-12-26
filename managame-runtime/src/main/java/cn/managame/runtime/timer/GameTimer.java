@@ -16,6 +16,7 @@ import java.lang.System.Logger.Level;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.invoke.VarHandle;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.UndeclaredThrowableException;
@@ -32,7 +33,6 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Runs tasks later, periodically or at calendar times on a route, through the runtime:
@@ -199,8 +199,8 @@ public final class GameTimer implements AutoCloseable {
         closed = true;
         unsubscribe.run();
         for (Timeout timeout : wheel.stop())
-            if (timeout.task() instanceof Firing<?> firing) firing.state.set(Firing.CANCELLED);
-        for (Firing<?> firing : pending) firing.state.set(Firing.CANCELLED);
+            if (timeout.task() instanceof Firing<?> firing) firing.state = Firing.CANCELLED;
+        for (Firing<?> firing : pending) firing.state = Firing.CANCELLED;
         pending.clear();
     }
 
@@ -276,7 +276,16 @@ public final class GameTimer implements AutoCloseable {
 
     private final class Firing<C extends Context> implements TimerTask, Scheduled, GameTask<C> {
         static final int ACTIVE = 0, FIRED = 1, CANCELLED = 2;
-        final AtomicInteger state = new AtomicInteger(ACTIVE);
+        private static final VarHandle STATE;
+        static {
+            try {
+                STATE = MethodHandles.lookup().findVarHandle(Firing.class, "state", int.class);
+            } catch (ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+
+        private volatile int state = ACTIVE;
         private final C context;
         private final GameTask<? super C> task;
         /** Zero for a one-shot or cron timer. */
@@ -303,7 +312,7 @@ public final class GameTimer implements AutoCloseable {
             pending.add(this);
             if (closed) {
                 pending.remove(this);
-                state.set(CANCELLED);
+                state = CANCELLED;
                 return;
             }
             try {
@@ -316,7 +325,7 @@ public final class GameTimer implements AutoCloseable {
         }
 
         synchronized void reschedule(Clock clock) {
-            if (state.get() == ACTIVE && (timeout == null || timeout.cancel())) schedule(clock, clock.instant());
+            if (state == ACTIVE && (timeout == null || timeout.cancel())) schedule(clock, clock.instant());
         }
 
         private void schedule(Clock clock, Instant now) {
@@ -339,11 +348,11 @@ public final class GameTimer implements AutoCloseable {
                 return;
             }
             // A cancel racing with re-arming may have missed the new timeout.
-            if (state.get() == CANCELLED) timeout.cancel();
+            if (state == CANCELLED) timeout.cancel();
         }
 
         @Override public void run(Timeout expired) {
-            if (state.get() != ACTIVE) return;
+            if (state != ACTIVE) return;
             if (due == null) {
                 fire();
                 return;
@@ -360,7 +369,7 @@ public final class GameTimer implements AutoCloseable {
             }
             if (once()) pending.remove(this);
             fire();
-            if (once() || state.get() != ACTIVE) return;
+            if (once() || state != ACTIVE) return;
             clock = GameTime.clock();
             now = clock.instant();
             if (cron != null) {
@@ -414,7 +423,7 @@ public final class GameTimer implements AutoCloseable {
         }
 
         /** Cancellation wins until the firing starts, whether it runs or is refused. */
-        private boolean begin() { return once() ? state.compareAndSet(ACTIVE, FIRED) : state.get() == ACTIVE; }
+        private boolean begin() { return once() ? STATE.compareAndSet(this, ACTIVE, FIRED) : state == ACTIVE; }
 
         @Override public void run(C context) throws Exception {
             try {
@@ -433,13 +442,13 @@ public final class GameTimer implements AutoCloseable {
         }
 
         @Override public boolean cancel() {
-            if (!state.compareAndSet(ACTIVE, CANCELLED)) return false;
+            if (!STATE.compareAndSet(this, ACTIVE, CANCELLED)) return false;
             if (due != null) pending.remove(this);
             Timeout current = timeout;
             if (current != null) current.cancel();
             return true;
         }
 
-        @Override public boolean isDone() { return state.get() != ACTIVE; }
+        @Override public boolean isDone() { return state != ACTIVE; }
     }
 }
