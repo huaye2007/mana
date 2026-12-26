@@ -145,6 +145,19 @@ class HttpRoutesTest {
         assertEquals(400, send("POST", "/mail?roleId=abc", "x").statusCode(), "not a number");
     }
 
+    @Test void aPathsMethodsAndAllowHeaderAreFixedAtBuild() throws Exception {
+        @Domain(WORLD) class Post { @HttpMethod("/status") String update(String body) { return body; } }
+        @Domain(WORLD) class Put { @HttpMethod(value = "/status", method = "PUT") String update(String body) { return body; } }
+        HttpRoutes.Builder builder = routes().register(List.of(new Post()));
+        serve(builder.build());
+        builder.register(List.of(new Put()));
+        assertEquals("up for gm", send("GET", "/status?who=gm", null).body());
+        assertEquals("ready", send("POST", "/status", "ready").body());
+        HttpResponse<String> response = send("PUT", "/status", "offline");
+        assertEquals(405, response.statusCode());
+        assertEquals("GET, POST", response.headers().firstValue("allow").orElseThrow());
+    }
+
     @Test void aRouteThatCannotBeFoundIsAnswered400() throws Exception {
         @Domain(ROOM) class RoomAdmin { @HttpMethod("/room") String room(String body) { return "unreachable"; } }
         serve(HttpRoutes.builder(runtime).register(List.of(new RoomAdmin())).build());

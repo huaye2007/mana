@@ -24,7 +24,6 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.stream.Collectors;
 
 /**
  * Runs HTTP requests on their {@link HttpMethod} endpoints as game tasks. It is the HttpHandler of an HTTP
@@ -53,20 +52,17 @@ import java.util.stream.Collectors;
 public final class HttpRoutes implements HttpHandler {
     private static final System.Logger LOG = System.getLogger("cn.managame.runtime.http");
     private final GameRuntime runtime;
-    private final Map<String, Map<String, Endpoint>> endpoints;
-    private final Map<String, String> allowedMethods;
+    private final Map<String, Path> paths;
     private final HttpCodec codec;
 
     private HttpRoutes(Builder b) {
         runtime = b.runtime;
-        Map<String, Map<String, Endpoint>> copy = new HashMap<>();
-        b.endpoints.forEach((path, methods) -> copy.put(path, Map.copyOf(methods)));
-        endpoints = Map.copyOf(copy);
-        allowedMethods = b.endpoints.entrySet().stream().collect(Collectors.toUnmodifiableMap(Map.Entry::getKey,
-                entry -> String.join(", ", entry.getValue().keySet())));
+        Map<String, Path> copy = new HashMap<>();
+        b.endpoints.forEach((path, methods) -> copy.put(path, new Path(Map.copyOf(methods), String.join(", ", methods.keySet()))));
+        paths = Map.copyOf(copy);
         codec = b.codec;
-        LOG.log(Level.INFO, () -> "HTTP routes with " + endpoints.values().stream().mapToInt(Map::size).sum() + " endpoints");
-        endpoints.forEach((path, methods) -> methods.forEach((verb, endpoint) ->
+        LOG.log(Level.INFO, () -> "HTTP routes with " + paths.values().stream().mapToInt(path -> path.methods().size()).sum() + " endpoints");
+        paths.forEach((path, routes) -> routes.methods().forEach((verb, endpoint) ->
                 LOG.log(Level.DEBUG, () -> verb + " " + path + " handled by " + endpoint.method() + " in domain " + endpoint.method().domain())));
     }
 
@@ -74,15 +70,15 @@ public final class HttpRoutes implements HttpHandler {
 
     @Override public void handle(HttpExchange exchange) {
         FullHttpRequest request = exchange.request();
-        Map<String, Endpoint> methods = endpoints.get(exchange.path());
-        if (methods == null) {
+        Path path = paths.get(exchange.path());
+        if (path == null) {
             exchange.respond(HttpResponseStatus.NOT_FOUND);
             return;
         }
-        Endpoint endpoint = methods.get(request.method().name());
+        Endpoint endpoint = path.methods().get(request.method().name());
         if (endpoint == null) {
             FullHttpResponse response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.METHOD_NOT_ALLOWED);
-            response.headers().set(HttpHeaderNames.ALLOW, allowedMethods.get(exchange.path()));
+            response.headers().set(HttpHeaderNames.ALLOW, path.allow());
             exchange.respond(response);
             return;
         }
@@ -122,6 +118,8 @@ public final class HttpRoutes implements HttpHandler {
         if (LOG.isLoggable(Level.DEBUG)) LOG.log(Level.DEBUG, "Bad HTTP request " + exchange.request().uri() + ": " + cause);
         exchange.respond(HttpResponseStatus.BAD_REQUEST);
     }
+
+    private record Path(Map<String, Endpoint> methods, String allow) {}
 
     /** An endpoint and the type of the argument it takes. */
     private record Endpoint(AnnotatedMethod method, Type argument) {}

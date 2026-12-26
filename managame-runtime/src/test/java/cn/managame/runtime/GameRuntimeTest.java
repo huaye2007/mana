@@ -365,14 +365,33 @@ class GameRuntimeTest {
         assertEquals(List.of(cleanup), List.of(refusal.getSuppressed()));
     }
 
+    @ParameterizedTest(name = "{0}") @MethodSource("executors")
+    void closeFinishesAcceptedWorkAndRestoresTheInterrupt(String name, Supplier<RouteExecutor> executor) {
+        GameRuntime runtime = runtime(executor);
+        CountDownLatch finished = new CountDownLatch(1);
+        runtime.execute(GameContext.of(PLAYER, 1), context -> runtime.execute(GameContext.of(WORLD, 2), next -> finished.countDown()));
+        Thread.currentThread().interrupt();
+        try {
+            runtime.close();
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        assertTrue(runtime.isTerminated());
+        assertEquals(0, finished.getCount());
+    }
+
     @Test void configurationIsValidated() {
         assertThrows(IllegalStateException.class, () -> GameRuntime.builder().build());
-        assertThrows(IllegalArgumentException.class, () -> GameRuntime.builder()
-                .domain(PLAYER, RouteExecutors.virtualThreads()).domain(PLAYER, RouteExecutors.virtualThreads()));
-        RouteExecutor shared = RouteExecutors.virtualThreads();
-        assertThrows(IllegalArgumentException.class, () -> GameRuntime.builder().domain(PLAYER, shared).domain(WORLD, shared));
-        try (GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads()).build()) {
-            assertThrows(IllegalArgumentException.class, () -> runtime.execute(GameContext.of(WORLD, 1), context -> {}));
+        RouteExecutor players = RouteExecutors.virtualThreads(), world = RouteExecutors.virtualThreads();
+        GameRuntime.Builder builder = GameRuntime.builder().domain(PLAYER, players);
+        assertThrows(IllegalArgumentException.class, () -> builder.domain(PLAYER, world));
+        assertThrows(IllegalArgumentException.class, () -> builder.domain(WORLD, players));
+        try (GameRuntime runtime = builder.domain(WORLD, world, (source, message) -> 7).build()) {
+            GameContext source = GameContext.of(PLAYER, 1, PLAYER_ID, 42);
+            assertEquals(42, runtime.route(PLAYER, source, "request").routeKey());
+            assertEquals(7, runtime.route(WORLD, source, "request").routeKey());
+            assertThrows(IllegalArgumentException.class, () -> runtime.execute(GameContext.of(99, 1), context -> {}));
         }
     }
 }

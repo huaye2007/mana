@@ -251,6 +251,17 @@ class TimerGroupTest {
         assertEquals(List.of(false, false, false), cancelled);
     }
 
+    @Test void aMissingKeyIsRejectedBeforeScheduling() throws Exception {
+        onRoute(context -> {
+            GameTask<GameContext> task = later -> { throw new AssertionError("scheduled without a key"); };
+            assertThrows(NullPointerException.class, () -> timers.after(null, Duration.ZERO, task));
+            assertThrows(NullPointerException.class, () -> timers.at(null, 0, task));
+            assertThrows(NullPointerException.class, () -> timers.every(null, Duration.ZERO, task));
+            assertThrows(NullPointerException.class, () -> timers.cron(null, "invalid", task));
+            assertEquals(0, timers.size());
+        });
+    }
+
     @Test void aGroupIsUsedFromTasksAndItsTimersRunOnTheirRoute() throws Exception {
         assertThrows(IllegalStateException.class, () -> timers.after("k", Duration.ofMillis(5), later -> {}), "outside a task");
         assertThrows(IllegalStateException.class, () -> timers.after(player, "k", Duration.ofMillis(5), later -> {}));

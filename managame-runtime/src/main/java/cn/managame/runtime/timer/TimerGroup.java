@@ -47,7 +47,8 @@ public final class TimerGroup {
      * of the calling task's context: same route and metadata, but a request is not answered from the timer.
      */
     public Scheduled after(Object key, Duration delay, GameTask<? super GameContext> task) {
-        return after(GameContext.copyOf(Context.current()), key, delay, task);
+        Objects.requireNonNull(key, "key");
+        return replace(key, timer.after(delay, once(key, task)));
     }
 
     /** Runs {@code task} once after {@code delay} with {@code context}, as {@code key}'s timer in place of the one it had. */
@@ -58,7 +59,8 @@ public final class TimerGroup {
 
     /** Runs once at the game time in epoch milliseconds on a plain copy of the current context, replacing this key. */
     public Scheduled at(Object key, long epochMillis, GameTask<? super GameContext> task) {
-        return at(GameContext.copyOf(Context.current()), key, epochMillis, task);
+        Objects.requireNonNull(key, "key");
+        return replace(key, timer.at(epochMillis, once(key, task)));
     }
 
     /** Runs once at the given game deadline with this route's context. See {@link GameTimer#at(Context, long, GameTask)}. */
@@ -87,7 +89,8 @@ public final class TimerGroup {
      * with a plain copy of the calling task's context; see {@link #after(Object, Duration, GameTask)}.
      */
     public Scheduled every(Object key, Duration period, GameTask<? super GameContext> task) {
-        return every(GameContext.copyOf(Context.current()), key, period, task);
+        Objects.requireNonNull(key, "key");
+        return replace(key, timer.every(period, task));
     }
 
     /** Runs {@code task} every {@code period} with {@code context}, as {@code key}'s timer in place of the one it had. */
@@ -101,7 +104,8 @@ public final class TimerGroup {
      * plain copy of the calling task's context; see {@link GameTimer#cron(Context, String, GameTask)}.
      */
     public Scheduled cron(Object key, String expression, GameTask<? super GameContext> task) {
-        return cron(GameContext.copyOf(Context.current()), key, expression, task);
+        Objects.requireNonNull(key, "key");
+        return replace(key, timer.cron(GameContext.copyOf(Context.current()), expression, task));
     }
 
     /** Runs {@code task} with {@code context} whenever {@code expression} matches, as {@code key}'s timer in place of the one it had. */
@@ -113,14 +117,14 @@ public final class TimerGroup {
     /** Cancels {@code key}'s timer; false when it has none, or that one is done. */
     public boolean cancel(Object key) {
         Objects.requireNonNull(key, "key");
-        checkInTask();
+        Context.current();
         Scheduled scheduled = timers.remove(key);
         return scheduled != null && scheduled.cancel();
     }
 
     /** Cancels every timer of the group, which can be used again afterwards. */
     public void cancelAll() {
-        checkInTask();
+        Context.current();
         timers.values().forEach(Scheduled::cancel);
         timers.clear();
     }
@@ -145,14 +149,9 @@ public final class TimerGroup {
     private static void check(Context context, Object key) {
         Objects.requireNonNull(context, "context");
         Objects.requireNonNull(key, "key");
-        checkInTask();
         Context current = Context.current();
         if (context.domain() != current.domain() || context.routeKey() != current.routeKey())
             throw new IllegalArgumentException("A group's timer runs on the route of the task that sets it, domain " + current.domain()
                     + ", route key " + current.routeKey() + ", not domain " + context.domain() + ", route key " + context.routeKey());
-    }
-
-    private static void checkInTask() {
-        if (!Context.hasCurrent()) throw new IllegalStateException("A timer group is used from the tasks of its route only");
     }
 }

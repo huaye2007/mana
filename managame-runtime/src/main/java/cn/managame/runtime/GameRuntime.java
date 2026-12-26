@@ -14,7 +14,6 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
-import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -59,7 +58,7 @@ public final class GameRuntime implements AutoCloseable {
         slowNanos = b.slowTask == null ? 0 : b.slowTask.toNanos();
         slowQueueNanos = b.slowQueue == null ? 0 : b.slowQueue.toNanos();
         Map<Integer, RouteDomain> built = new HashMap<>();
-        b.executors.forEach((domain, executor) -> built.put(domain, new RouteDomain(domain, executor, b.resolvers.get(domain), b.metrics)));
+        b.domains.forEach((domain, config) -> built.put(domain, new RouteDomain(domain, config.executor(), config.resolver(), b.metrics)));
         domains = Map.copyOf(built);
         errorHandler = b.errorHandler;
         interceptors = b.interceptors.toArray(TaskInterceptor[]::new);
@@ -457,14 +456,11 @@ public final class GameRuntime implements AutoCloseable {
             throw new IllegalStateException("Cannot close the runtime from a task or its failure callbacks");
         shutdown();
         boolean interrupted = false;
-        for (RouteDomain domain : domains.values()) {
-            boolean terminated = false;
-            while (!terminated) {
-                try {
-                    terminated = domain.executor.awaitTermination(1, TimeUnit.DAYS);
-                } catch (InterruptedException e) {
-                    interrupted = true;
-                }
+        for (;;) {
+            try {
+                if (awaitTermination(Duration.ofDays(1))) break;
+            } catch (InterruptedException e) {
+                interrupted = true;
             }
         }
         if (interrupted) Thread.currentThread().interrupt();
@@ -532,9 +528,9 @@ public final class GameRuntime implements AutoCloseable {
     }
 
     public static final class Builder {
-        private final Map<Integer, RouteExecutor> executors = new HashMap<>();
-        private final Map<Integer, RouteKeyResolver> resolvers = new HashMap<>();
-        private final Map<RouteExecutor, Integer> owners = new IdentityHashMap<>();
+        private record DomainConfig(RouteExecutor executor, RouteKeyResolver resolver) {}
+
+        private final Map<Integer, DomainConfig> domains = new HashMap<>();
         private final List<TaskInterceptor> interceptors = new ArrayList<>();
         private Metrics metrics = Metrics.noop();
         private Duration slowTask, slowQueue;
@@ -560,11 +556,11 @@ public final class GameRuntime implements AutoCloseable {
         public Builder domain(int domain, RouteExecutor executor, RouteKeyResolver resolver) {
             Objects.requireNonNull(executor, "executor");
             Objects.requireNonNull(resolver, "resolver");
-            if (executors.containsKey(domain)) throw new IllegalArgumentException("Duplicate domain " + domain);
-            Integer owner = owners.putIfAbsent(executor, domain);
-            if (owner != null) throw new IllegalArgumentException("The executor already serves domain " + owner);
-            executors.put(domain, executor);
-            resolvers.put(domain, resolver);
+            if (domains.containsKey(domain)) throw new IllegalArgumentException("Duplicate domain " + domain);
+            for (var entry : domains.entrySet())
+                if (entry.getValue().executor() == executor)
+                    throw new IllegalArgumentException("The executor already serves domain " + entry.getKey());
+            domains.put(domain, new DomainConfig(executor, resolver));
             return this;
         }
 
@@ -616,7 +612,7 @@ public final class GameRuntime implements AutoCloseable {
         }
 
         public GameRuntime build() {
-            if (executors.isEmpty()) throw new IllegalStateException("At least one domain is required");
+            if (domains.isEmpty()) throw new IllegalStateException("At least one domain is required");
             return new GameRuntime(this);
         }
     }
