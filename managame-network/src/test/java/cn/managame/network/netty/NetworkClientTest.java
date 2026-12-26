@@ -12,6 +12,7 @@ import cn.managame.network.netty.TestSupport.RecordingHandler;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
+import io.netty.util.AttributeKey;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.time.Duration;
@@ -124,14 +125,21 @@ class NetworkClientTest {
         List<NetworkClient> clients = new ArrayList<>();
         RecordingHandler handler = new RecordingHandler();
         Bootstrap bootstrap = new Bootstrap().group(group).handler(ConnectionInitializer.tcp().handler(handler).build());
+        AttributeKey<Integer> slot = AttributeKey.valueOf(NetworkClientTest.class, "slot");
         try (NetworkServer server = NetworkServer.start(TestSupport.LOCAL, ConnectionInitializer.tcp().handler(new RecordingHandler()).build())) {
-            for (int i = 0; i < 4; i++) clients.add(NetworkClient.connect(bootstrap, server.localAddress()));
+            for (int i = 0; i < 4; i++) clients.add(NetworkClient.connect(bootstrap.attr(slot, i), server.localAddress()));
+            assertNull(bootstrap.config().channelFactory());
+            assertTrue(bootstrap.config().options().isEmpty());
             Set<EventLoop> workers = new HashSet<>();
+            Set<Integer> slots = new HashSet<>();
             for (int i = 0; i < 4; i++) {
                 assertEquals("active", handler.next());
-                workers.add(((NettyConnection) handler.connections.remove()).channel().eventLoop());
+                NettyConnection connection = (NettyConnection) handler.connections.remove();
+                workers.add(connection.channel().eventLoop());
+                slots.add(connection.get(slot));
             }
             assertEquals(4, workers.size());
+            assertEquals(Set.of(0, 1, 2, 3), slots);
         } finally {
             clients.forEach(NetworkClient::close);
             group.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();

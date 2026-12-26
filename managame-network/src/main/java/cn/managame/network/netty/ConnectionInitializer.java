@@ -11,10 +11,8 @@ import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslHandler;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
-import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -50,8 +48,8 @@ public final class ConnectionInitializer extends ChannelInitializer<Channel> {
         ssl = b.ssl;
         handshakeTimeoutMillis = b.handshakeTimeout.toMillis();
         webSocket = b.webSocket == null ? null : new WebSocketTransport(b.webSocket, handshakeTimeoutMillis);
-        front = b.front.build();
-        application = b.application.build();
+        front = b.handlers.front.build();
+        application = b.handlers.application.build();
         customizers = List.copyOf(b.customizers);
         metrics = ListenerMetrics.of(b.metrics, b.metricsName);
         bridge = new ConnectionBridge(b.handler, b.mapper, metrics);
@@ -108,8 +106,7 @@ public final class ConnectionInitializer extends ChannelInitializer<Channel> {
         private SslContext ssl;
         private ConnectionHandler handler;
         private ConnectionMapper mapper = ConnectionMapper.attribute();
-        private final HandlerChain.Builder front = HandlerChain.builder(), application = HandlerChain.builder();
-        private final Set<String> names = new HashSet<>();
+        private final PipelineHandlers handlers = new PipelineHandlers(PipelineNames.RESERVED);
         private final List<Consumer<ChannelPipeline>> customizers = new ArrayList<>();
         private Duration handshakeTimeout = DEFAULT_HANDSHAKE_TIMEOUT;
         private Metrics metrics = Metrics.noop();
@@ -130,13 +127,13 @@ public final class ConnectionInitializer extends ChannelInitializer<Channel> {
         /** How channels map to connections, both creation and lookup; {@link ConnectionMapper#attribute()} by default. */
         public Builder connectionMapper(ConnectionMapper mapper) { this.mapper = Objects.requireNonNull(mapper, "mapper"); return this; }
 
-        public Builder addFront(String name, ChannelHandler sharable) { front.addLast(name(name), sharable); return this; }
-        public Builder addFront(String name, Supplier<? extends ChannelHandler> factory) { front.addLast(name(name), factory); return this; }
-        public Builder addFront(HandlerChain chain) { chain.names().forEach(this::name); front.addLast(chain); return this; }
+        public Builder addFront(String name, ChannelHandler sharable) { handlers.front.addLast(name, sharable); return this; }
+        public Builder addFront(String name, Supplier<? extends ChannelHandler> factory) { handlers.front.addLast(name, factory); return this; }
+        public Builder addFront(HandlerChain chain) { handlers.front.addLast(chain); return this; }
 
-        public Builder addLast(String name, ChannelHandler sharable) { application.addLast(name(name), sharable); return this; }
-        public Builder addLast(String name, Supplier<? extends ChannelHandler> factory) { application.addLast(name(name), factory); return this; }
-        public Builder addLast(HandlerChain chain) { chain.names().forEach(this::name); application.addLast(chain); return this; }
+        public Builder addLast(String name, ChannelHandler sharable) { handlers.application.addLast(name, sharable); return this; }
+        public Builder addLast(String name, Supplier<? extends ChannelHandler> factory) { handlers.application.addLast(name, factory); return this; }
+        public Builder addLast(HandlerChain chain) { handlers.application.addLast(chain); return this; }
 
         /**
          * Full access to each new pipeline after every other handler is installed and before the terminal
@@ -174,13 +171,6 @@ public final class ConnectionInitializer extends ChannelInitializer<Channel> {
         public ConnectionInitializer build() {
             if (handler == null) throw new IllegalStateException("handler is required");
             return new ConnectionInitializer(this);
-        }
-
-        private String name(String name) {
-            if (name == null || name.isBlank()) throw new IllegalArgumentException("Handler name must not be blank");
-            if (PipelineNames.RESERVED.contains(name)) throw new IllegalArgumentException("Reserved handler name: " + name);
-            if (!names.add(name)) throw new IllegalArgumentException("Duplicate handler name: " + name);
-            return name;
         }
     }
 }

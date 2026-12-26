@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import cn.managame.network.TestCertificates;
+import cn.managame.network.netty.HandlerChain;
 import cn.managame.network.netty.NetworkServer;
 import cn.managame.network.netty.NetworkSsl;
 import io.netty.buffer.Unpooled;
@@ -268,6 +269,19 @@ class HttpServerTest {
             assertEquals(404, send(server, "GET", "/adminx", null).statusCode());
             assertEquals(404, send(server, "GET", "/other/admin", null).statusCode());
             assertEquals(List.of("/users", "/", "/"), seen, "requests outside the context path never reach the handler");
+        }
+    }
+
+    @Test void rejectedHandlersDoNotReserveNames() throws Exception {
+        HttpInitializer.Builder http = HttpInitializer.http();
+        assertThrows(IllegalArgumentException.class, () -> http.addLast("health", new ChannelInboundHandlerAdapter()));
+        HandlerChain invalid = HandlerChain.builder().addLast("audit", ChannelInboundHandlerAdapter::new)
+                .addLast("http-handler", new Health()).build();
+        assertThrows(IllegalArgumentException.class, () -> http.addFront(invalid));
+        http.addFront("audit", ChannelInboundHandlerAdapter::new).addLast("health", new Health());
+        assertThrows(IllegalArgumentException.class, () -> http.addFront("health", new Health()));
+        try (NetworkServer server = NetworkServer.start(LOCAL, http.handler(e -> e.respond(HttpResponseStatus.NOT_FOUND)).build())) {
+            assertEquals("ok", send(server, "GET", "/health", null).body());
         }
     }
 

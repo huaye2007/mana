@@ -51,6 +51,22 @@ class PipelineConfigurationTest {
         assertThrows(IllegalStateException.class, () -> ConnectionInitializer.tcp().build());
     }
 
+    @Test void failedRegistrationLeavesTheChainAndBothPipelineSectionsUnchanged() {
+        HandlerChain.Builder chain = HandlerChain.builder().addLast("log", new LoggingHandler());
+        HandlerChain conflicting = HandlerChain.builder().addLast("first", UpperCase::new)
+                .addLast("log", new LoggingHandler()).build();
+        assertThrows(IllegalArgumentException.class, () -> chain.addLast(conflicting));
+        assertEquals(List.of("log"), chain.build().names());
+        chain.addLast("first", UpperCase::new);
+
+        ConnectionInitializer.Builder tcp = ConnectionInitializer.tcp().addFront("log", new LoggingHandler());
+        assertThrows(IllegalArgumentException.class, () -> tcp.addLast(conflicting));
+        assertThrows(IllegalArgumentException.class, () -> tcp.addFront("first", new UpperCase()));
+        tcp.addLast("first", UpperCase::new);
+        assertThrows(IllegalArgumentException.class, () -> tcp.addFront("first", new LoggingHandler()));
+        tcp.handler(new RecordingHandler()).build();
+    }
+
     @Sharable private static final class FlushCounter extends ChannelOutboundHandlerAdapter {
         final AtomicInteger flushes = new AtomicInteger();
         @Override public void flush(ChannelHandlerContext ctx) {

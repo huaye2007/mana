@@ -190,6 +190,9 @@ The application drives membership from its own configuration or service discover
   by default (`redialDelay`), and from 100 ms again once a connection has stayed up for those 10 seconds, so a node
   refused in its handshake dials ever less often. The actual delay varies by up to 20% from this base within the
   configured bounds. Equal bounds keep the interval fixed.
+  If an EventLoop rejects an initial dial, `createPeer` throws, cancels the other dials in that attempt
+  and leaves the ID available for another attempt. The node publishes the peer only after all initial
+  dials have been scheduled. A remote node being offline still triggers normal retries.
 - **A node that dials in** joins by the id in its handshake. When all its connections are gone, its peer stays
   known, and the node dialing in again rejoins the same `RpcPeer` instance.
 - **`node.removePeer(id)`** forgets a peer, dialed or dialing in: its waiting calls fail with `RPC_UNAVAILABLE`,

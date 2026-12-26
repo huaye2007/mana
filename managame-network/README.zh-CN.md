@@ -86,7 +86,8 @@ protocol.addTo(clientChannel.pipeline());               // 客户端复用同一
 - `lengthFieldFraming(maxFrameLength)` 使用 4 字节大端长度头，头中只写正文长度。接收上限包含长度头，最小为 4。要接收 1 MiB 正文，应设为 `(1 << 20) + 4`。发送时只补长度头，应用应在发送前检查对端的接收上限。两个 handler 名为 `frame-decoder` 和 `frame-encoder`。
 - `readTimeout(Duration)` 在名为 `read-timeout` 的 handler 持续收不到输入时关闭连接。WebSocket 使用 `addFront` 时，原始流量包括 Ping 都能刷新超时。使用 `addLast` 时要求收到业务消息，Ping 已由前面的协议处理器应答。
 
-handler 名称在同一个 `ConnectionInitializer` 内必须唯一，`PipelineNames` 中的内置名称不可占用。
+同一个连接或 HTTP 初始化器的 `addFront` 和 `addLast` 共用一套 handler 名称，不能重名，也不能占用该管线的内置名称。
+注册单个 handler 或整条 `HandlerChain` 时，只要有一项校验失败，整个操作就不会添加任何 handler 或占用名称。修正后可以在同一个 Builder 上重试。
 
 ## WebSocket
 
