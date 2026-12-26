@@ -71,8 +71,19 @@ runtime 把这次调用分成两个 `GameTask`。
 
 如果目标 domain 未注册或路由键为 0，两种写法都会在提交前抛出 `IllegalArgumentException`。调用方可以捕获异常，用自己的错误码应答原请求。
 
-两步之间原路由可能先执行其他任务，处理结果时要重新读取当前状态。两个任务互不等待，虚拟线程和普通线程都适用。目标任务抛异常或被拦截器拒绝时，回调不执行，请求以 `RUNTIME_EXECUTION_ERROR` 失败。
-如果发送失败应答时也抛出异常，错误处理器收到的仍是原始业务异常，调用它的 `getSuppressed()` 可以查看应答异常。
+两步之间原路由可能先执行其他任务，处理结果时要重新读取当前状态。两个任务互不等待，虚拟线程和普通线程都适用。
+
+目标方法抛异常时，默认跳过成功回调，原请求以 `RUNTIME_EXECUTION_ERROR` 失败。业务也可以在 `.then(onResult, onFailure)` 中自行处理异常。例如，查询失败时给玩家返回业务错误码。
+
+```java
+runtime.call(PLAYER, 1002L, playerService::getLevel)
+       .then(request::reply, cause -> request.fail(PLAYER_QUERY_FAILED));
+```
+
+- 正常返回（包括 `null`）只调用 `onResult`。目标方法抛异常时只调用 `onFailure`，参数是原始异常。两个回调都在调用方的原路由、原上下文中执行。
+- 提供 `onFailure` 后，由业务负责应答原请求。目标任务的拦截器和 runtime 的 `errorHandler` 仍能看到原始异常。回调自身抛异常时按普通任务异常处理。
+- 拦截器拒绝目标任务时，两个回调都不执行，原请求以 `RUNTIME_EXECUTION_ERROR` 失败。路由参数错误仍由调用方同步捕获。
+- 默认失败应答本身抛出异常时，错误处理器收到的仍是目标方法的原始异常，调用它的 `getSuppressed()` 可以查看应答异常。
 
 如果无需回到原路由处理结果，直接使用 `runtime.execute(context, task)` 即可。在虚拟线程路由上，查数据库这类阻塞调用只会卡住自己的键，可以直接调用。
 

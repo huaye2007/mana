@@ -144,9 +144,10 @@ public final class GameRuntime implements AutoCloseable {
     }
 
     /**
-     * Prepares a call to another route. Invoke {@link RouteCall#then} in this task to submit it.
+     * Prepares a call to another route. Submit it in this task with {@link RouteCall#then(Consumer)}
+     * or {@link RouteCall#then(Consumer, Consumer)} to handle a target exception on the calling route.
      * The first {@link GameTask} calls {@code task} with the key on {@code GameContext.of(domain, routeKey)}.
-     * The second delivers the result on the calling task's route.
+     * The second delivers the result or the requested failure callback on the calling task's route.
      *
      * <pre>{@code
      * // Player 1001 asks for player 1002's level.
@@ -185,12 +186,31 @@ public final class GameRuntime implements AutoCloseable {
          * @throws IllegalStateException outside the original context or if already submitted
          */
         public void then(Consumer<? super R> onResult) {
+            submit(onResult, null);
+        }
+
+        /**
+         * Queues the call once. A normal return, including null, goes to {@code onResult}. If the target
+         * function throws, {@code onFailure} receives the original exception and takes responsibility for
+         * answering the request. Either callback runs as a task on the caller's route with its original context.
+         * The target exception still reaches its interceptors and the runtime's error handler.
+         * An interceptor refusing the target skips both callbacks. A callback's own failure follows normal
+         * task error handling.
+         *
+         * @throws IllegalStateException outside the original context or if already submitted
+         * @throws NullPointerException if either callback is null
+         */
+        public void then(Consumer<? super R> onResult, Consumer<? super Throwable> onFailure) {
+            submit(onResult, Objects.requireNonNull(onFailure, "onFailure"));
+        }
+
+        private void submit(Consumer<? super R> onResult, Consumer<? super Throwable> onFailure) {
             Objects.requireNonNull(onResult, "onResult");
             if (Context.current() != back) throw new IllegalStateException("Submit the call in its original context");
             LongFunction<R> task = this.task;
             if (task == null) throw new IllegalStateException("Call already submitted");
             this.task = null;
-            execute(target, new Call<R>(back, onResult) {
+            execute(target, new Call<R>(back, onResult, onFailure) {
                 @Override R invoke(Context context) { return task.apply(context.routeKey()); }
             });
         }
@@ -220,7 +240,7 @@ public final class GameRuntime implements AutoCloseable {
         Objects.requireNonNull(onResult, "onResult");
         Context back = Context.current();
         checkRoute(target.domain(), target.routeKey());
-        execute(target, new Call<R>(back, onResult) {
+        execute(target, new Call<R>(back, onResult, null) {
             @Override R invoke(Context context) throws Exception { return task.call(); }
         });
     }
@@ -229,10 +249,12 @@ public final class GameRuntime implements AutoCloseable {
     private abstract class Call<R> implements GameTask<Context> {
         private final Context back;
         private final Consumer<? super R> onResult;
+        private final Consumer<? super Throwable> onFailure;
 
-        Call(Context back, Consumer<? super R> onResult) {
+        Call(Context back, Consumer<? super R> onResult, Consumer<? super Throwable> onFailure) {
             this.back = back;
             this.onResult = onResult;
+            this.onFailure = onFailure;
         }
 
         abstract R invoke(Context context) throws Exception;
@@ -242,11 +264,15 @@ public final class GameRuntime implements AutoCloseable {
             try {
                 result = invoke(context);
             } catch (Throwable cause) {
-                failRequest(back, cause);
+                if (onFailure == null) failRequest(back, cause);
+                else deliver(onFailure, cause);
                 throw cause;
             }
-            Consumer<? super R> callback = onResult;
-            execute(back, _ -> callback.accept(result));
+            deliver(onResult, result);
+        }
+
+        private <T> void deliver(Consumer<? super T> callback, T value) {
+            execute(back, _ -> callback.accept(value));
         }
 
         @Override public void refused(Context context) { failRequest(back); }

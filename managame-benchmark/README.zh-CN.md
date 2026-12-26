@@ -26,7 +26,8 @@
 
 network 回显基准给传输层施加的负载和 rpc 基准相同，所以两者的差值就是 RPC 本身带来的开销。每个基准跑两种形态：两端都在同一个基准 JVM 里；以及对应的 `…ProcessBenchmark`，服务端在单独的进程里，见[两个进程](#两个进程)。
 
-`executeAndCall` 和 `executeAndCallThen` 都测一次跨路由调用的三个任务，包括发起调用的任务。前者复用目标上下文，后者通过 `call(domain, key, task).then(onResult)` 创建目标上下文。两者都测开启和关闭指标时的吞吐。
+`executeAndCall` 和 `executeAndCallThen` 都测一次跨路由调用的三个任务，包括发起调用的任务。前者复用目标上下文，后者通过 `call(domain, key, task).then(onResult)` 创建目标上下文。
+`executeAndCallWithFailureHandler` 测传入两个回调后正常返回的吞吐。`executeAndCallFailure` 测异常通过 `onFailure` 回到原路由的吞吐，复用预先创建的异常，排除构造异常栈和写日志的开销。四项都测开启和关闭指标时的吞吐。
 
 `RouteLoadBenchmark` 除 `concurrentNewKeys` 外都用一个提交线程。`hotKey` 和 `snowflake` 每批执行 1,024 个相同计算量的任务，分别发往一个热键和同一生成器在同一时刻生成的不同 ID。两者各测两档计算量（`Blackhole.consumeCPU` 的参数为 512 和 8,192）。任务极短时，唤醒更多线程的开销可能超过并行执行带来的收益。
 

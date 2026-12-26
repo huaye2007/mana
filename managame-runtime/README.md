@@ -91,10 +91,25 @@ Both forms throw `IllegalArgumentException` before submission if the target doma
 The caller can catch it and answer the request with its own error code.
 
 Other tasks on that route may run between the two steps, so read the current state in the callback. Neither step
-waits for the other, on virtual or platform threads. If the target task throws or an interceptor refuses it, the
-callback is skipped and the request fails with `RUNTIME_EXECUTION_ERROR`.
-If sending that failure also throws, the error handler receives the original exception with the reply
-exception in `getSuppressed()`.
+waits for the other, on virtual or platform threads.
+
+By default, if the target function throws, the runtime skips the success callback and fails the request with
+`RUNTIME_EXECUTION_ERROR`. Use `.then(onResult, onFailure)` to handle the exception in the game, for example to
+answer with a specific error code.
+
+```java
+runtime.call(PLAYER, 1002L, playerService::getLevel)
+       .then(request::reply, cause -> request.fail(PLAYER_QUERY_FAILED));
+```
+
+- A normal return, including `null`, invokes only `onResult`. If the target function throws, only `onFailure` runs,
+  with the original exception. Either callback runs on the caller's route with its original context.
+- With `onFailure`, the game is responsible for answering the original request. The target task's interceptors and
+  the runtime's `errorHandler` still see the exception. A callback that throws follows normal task error handling.
+- An interceptor refusing the target skips both callbacks and fails the request with `RUNTIME_EXECUTION_ERROR`.
+  Invalid routes still throw synchronously.
+- If the default failure reply throws, the error handler receives the original exception with the reply exception
+  in `getSuppressed()`.
 
 Use `runtime.execute(context, task)` when the result needs no further handling on the original route. On a virtual-thread
 route, a blocking call such as a database query holds up only its own key, so the task can call it directly.

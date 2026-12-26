@@ -27,11 +27,12 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class GameRuntimeCallTest {
-    private static final int PLAYER = 1, NOT_ENOUGH = 10_001, INVALID_TARGET = 10_002;
+    private static final int PLAYER = 1, NOT_ENOUGH = 10_001, INVALID_TARGET = 10_002, LOOKUP_FAILED = 10_003;
     private static final GameContext ME = GameContext.of(PLAYER, 1, (byte) 1, 1), OTHER = GameContext.of(PLAYER, 2, (byte) 1, 2);
 
     record Trade(long with, boolean has) {}
     record Visit(GameContext target, boolean explicit) {}
+    record Lookup(RuntimeException failure) {}
     record Broken() {}
     record BrokenAfter() {}
 
@@ -73,6 +74,16 @@ class GameRuntimeCallTest {
         @HandleMethod void broken(HandleContext request, Broken broken) {
             runtime.call(PLAYER, 2, id -> { throw new IllegalStateException("on the other route"); })
                     .then(value -> ran.add("then"));
+        }
+
+        @HandleMethod void lookup(HandleContext request, Lookup lookup) {
+            runtime.call(PLAYER, 2, id -> { throw lookup.failure(); })
+                    .then(request::reply, cause -> {
+                        assertSame(request, Context.current());
+                        assertSame(lookup.failure(), cause);
+                        ran.add("failure");
+                        request.fail(LOOKUP_FAILED);
+                    });
         }
 
         @HandleMethod void brokenAfter(HandleContext request, BrokenAfter broken) {
@@ -154,8 +165,11 @@ class GameRuntimeCallTest {
             runtime.call(PLAYER, 2, id -> ran.add("unused"));
             var call = runtime.call(PLAYER, 2, id -> ran.add("take"));
             assertThrows(NullPointerException.class, () -> call.then(null));
+            assertThrows(NullPointerException.class, () -> call.then(null, errors::add));
+            assertThrows(NullPointerException.class, () -> call.then(taken -> {}, null));
             call.then(taken -> ran.add("finish"));
             assertThrows(IllegalStateException.class, () -> call.then(taken -> ran.add("again")));
+            assertThrows(IllegalStateException.class, () -> call.then(taken -> {}, errors::add));
         });
         runtime.close();
         assertEquals(List.of("take", "finish"), ran);
@@ -216,6 +230,55 @@ class GameRuntimeCallTest {
         assertEquals("on the other route", errors.getFirst().getMessage(), "and goes to the error handler");
     }
 
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void theCallerHandlesTheTargetExceptionOnItsOwnRoute(boolean virtual) throws Exception {
+        List<Throwable> intercepted = new CopyOnWriteArrayList<>();
+        TaskInterceptor observer = new TaskInterceptor() {
+            @Override public void after(Context context, Throwable failure) {
+                if (context.routeKey() == 2) intercepted.add(failure);
+            }
+        };
+        Dispatcher dispatcher = start(virtual ? RouteExecutors.virtualThreads() : RouteExecutors.striped(1), List.of(observer));
+        var failure = new IllegalStateException("lookup failed");
+        dispatcher.dispatch(ME, new Lookup(failure), answers::add);
+        runtime.close();
+        assertEquals(LOOKUP_FAILED, answer().code());
+        assertTrue(answers.isEmpty());
+        assertEquals(List.of("failure"), ran);
+        assertEquals(List.of(failure), intercepted);
+        assertEquals(List.of(failure), errors);
+    }
+
+    @Test void aNullResultAndAnExceptionInOnResultDoNotInvokeOnFailure() {
+        start(RouteExecutors.striped(1), List.of());
+        var failure = new IllegalStateException("onResult failed");
+        runtime.execute(ME, context -> runtime.call(PLAYER, 2, id -> null).then(value -> {
+            ran.add("result=" + value);
+            throw failure;
+        }, cause -> ran.add("failure")));
+        runtime.close();
+        assertEquals(List.of("result=null"), ran);
+        assertEquals(List.of(failure), errors);
+    }
+
+    @Test void evenOnTheSameRouteOnFailureIsASeparateTaskAndCanItselfFail() {
+        start(RouteExecutors.striped(1), List.of());
+        var target = new IllegalStateException("target failed");
+        var callback = new IllegalStateException("onFailure failed");
+        runtime.execute(ME, context -> {
+            runtime.call(PLAYER, context.routeKey(), id -> { throw target; }).then(value -> ran.add("result"), cause -> {
+                assertSame(context, Context.current());
+                assertSame(target, cause);
+                ran.add("failure");
+                throw callback;
+            });
+            runtime.execute(context, next -> ran.add("already queued"));
+        });
+        runtime.close();
+        assertEquals(List.of("already queued", "failure"), ran);
+        assertEquals(List.of(target, callback), errors);
+    }
+
     @Test void aBrokenReplyCannotHideTheTargetFailure() {
         Dispatcher dispatcher = start(RouteExecutors.striped(2), List.of());
         IllegalArgumentException reply = new IllegalArgumentException("reply failed");
@@ -241,6 +304,11 @@ class GameRuntimeCallTest {
         Dispatcher dispatcher = start(RouteExecutors.virtualThreads(), List.of(notOnTheOtherRoute));
         dispatcher.dispatch(ME, new Trade(2, true), answers::add);
         assertEquals(RUNTIME_EXECUTION_ERROR, answer().code());
+        dispatcher.dispatch(ME, new Lookup(new IllegalStateException()), answers::add);
+        assertEquals(RUNTIME_EXECUTION_ERROR, answer().code());
+        runtime.close();
+        assertTrue(ran.isEmpty());
+        assertTrue(errors.isEmpty(), errors.toString());
     }
 
     @Test void aFullRouteDoesNotRefuseEitherStep() throws Exception {
