@@ -46,7 +46,7 @@ Every piece of business logic runs with a `Context`:
 
 - `GameContext` is the plain context: `GameContext.of(domain, key)`, `GameContext.of(domain, key, type, id)`
   or `new GameContext(domain, key, type, id, metadata)`.
-- Inside a task, `Context.current()` returns the running task's context; `Context.hasCurrent()` tells whether a
+- Inside a task, use `Context.current()` to get its context. Use `Context.hasCurrent()` to check whether a
   task is running on this thread.
 - `GameContext.copyOf(context)` is a plain copy for new work about the same subject, with the route and the metadata
   the context has now. A copy of a request cannot answer that request.
@@ -120,6 +120,10 @@ message's route key.
 Choose an executor from `RouteExecutors` for each domain at startup. Both built-in executors accept the same
 business code and start each task with a clear interrupt status. Use the route key and context for business
 state. A task has no guarantee of getting the same Java thread as the previous task on its route.
+
+Threads created by the runtime, its built-in executors and `GameTimer` start with the system class loader as
+their context class loader and no inherited `InheritableThreadLocal` values. Workers can run several tasks,
+so clear any thread-local values your code sets before the task ends.
 
 - `virtualThreads()` runs each busy key on its own virtual thread. A blocking task holds up only its key. The first
   task runs directly. Each key gets a single waiting queue only when more tasks arrive while it is busy.

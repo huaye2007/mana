@@ -120,7 +120,8 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   Business code follows the same routing and ordering rules with virtual threads and fixed platform threads.
   The virtual thread executor caches one entry per key and allocates its waiting queue on demand. Idle entries expire.
   Only the three-argument `virtualThreads` can limit the number of cached keys. Both built-in executors
-  start each task with a clear interrupt status.
+  start each task with a clear interrupt status. Bind each task's context with `ScopedValue`. Disable
+  `InheritableThreadLocal` inheritance on threads created by the runtime, its built-in executors and GameTimer.
   Player requests, events, timers, HTTP and RPC (through the application's own RpcHandler) all run through
   `GameRuntime.execute`. Tasks with the same `(domain, routeKey)` run one at a time in submission order.
   Work that comes back from another route (a visit to another player's route) goes on

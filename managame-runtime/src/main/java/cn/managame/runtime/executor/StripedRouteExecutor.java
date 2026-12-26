@@ -104,7 +104,7 @@ final class StripedRouteExecutor implements RouteExecutor {
         private volatile Chunk tail = head;
         private volatile boolean sleeping;
 
-        Stripe(String name) { worker = Thread.ofPlatform().name(name).unstarted(this); }
+        Stripe(String name) { worker = Thread.ofPlatform().inheritInheritableThreadLocals(false).name(name).unstarted(this); }
 
         long completed() { return read.get(CURSOR); }
 

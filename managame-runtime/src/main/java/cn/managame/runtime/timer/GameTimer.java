@@ -82,7 +82,7 @@ public final class GameTimer implements AutoCloseable {
     public GameTimer(GameRuntime runtime, Duration tick) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
         if (tick.toMillis() < 1) throw new IllegalArgumentException("tick must be at least one millisecond");
-        wheel = new HashedWheelTimer(Thread.ofPlatform().name("game-timer").daemon().factory(),
+        wheel = new HashedWheelTimer(Thread.ofPlatform().inheritInheritableThreadLocals(false).name("game-timer").daemon().factory(),
                 tick.toNanos(), TimeUnit.NANOSECONDS, WHEEL_SIZE, false, -1);
         unsubscribe = GameTime.onChange(this::clockChanged);
     }

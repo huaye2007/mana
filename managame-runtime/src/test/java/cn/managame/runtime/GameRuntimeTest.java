@@ -115,6 +115,21 @@ class GameRuntimeTest {
         assertThrows(IllegalStateException.class, Context::current);
     }
 
+    @ParameterizedTest(name = "{0}") @MethodSource("executors")
+    void workersBindTheTaskContextWithoutInheritingCallerLocals(String name, Supplier<RouteExecutor> executor) throws Exception {
+        record Seen(Context context, String inherited) {}
+        BlockingQueue<Seen> seen = new LinkedBlockingQueue<>();
+        GameContext player = GameContext.of(PLAYER, 7);
+        var local = new InheritableThreadLocal<String>();
+        local.set("caller");
+        try (GameRuntime runtime = runtime(executor)) {
+            runtime.execute(player, task -> seen.add(new Seen(Context.current(), local.get())));
+            assertEquals(new Seen(player, null), seen.poll(5, TimeUnit.SECONDS));
+        } finally {
+            local.remove();
+        }
+    }
+
     @Test void exceptionsGoToTheErrorHandlerAndLaterTasksStillRun() throws Exception {
         BlockingQueue<Object> errors = new LinkedBlockingQueue<>();
         CountDownLatch later = new CountDownLatch(1);

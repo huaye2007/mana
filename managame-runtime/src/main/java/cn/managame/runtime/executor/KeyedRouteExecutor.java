@@ -34,11 +34,11 @@ final class KeyedRouteExecutor implements RouteExecutor {
     private volatile boolean shutdown;
 
     KeyedRouteExecutor(String name, int maxPendingPerKey, Duration idleTimeout, int maxKeys) {
-        threads = Thread.ofVirtual().name(name + "-", 0).factory();
+        threads = Thread.ofVirtual().inheritInheritableThreadLocals(false).name(name + "-", 0).factory();
         this.maxPendingPerKey = maxPendingPerKey;
         this.maxKeys = maxKeys;
         idleTimeoutNanos = idleTimeout.toNanos();
-        sweeper = Thread.ofVirtual().name(name + "-sweeper").start(this::sweepUntilShutdown);
+        sweeper = Thread.ofVirtual().inheritInheritableThreadLocals(false).name(name + "-sweeper").start(this::sweepUntilShutdown);
     }
 
     @Override public void execute(long routeKey, Runnable task) { add(routeKey, task, maxPendingPerKey, maxKeys); }
