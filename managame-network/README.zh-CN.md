@@ -115,7 +115,7 @@ ConnectionInitializer.ws(config)...
 Connection 怎么创建、怎么获取，都由 `ConnectionMapper` 决定，框架自己不持有 Connection：
 
 - `create(channel)`：每个 channel 建连完成时调用一次，返回值交给 `onActive`。可以新建，也可以返回已有对象（如断线重连时恢复会话）。抛异常或返回 null 时关闭连接，不触发 `onActive`。
-- `get(channel)`：之后的每次回调（`onRead`/`onEvent`/`onException`/`onInActive`）都通过它取 Connection，所以连接存续期间映射可以随时改变；返回 null 时跳过该次回调并释放消息，连接保持打开。
+- 后续回调（`onRead`、`onEvent`、`onException`、`onInActive`）都通过 `get(channel)` 取 Connection，映射可以随时改变。管线异常只查询一次映射，将结果交给 `onException`。没有映射时跳过回调，收到的消息仍会释放，遇到管线异常则关闭连接。
 - `remove(channel)` 在 `onInActive` 之后立即调用。如果 `create` 保存映射后抛异常或返回 null，关闭前也会调用 `remove` 回滚映射，此时不触发上线和下线回调。移除后 `get` 应返回 null。
 
 三个方法都在该 channel 的 EventLoop 上被调用。框架本身不保存任何连接状态，"是否已建连、是否已断开"都以 `get` 的结果为准：`create` 之前和 `remove` 之后取不到，就没有回调；此时发生的异常会直接关闭 channel。

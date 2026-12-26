@@ -129,6 +129,29 @@ class ConnectionMapperTest {
         }
     }
 
+    @Test void aPipelineExceptionUsesOneMappingLookup() throws Exception {
+        AtomicInteger lookups = new AtomicInteger();
+        SessionTable mapper = new SessionTable() {
+            @Override public Connection get(Channel channel) {
+                lookups.incrementAndGet();
+                return super.get(channel);
+            }
+        };
+        RecordingHandler handler = new RecordingHandler();
+        try (NetworkServer server = serve(ConnectionInitializer.tcp().connectionMapper(mapper).handler(handler));
+             TestClient client = new TestClient(server.port(), p -> {})) {
+            assertEquals("active", handler.next());
+            Channel channel = ((GameSession) handler.connections.take()).channel();
+            channel.pipeline().fireExceptionCaught(new IllegalStateException("test"));
+            assertEquals("exception:IllegalStateException", handler.next());
+            assertEquals(1, lookups.get());
+            mapper.sessions.remove(channel.id());
+            channel.pipeline().fireExceptionCaught(new IllegalStateException("unmapped"));
+            assertTrue(client.awaitClosed());
+            assertTrue(handler.events.isEmpty());
+        }
+    }
+
     @Test void aMappingPublishedBeforeCreateFailsIsRemovedWithoutCallbacks() throws Exception {
         for (boolean throwsException : new boolean[] {true, false}) {
             SessionTable mapper = new SessionTable() {

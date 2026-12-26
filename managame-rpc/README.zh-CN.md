@@ -56,6 +56,8 @@ worldPeer.call(RpcRequest.of(RANK_OF, playerId, body), (request, response) -> {
 | `peer.notify(notify)` | 没有应答；返回 network 的 `WriteStatus`：`ACCEPTED`；连接繁忙时为 `NOT_WRITABLE`；没有可用连接、对端已被移除或本节点已关闭时为 `INACTIVE` |
 | `node.broadcast(peers, notify)` | 给每个对端各发一个通知，共用同一个 body；返回被接收的个数 |
 
+广播遇到 `null` 对端时会停止并抛出 `NullPointerException`，此前已提交的发送仍然有效。即使广播失败，节点也会释放自己持有的通知引用。
+
 ### 选哪条连接
 
 对端的连接数由发起连接的一方决定，每条连接占一个槽；双方都从握手里得知每条连接的槽号。
@@ -284,6 +286,7 @@ RpcPeer peer = node.createPeer(1, address);
   - 本节点已关闭；
   - 准入检查拒绝；
   - 连进来的是某个对端的旧实例，而它的更新实例正在线。
+- 任一方的握手写入被拒时，会关闭这条连接，主动方按原策略重连。被拒的连接不会触发 `onConnected`，也不会替换在线实例或让旧实例的等待调用失败。
 - **心跳。** 心跳由主动连接的一方负责：每隔一个心跳间隔（默认 5 秒）发一个心跳，被连接方收到后立即回一个。双方各自每隔一个自己的间隔检查一次这段时间有没有收到任何数据；连续三次都没收到，就关闭连接，比如对端机器宕机但没有关闭连接的情况。所以集群里各节点用同一个心跳间隔。本节点主动建立的连接随后会重连。始终没有完成握手的连接，也按同样的规则关闭。读数据时只打一个标记，不为每条消息取时间戳。
 
 每个节点只有一个时间轮，每 10 毫秒走一格，节点的所有定时都靠它：每个调用的超时，以及每条连接的心跳。心跳本身在该连接的 EventLoop 上执行。
@@ -323,7 +326,7 @@ RpcPeer peer = node.createPeer(1, address);
 | 指标 | 类型 | 回答的问题 |
 | --- | --- | --- |
 | `managame.rpc.bytes.read`、`managame.rpc.bytes.written` | counter | 所有连接上 RPC 帧的字节数 |
-| `managame.rpc.handshakes.refused` | counter | 被拒绝的连接，带 `reason` 标签：`protocol`、`version`、`identity`、`admission`、`instance` 或 `closed` |
+| `managame.rpc.handshakes.refused` | counter | `reason` 标签取值为 `protocol`、`version`、`identity`、`admission`、`instance`、`write`（本地握手写入被拒）或 `closed` |
 | `managame.rpc.connections.heartbeat_lost` | counter | 因连续三个心跳间隔没收到数据而关闭的连接数 |
 | `managame.rpc.timer.pending` | gauge | 时间轮上等待的超时任务数 |
 | `managame.network.eventloop.pending_tasks` | gauge | 积压最多的 EventLoop 的待执行任务数，带 `group` 标签：`rpc`，接受连接用单独的 EventLoop 时还有 `rpc-accept` |

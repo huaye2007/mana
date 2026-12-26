@@ -13,7 +13,6 @@ import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpStatusClass;
-import io.netty.util.ReferenceCountUtil;
 import java.lang.System.Logger.Level;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
@@ -78,8 +77,7 @@ public final class HttpRequestContext implements RequestContext {
     @Override public boolean reply(Object result) {
         HttpCodec encoder = (HttpCodec) CODEC.getAndSet(this, null);
         if (encoder == null) {
-            while (result instanceof HttpResult wrapped) result = wrapped.data();
-            ReferenceCountUtil.release(result);
+            HttpResult.release(result);
             return false;
         }
         if (result == null) return exchange.respond(HttpResponseStatus.OK);

@@ -4,6 +4,7 @@ import static cn.managame.FrameworkErrorCodes.RPC_HANDLER_ERROR;
 
 import cn.managame.network.connection.Connection;
 import cn.managame.network.connection.ConnectionHandler;
+import cn.managame.network.connection.WriteStatus;
 import cn.managame.rpc.Refusal.Reason;
 import cn.managame.rpc.RpcCodec.Handshake;
 import cn.managame.rpc.RpcCodec.Heartbeat;
@@ -37,8 +38,12 @@ final class RpcConnectionHandler implements ConnectionHandler {
     /** The dialing side speaks first, naming its slot and its connections. */
     @Override public void onActive(Connection connection) {
         if (connection.get(DIALED) instanceof RpcPeer dialed) {
-            if (node.isDialing(dialed)) sendHandshake(connection, connection.get(SLOT), dialed.slotCount());
-            else connection.close();
+            if (!node.isDialing(dialed)) {
+                connection.close();
+                return;
+            }
+            WriteStatus status = node.writeHandshake(connection, connection.get(SLOT), dialed.slotCount());
+            if (status != WriteStatus.ACCEPTED) refuse(connection, Refusal.write(status));
         }
     }
 
@@ -91,13 +96,19 @@ final class RpcConnectionHandler implements ConnectionHandler {
         }
         if (node.isClosed()) return new Refusal(Reason.CLOSED, "this node is closed");
         if (!authenticate(connection, theirs)) return new Refusal(Reason.ADMISSION, "node " + id + " was not admitted");
-        if (dialed != null) return dialed.addConnection(connection, theirs, connection.get(SLOT), () -> {});
+        if (dialed != null) return dialed.addConnection(connection, theirs);
 
-        RpcPeer peer = node.inboundPeer(id);
-        if (peer == null) return new Refusal(Reason.CLOSED, "this node is closed");
+        RpcPeer peer = node.peer(id);
+        if (peer == null) {
+            // Avoid registering a new peer and its meters on an already unwritable channel.
+            if (!connection.isActive()) return Refusal.write(WriteStatus.INACTIVE);
+            if (!connection.isWritable()) return Refusal.write(WriteStatus.NOT_WRITABLE);
+            peer = node.inboundPeer(id);
+            if (peer == null) return new Refusal(Reason.CLOSED, "this node is closed");
+        }
         if (peer.isOutbound())
             return new Refusal(Reason.IDENTITY, "node " + id + " dials in, but this node dials it; only one of two nodes may dial the other");
-        return peer.addConnection(connection, theirs, theirs.slot(), () -> sendHandshake(connection, theirs.slot(), theirs.slots()));
+        return peer.addConnection(connection, theirs);
     }
 
     private boolean authenticate(Connection connection, Handshake theirs) {
@@ -108,10 +119,6 @@ final class RpcConnectionHandler implements ConnectionHandler {
             LOG.log(Level.ERROR, "The RPC authenticator failed on node " + theirs.nodeId(), e);
             return false;
         }
-    }
-
-    private void sendHandshake(Connection connection, int slot, int slots) {
-        RpcCodec.write(connection, new Handshake(RpcCodec.VERSION, node.nodeId(), node.incarnation(), slot, slots, node.metadata()));
     }
 
     private void dispatch(RpcPeer peer, Connection connection, Object msg) {

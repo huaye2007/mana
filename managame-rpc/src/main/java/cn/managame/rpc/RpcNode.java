@@ -4,8 +4,9 @@ import static cn.managame.FrameworkErrorCodes.HANDLER_NOT_FOUND;
 
 import cn.managame.Metadata;
 import cn.managame.metrics.Metrics;
-import cn.managame.network.internal.GuardedMetrics;
+import cn.managame.network.connection.Connection;
 import cn.managame.network.connection.WriteStatus;
+import cn.managame.network.internal.GuardedMetrics;
 import cn.managame.network.netty.ClientBatch;
 import cn.managame.network.netty.ConnectionInitializer;
 import cn.managame.network.netty.NetworkClient;
@@ -266,6 +267,7 @@ public final class RpcNode implements AutoCloseable {
      * which is not copied, and releases it afterwards. Returns how many peers' connections accepted it.
      *
      * @throws IllegalArgumentException when the notify is larger than the largest frame, after releasing it
+     * @throws NullPointerException if a peer is null. Earlier sends stand and the notify is released.
      */
     public int broadcast(Collection<RpcPeer> peers, RpcNotify notify) {
         Objects.requireNonNull(notify, "notify");
@@ -273,7 +275,10 @@ public final class RpcNode implements AutoCloseable {
         try {
             if (!RpcCodec.fits(notify, maxFrameLength))
                 throw new IllegalArgumentException("Notify " + notify.command() + " is larger than the largest frame, " + maxFrameLength + " bytes");
-            for (RpcPeer peer : peers) if (peer.notify(notify.retainedDuplicate()) == WriteStatus.ACCEPTED) sent++;
+            for (RpcPeer peer : peers) {
+                Objects.requireNonNull(peer, "peer");
+                if (peer.notify(notify.retainedDuplicate()) == WriteStatus.ACCEPTED) sent++;
+            }
         } finally {
             notify.release();
         }
@@ -323,6 +328,10 @@ public final class RpcNode implements AutoCloseable {
     /** Closed: it takes no new peers, and calls fail. */
     boolean isClosed() { return closed; }
 
+    WriteStatus writeHandshake(Connection connection, int slot, int slots) {
+        return RpcCodec.write(connection, new RpcCodec.Handshake(RpcCodec.VERSION, nodeId, incarnation, slot, slots, metadata));
+    }
+
     /** An early connection must not introduce a peer whose remaining dials failed to start. */
     boolean isDialing(RpcPeer peer) {
         if (peers.get(peer.nodeId()) == peer) return !closed;
@@ -331,11 +340,9 @@ public final class RpcNode implements AutoCloseable {
 
     /** Publish new peers before close visits them, even when authentication overlapped shutdown. */
     RpcPeer inboundPeer(int nodeId) {
-        RpcPeer known = peers.get(nodeId);
-        if (known != null) return known;
         synchronized (lifecycle) {
             if (closed) return null;
-            known = peers.get(nodeId);
+            RpcPeer known = peers.get(nodeId);
             return known != null ? known : addPeer(nodeId, null, 0);
         }
     }

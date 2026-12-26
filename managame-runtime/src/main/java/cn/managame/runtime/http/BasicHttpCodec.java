@@ -33,7 +33,10 @@ final class BasicHttpCodec implements HttpCodec {
 
     @Override public FullHttpResponse encode(Object result) {
         return switch (result) {
-            case HttpResult failed when failed.code() != SUCCESS -> failure(failed.code(), failed.msg());
+            case HttpResult failed when failed.code() != SUCCESS -> {
+                HttpResult.release(failed.data());
+                yield failure(failed.code(), failed.msg());
+            }
             case HttpResult empty when empty.data() == null -> text(HttpResponseStatus.OK, empty.msg());
             case HttpResult success -> encode(success.data());
             case CharSequence text -> text(HttpResponseStatus.OK, text.toString());

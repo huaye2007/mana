@@ -2,6 +2,7 @@ package cn.managame.runtime.timer;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -17,6 +18,11 @@ import cn.managame.runtime.GameRuntimeException;
 import cn.managame.runtime.GameTask;
 import cn.managame.runtime.RequestContext;
 import cn.managame.runtime.TaskInterceptor;
+import cn.managame.runtime.annotation.Domain;
+import cn.managame.runtime.annotation.HandleMethod;
+import cn.managame.runtime.dispatch.Dispatcher;
+import cn.managame.runtime.dispatch.HandleContext;
+import cn.managame.runtime.dispatch.HandleResult;
 import cn.managame.runtime.executor.RouteExecutor;
 import cn.managame.runtime.executor.RouteExecutors;
 import cn.managame.runtime.time.GameTime;
@@ -40,6 +46,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class GameTimerTest {
     private static final int PLAYER = 1, WORLD = 2;
@@ -168,6 +176,38 @@ class GameTimerTest {
         assertTrue(behind.await(5, TimeUnit.SECONDS));
         assertEquals(List.of(true, true, true), stopped);
         assertEquals(0, fired.get(), "what waited on the route found its timer cancelled");
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void aCancelledTimeoutCannotReachInterceptorsAndAnswerTheRequest(boolean virtual) throws Exception {
+        RouteExecutor executor = virtual ? RouteExecutors.virtualThreads() : RouteExecutors.striped(1);
+        AtomicInteger requests = new AtomicInteger();
+        TaskInterceptor gate = new TaskInterceptor() {
+            @Override public boolean before(Context context) {
+                return !(context instanceof RequestContext) || requests.incrementAndGet() == 1;
+            }
+        };
+        BlockingQueue<HandleResult> answers = new LinkedBlockingQueue<>();
+        try (var game = GameRuntime.builder().domain(PLAYER, executor).intercept(List.of(gate)).build();
+             var clock = new GameTimer(game, Duration.ofMillis(1))) {
+            @Domain(value = PLAYER, routeKey = 7) class Lookup {
+                @HandleMethod void lookup(HandleContext request, String message) throws InterruptedException {
+                    Scheduled timeout = clock.after(request, Duration.ZERO, c -> c.fail(10_001));
+                    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                    while (executor.pending() < 2 && System.nanoTime() < deadline) Thread.sleep(1);
+                    assertEquals(2, executor.pending(), "the timeout is waiting behind this task");
+                    assertTrue(timeout.cancel());
+                    game.execute(GameContext.copyOf(request), _ -> request.reply("done"));
+                }
+            }
+            Dispatcher.builder(game).register(List.of(new Lookup())).build()
+                    .dispatch(GameContext.of(PLAYER, 7), "lookup", answers::add);
+            HandleResult answer = answers.poll(5, TimeUnit.SECONDS);
+            assertNotNull(answer);
+            assertEquals("done", answer.data(), answer::toString);
+        }
+        assertEquals(1, requests.get());
+        assertTrue(answers.isEmpty());
     }
 
     @Test void aPeriodicTaskSlowerThanItsPeriodSkipsFiringsRatherThanFillItsRoute() throws Exception {

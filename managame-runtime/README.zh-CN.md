@@ -83,7 +83,7 @@ runtime.call(PLAYER, 1002L, playerService::getLevel)
 - 正常返回（包括 `null`）只调用 `onResult`。目标方法抛异常时只调用 `onFailure`，参数是原始异常。两个回调都在调用方的原路由、原上下文中执行。
 - 提供 `onFailure` 后，由业务负责应答原请求。目标任务的拦截器和 runtime 的 `errorHandler` 仍能看到原始异常。回调自身抛异常时按普通任务异常处理。
 - 拦截器拒绝目标任务时，两个回调都不执行，原请求以 `RUNTIME_EXECUTION_ERROR` 失败。路由参数错误仍由调用方同步捕获。
-- 默认失败应答本身抛出异常时，错误处理器收到的仍是目标方法的原始异常，调用它的 `getSuppressed()` 可以查看应答异常。
+- 如果发送默认失败应答或将 `onFailure` 提交到原路由时抛出异常，错误处理器收到的仍是目标方法的原始异常。调用它的 `getSuppressed()` 可以查看应答或提交异常。
 
 如果无需回到原路由处理结果，直接使用 `runtime.execute(context, task)` 即可。在虚拟线程路由上，查数据库这类阻塞调用只会卡住自己的键，可以直接调用。
 
@@ -163,6 +163,8 @@ class Rankings {
 | `@Cron(domain, routeKey, value)` | 按日历时间执行，必须指定非零固定键。见[定时任务](#定时任务) | `GameTimer` |
 
 大多数处理器只需要消息。`@HandleMethod` 和 `@EventMethod` 按运行时类型精确匹配，注册时只接受具体类或数组，拒绝基本类型、接口和抽象类。整数消息请使用 `Integer`。HTTP 按请求方法和路径匹配，编解码器可以为基本类型参数提供包装值。需要读取上下文字段或稍后应答的处理器可以在消息前加一个上下文参数。
+
+重写泛型父类的处理方法时，在子类的具体方法上标注处理器注解。框架只注册该方法对应的消息类型，编译器生成的桥接方法和被重写的父类方法不会重复注册。
 
 `@HandleMethod` 返回 `HandleResult`，`@HttpMethod` 返回 `HttpResult`、编解码器能写出的自定义类型或 `FullHttpResponse`。两者只有声明为 void 时才能稍后通过上下文应答。有返回类型的方法返回 null 是 bug，以 `RUNTIME_EXECUTION_ERROR` 应答，并交给错误处理器。注册时方法被编译成 method handle，调用时不走反射。缺少 `@Domain`、参数不对、`@HandleMethod` 返回其他类型、消息里没有 `routeKey` 指定的成员、同一个消息有两个处理器或上下文类型不兼容时，注册会抛 `IllegalArgumentException`。
 
@@ -366,7 +368,7 @@ timer.close();
 - `after` 和 `at` 只触发一次，路由已满也能提交。到期时 runtime 已经关闭则无法提交。
 - 任务拦截器拒绝某次触发时，在原路由调用 `GameTask.refused`。如果 runtime 拒绝提交，回调在定时器线程执行，只能做非阻塞清理。周期任务后续仍可触发。主动取消、上次尚未完成或时间轮延迟而跳过的触发都不会执行 `run` 或 `refused`。
 - `close()` 之后仍然可以设定时器：拿到的是已取消的定时器，永远不会触发，所以应用关闭期间还在收尾的任务不会因为定时器先关了而失败。
-- 在定时器自己的路由上取消后，它不会再执行，已经排在路由上的那次也不会，所以关闭副本的任务取消心跳后就不用再管了。在别的线程上取消时，`cancel` 返回的同时可能正好有一次开始执行。
+- 在定时器自己的路由上取消后，它不会再执行。在队列中等待时被取消的任务也会跳过任务拦截器，避免已取消的超时任务通过拦截器应答原请求。在别的线程上取消时，`cancel` 返回的同时可能正好有一次开始执行。
 
 ### 按键管理的定时器
 
@@ -462,7 +464,9 @@ NetworkServer.start(8080, HttpInitializer.http().contextPath("/admin").handler(r
 - `HttpResult` 的字段是 `code`、`data` 和 `msg`（给调用方看的文案），用 `HttpResult.ok(data)` 和 `HttpResult.fail(code, msg)` 创建。它和其它返回值一样经过编解码器，所以 JSON 库不用额外处理就能写成 `{code, data, msg}`。
 - 失败一律交给编解码器的 `encodeFailure`，与接口的返回类型无关：任务被拒绝、抛异常、在上下文上 `fail` 都是如此。接口要用自己的类型应答失败时，直接返回该类型。任务被拒绝时接口根本没有运行，所以仍是编解码器的格式。
 
-**编解码器**：`HttpCodec` 负责读取参数、写出结果和失败响应。参数是 `FullHttpRequest` 的接口直接拿到请求本身，返回 `FullHttpResponse` 的原样发送，这两种都不经过编解码器，不管配的是哪个。默认的 `HttpCodec.basic()` 把 `String` 参数读成 UTF-8 请求体，`byte[]` 读成请求体字节；写出时文本按 UTF-8 `text/plain`，`byte[]` / `ByteBuf` 按 `application/octet-stream`，`HttpResult` 写出它的 data，失败时按失败响应写出，msg 作为文本；接口参数是其它类型时 `build()` 直接报错。需要 JSON 时用自己的库实现：
+**编解码器**负责读取参数、写出结果和失败响应。参数是 `FullHttpRequest` 的接口直接拿到请求本身，返回 `FullHttpResponse` 的原样发送，这两种都不经过编解码器。
+
+默认的 `HttpCodec.basic()` 把 `String` 参数读成 UTF-8 请求体，`byte[]` 读成请求体字节。写出时文本按 UTF-8 `text/plain`，`byte[]` 和 `ByteBuf` 按 `application/octet-stream`。`HttpResult` 成功时写出 `data`，失败时把 `msg` 作为文本写出，并释放丢弃的 `data` 中由它持有的那份引用，例如 `ByteBuf`。使用默认编解码器时，接口参数类型不受支持会在 `build()` 时报错。需要 JSON 时，可以用自己的库实现 `HttpCodec`。
 
 ```java
 class JsonCodec implements HttpCodec {

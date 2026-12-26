@@ -300,22 +300,31 @@ public final class RpcPeer {
     void dial(List<NetworkClient> clients) { this.clients = clients; }
 
     /**
-     * Adds a connection that completed its handshake with an instance of the peer, in {@code slot}, unless refused:
+     * Adds a connection that completed its handshake with an instance of the peer, unless refused:
      * when the peer was removed or the node closed, an older instance dials while a newer one is connected, or the
      * connections of one instance disagree on their number. A newer instance than the one known replaces it: the
-     * old one's connections close and its waiting calls fail, as it cannot answer them. {@code beforeJoining} runs
-     * once the connection is accepted and before anyone can use it. Returns why the connection was refused, or null.
+     * old one's connections close and its waiting calls fail, as it cannot answer them. The handshake reply must be
+     * accepted before changing the connected instance. Returns why the connection was refused, or null.
      */
-    Refusal addConnection(Connection connection, Handshake theirs, int slot, Runnable beforeJoining) {
+    Refusal addConnection(Connection connection, Handshake theirs) {
         Connection lingering;
         synchronized (this) {
             if (removed || node.isClosed()) return new Refusal(Reason.CLOSED, "node " + nodeId + " was removed, or this node closed");
             Instance current = instance;
-            if (theirs.incarnation() != current.incarnation()) {
-                Connection[] old = current.slots();
-                boolean connected = connectionCount(old) > 0;
-                if (connected && theirs.incarnation() < current.incarnation())
-                    return new Refusal(Reason.INSTANCE, "an older instance of node " + nodeId + " dials while a newer one is connected");
+            Connection[] old = current.slots();
+            boolean changed = theirs.incarnation() != current.incarnation();
+            boolean connected = changed && connectionCount(old) > 0;
+            if (connected && theirs.incarnation() < current.incarnation())
+                return new Refusal(Reason.INSTANCE, "an older instance of node " + nodeId + " dials while a newer one is connected");
+            if (!changed && !outbound && theirs.slots() != old.length)
+                return new Refusal(Reason.INSTANCE, "node " + nodeId + " opens " + theirs.slots() + " connections, after " + old.length);
+            int slot = outbound ? connection.get(RpcConnectionHandler.SLOT) : theirs.slot();
+            if (!outbound) {
+                WriteStatus status = node.writeHandshake(connection, slot, theirs.slots());
+                if (status != WriteStatus.ACCEPTED) return Refusal.write(status);
+                connection.set(RpcConnectionHandler.SLOT, slot);
+            }
+            if (changed) {
                 boolean replaced = current.incarnation() != 0;
                 if (replaced) {
                     if (connected) LOG.log(Level.WARNING, "A new instance of node " + nodeId + " replaces the connected one");
@@ -332,12 +341,8 @@ public final class RpcPeer {
                 // made from now on, as by the handler hearing it connect, is the new instance's and stays.
                 for (Connection up : old) if (up != null) up.close();
                 if (replaced) pending.failAll(RPC_UNAVAILABLE);
-            } else if (!outbound && theirs.slots() != current.slots().length) {
-                return new Refusal(Reason.INSTANCE, "node " + nodeId + " opens " + theirs.slots() + " connections, after " + current.slots().length);
             }
             metadata = theirs.metadata();
-            beforeJoining.run();
-            if (!outbound) connection.set(RpcConnectionHandler.SLOT, slot);
             connection.set(SESSION, current.session());
             connection.set(KEY, this);
             Connection[] slots = current.slots().clone();
