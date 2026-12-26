@@ -3,6 +3,7 @@ package cn.managame.runtime.http;
 import static cn.managame.FrameworkErrorCodes.RUNTIME_CLOSED;
 import static cn.managame.FrameworkErrorCodes.RUNTIME_EXECUTION_ERROR;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import cn.managame.FrameworkErrorCodes;
@@ -31,7 +32,15 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -53,6 +62,7 @@ class HttpRoutesTest {
             .domain(GUILD, RouteExecutors.virtualThreads())
             .domain(WORLD, RouteExecutors.striped(1))
             .domain(ROOM, RouteExecutors.striped(1))
+            .businessIdDomains(List.of(PLAYER))
             .build();
     private NetworkServer server;
 
@@ -161,7 +171,10 @@ class HttpRoutesTest {
 
     @Test void aMissingRouteIsRejectedAtRegistration() {
         @Domain(ROOM) class RoomAdmin { @HttpMethod("/room") String room(String body) { return "unreachable"; } }
+        @Domain(PLAYER) class PlayerOnly { @HttpMethod("/player") String player(String body) { return "unreachable"; } }
         assertThrows(IllegalArgumentException.class, () -> HttpRoutes.builder(runtime).register(List.of(new RoomAdmin())));
+        assertThrows(IllegalArgumentException.class, () -> HttpRoutes.builder(runtime).register(List.of(new PlayerOnly())),
+                "even a business id domain needs an explicit key for HTTP");
     }
 
     @Test void aPathCanStillSelectAnEndpointWithAPrimitiveArgument() throws Exception {
@@ -390,7 +403,7 @@ class HttpRoutesTest {
         }
     }
 
-    @Test void aRequestIsReleasedHoweverItsTaskEnds() throws Exception {
+    @Test void aRefusalEncodesOnlyTheFirstFailureAndReleasesTheRequest() throws Exception {
         TaskInterceptor gate = new TaskInterceptor() {   // told by the query what to do with the request
             @Override public boolean before(Context context) {
                 if (!(context instanceof HttpRequestContext request)) return true;
@@ -401,6 +414,7 @@ class HttpRoutesTest {
             }
         };
         AtomicReference<FullHttpRequest> seen = new AtomicReference<>();
+        List<Integer> failures = new CopyOnWriteArrayList<>();
         try (GameRuntime gated = GameRuntime.builder().domain(WORLD, RouteExecutors.striped(1))
                 .intercept(List.of(gate)).errorHandler((context, cause) -> {}).build()) {
             HttpCodec seeing = new HttpCodec() {   // sees every request, also one the runtime refuses
@@ -409,6 +423,10 @@ class HttpRoutesTest {
                     return HttpCodec.basic().decode(request, type);
                 }
                 @Override public FullHttpResponse encode(Object result) throws Exception { return HttpCodec.basic().encode(result); }
+                @Override public FullHttpResponse encodeFailure(int code, String[] args) throws Exception {
+                    failures.add(code);
+                    return HttpCodec.super.encodeFailure(code, args);
+                }
             };
             serve(HttpRoutes.builder(gated).codec(seeing).register(List.of(new WorldAdmin())).build());
             assertEquals(200, send("POST", "/size", "abc").statusCode());
@@ -417,12 +435,57 @@ class HttpRoutesTest {
             assertReleased(seen.get());
             assertEquals(500, send("POST", "/size?stop=refuse", "abc").statusCode());
             assertReleased(seen.get());
+            assertEquals(List.of(RUNTIME_EXECUTION_ERROR, SOLD_OUT), failures);
+            assertEquals(500, send("POST", "/size?stop=silent", "abc").statusCode());
+            assertReleased(seen.get());
             assertEquals(500, send("POST", "/size?stop=throw", "abc").statusCode());
             assertReleased(seen.get());
             gated.shutdown();
             assertEquals(503, send("POST", "/size", "abc").statusCode());
             assertReleased(seen.get());
+            assertEquals(List.of(RUNTIME_EXECUTION_ERROR, SOLD_OUT, RUNTIME_EXECUTION_ERROR, RUNTIME_EXECUTION_ERROR, RUNTIME_CLOSED), failures);
         }
+    }
+
+    @Test void concurrentAnswersOnlyEncodeOnceAndDuplicateBuffersAreReleased() throws Exception {
+        AtomicInteger encoded = new AtomicInteger();
+        CompletableFuture<HttpRequestContext> captured = new CompletableFuture<>();
+        @Domain(value = WORLD, routeKey = 1) class Async {
+            @HttpMethod("/race") void race(HttpRequestContext context, String body) { captured.complete(context); }
+        }
+        HttpCodec counting = new HttpCodec() {
+            @Override public Object decode(FullHttpRequest request, Type type) { return "x"; }
+            @Override public FullHttpResponse encode(Object result) throws Exception {
+                encoded.incrementAndGet();
+                return HttpCodec.basic().encode(result);
+            }
+            @Override public FullHttpResponse encodeFailure(int code, String[] args) throws Exception { return encode("first"); }
+        };
+        serve(HttpRoutes.builder(runtime).codec(counting).register(List.of(new Async())).build());
+        var response = CLIENT.sendAsync(request("POST", "/race", "x").build(), HttpResponse.BodyHandlers.ofString());
+        HttpRequestContext context = captured.get(5, TimeUnit.SECONDS);
+        try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
+            CyclicBarrier start = new CyclicBarrier(8);
+            List<Future<Boolean>> answers = new ArrayList<>();
+            for (int i = 0; i < start.getParties(); i++) {
+                boolean success = i % 2 == 0;
+                answers.add(threads.submit(() -> {
+                    start.await(5, TimeUnit.SECONDS);
+                    return success ? context.reply("first") : context.fail(SOLD_OUT);
+                }));
+            }
+            int sent = 0;
+            for (Future<Boolean> answer : answers) if (answer.get(5, TimeUnit.SECONDS)) sent++;
+            assertEquals(1, sent);
+        }
+        assertEquals("first", response.get(5, TimeUnit.SECONDS).body());
+        FullHttpResponse raw = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK, Unpooled.buffer(1));
+        var buffer = Unpooled.buffer(1);
+        assertFalse(context.reply(raw));
+        assertFalse(context.reply(HttpResult.ok(buffer)));
+        assertEquals(0, raw.refCnt());
+        assertEquals(0, buffer.refCnt());
+        assertEquals(1, encoded.get());
     }
 
     @Test void aRequestTakenOrResponseGivenAsIsSkipsTheCodec() throws Exception {

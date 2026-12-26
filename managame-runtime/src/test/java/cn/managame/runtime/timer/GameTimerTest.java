@@ -66,12 +66,13 @@ class GameTimerTest {
         assertEquals(1_000_000_000, GameTimer.missedPeriods(due, due.plusSeconds(10), 10));
     }
 
-    @Test void anUnknownDomainFailsBeforeAnyTimerIsScheduled() {
-        GameContext unknown = GameContext.of(99, 1);
-        assertThrows(IllegalArgumentException.class, () -> timer.after(unknown, Duration.ZERO, context -> {}));
-        assertThrows(IllegalArgumentException.class, () -> timer.every(unknown, Duration.ofSeconds(1), context -> {}));
-        assertThrows(IllegalArgumentException.class, () -> timer.at(unknown, 0, context -> {}));
-        assertThrows(IllegalArgumentException.class, () -> timer.cron(unknown, "* * * * * *", context -> {}));
+    @Test void anUnknownDomainOrZeroKeyFailsBeforeAnyTimerIsScheduled() {
+        for (GameContext invalid : List.of(GameContext.of(99, 1), GameContext.of(WORLD, 0))) {
+            assertThrows(IllegalArgumentException.class, () -> timer.after(invalid, Duration.ZERO, context -> {}));
+            assertThrows(IllegalArgumentException.class, () -> timer.every(invalid, Duration.ofSeconds(1), context -> {}));
+            assertThrows(IllegalArgumentException.class, () -> timer.at(invalid, 0, context -> {}));
+            assertThrows(IllegalArgumentException.class, () -> timer.cron(invalid, "* * * * * *", context -> {}));
+        }
     }
 
     @BeforeEach void start() {
@@ -88,7 +89,7 @@ class GameTimerTest {
 
     @Test void runsOnceAfterTheDelayWithItsContext() throws Exception {
         BlockingQueue<Object> seen = new LinkedBlockingQueue<>();
-        GameContext world = GameContext.of(WORLD, 0);
+        GameContext world = GameContext.of(WORLD, 1);
         long start = System.nanoTime();
         Scheduled scheduled = timer.after(world, Duration.ofMillis(100), context -> seen.add(Context.current()));
         assertSame(world, seen.poll(5, TimeUnit.SECONDS));
@@ -112,7 +113,7 @@ class GameTimerTest {
     /** Each firing is a task of its own: what one puts in its context, as an interceptor giving it a trace id, is not the next one's. */
     @Test void eachFiringOfATimerThatRepeatsHasACopyOfItsContext() throws Exception {
         BlockingQueue<String> seen = new LinkedBlockingQueue<>();
-        GameContext world = GameContext.of(WORLD, 0);
+        GameContext world = GameContext.of(WORLD, 1);
         Scheduled ticking = timer.every(world, Duration.ofMillis(20), context -> {
             seen.add("came with " + context.metadata().get(TRACE));
             context.put(TRACE, "put by a firing");
@@ -126,7 +127,7 @@ class GameTimerTest {
     @Test void periodicTimersRepeatUntilCancelled() throws Exception {
         AtomicInteger fired = new AtomicInteger();
         CountDownLatch three = new CountDownLatch(3);
-        Scheduled scheduled = timer.every(GameContext.of(WORLD, 0), Duration.ofMillis(20), context -> {
+        Scheduled scheduled = timer.every(GameContext.of(WORLD, 1), Duration.ofMillis(20), context -> {
             fired.incrementAndGet();
             three.countDown();
         });
@@ -142,7 +143,7 @@ class GameTimerTest {
 
     @Test void aCancelledTimerNeverFires() throws Exception {
         AtomicInteger fired = new AtomicInteger();
-        Scheduled scheduled = timer.after(GameContext.of(WORLD, 0), Duration.ofMillis(100), context -> fired.incrementAndGet());
+        Scheduled scheduled = timer.after(GameContext.of(WORLD, 1), Duration.ofMillis(100), context -> fired.incrementAndGet());
         assertTrue(scheduled.cancel());
         TimeUnit.MILLISECONDS.sleep(200);
         assertEquals(0, fired.get());
@@ -276,7 +277,7 @@ class GameTimerTest {
         AtomicInteger fired = new AtomicInteger();
         CountDownLatch refused = new CountDownLatch(1);
         runtime.close();
-        Scheduled expiry = timer.after(GameContext.of(WORLD, 0), Duration.ZERO, new GameTask<GameContext>() {
+        Scheduled expiry = timer.after(GameContext.of(WORLD, 1), Duration.ZERO, new GameTask<GameContext>() {
             @Override public void run(GameContext context) { fired.incrementAndGet(); }
             @Override public void refused(GameContext context) { refused.countDown(); }
         });
@@ -291,7 +292,7 @@ class GameTimerTest {
         BlockingQueue<Boolean> inherited = new LinkedBlockingQueue<>();
         local.set("caller");
         try (GameTimer wheel = new GameTimer(runtime)) {
-            wheel.after(GameContext.of(WORLD, 0), Duration.ZERO, new GameTask<GameContext>() {
+            wheel.after(GameContext.of(WORLD, 1), Duration.ZERO, new GameTask<GameContext>() {
                 @Override public void run(GameContext context) { throw new AssertionError(); }
                 @Override public void refused(GameContext context) { inherited.add(local.get() != null); }
             });
@@ -302,7 +303,7 @@ class GameTimerTest {
     }
 
     @Test void aTimerSetAfterCloseIsCancelledAndNeverFires() throws Exception {
-        GameContext world = GameContext.of(WORLD, 0);
+        GameContext world = GameContext.of(WORLD, 1);
         AtomicInteger fired = new AtomicInteger();
         List<Throwable> errors = new CopyOnWriteArrayList<>();
         CountDownLatch set = new CountDownLatch(1);
@@ -333,7 +334,7 @@ class GameTimerTest {
     @Test void periodicTimersStopWhenTheRuntimeShutsDown() throws Exception {
         AtomicInteger fired = new AtomicInteger();
         CountDownLatch first = new CountDownLatch(1);
-        Scheduled scheduled = timer.every(GameContext.of(WORLD, 0), Duration.ofMillis(10), context -> {
+        Scheduled scheduled = timer.every(GameContext.of(WORLD, 1), Duration.ofMillis(10), context -> {
             fired.incrementAndGet();
             first.countDown();
         });
@@ -346,7 +347,7 @@ class GameTimerTest {
     @Test void aBrokenRefusalCallbackCannotKeepAPeriodicTimerAliveAfterShutdown() throws Exception {
         runtime.shutdown();
         AtomicInteger refused = new AtomicInteger();
-        Scheduled scheduled = timer.every(GameContext.of(WORLD, 0), Duration.ofMillis(10), new GameTask<GameContext>() {
+        Scheduled scheduled = timer.every(GameContext.of(WORLD, 1), Duration.ofMillis(10), new GameTask<GameContext>() {
             @Override public void run(GameContext context) { throw new AssertionError(); }
             @Override public void refused(GameContext context) {
                 refused.incrementAndGet();
@@ -365,7 +366,7 @@ class GameTimerTest {
         Scheduled[] timers = new Scheduled[players];
         for (int id = 0; id < players; id++)
             // Half a second at least, so that adding and cancelling them all ends before any fires, even on a busy machine.
-            timers[id] = timer.after(GameContext.of(PLAYER, id), Duration.ofMillis(500 + id % 50), context -> {
+            timers[id] = timer.after(GameContext.of(PLAYER, id + 1), Duration.ofMillis(500 + id % 50), context -> {
                 fired.incrementAndGet();
                 kept.countDown();
             });
@@ -377,7 +378,7 @@ class GameTimerTest {
 
     @Test void closingTheTimerCancelsWhatIsPending() throws Exception {
         AtomicInteger fired = new AtomicInteger();
-        Scheduled scheduled = timer.after(GameContext.of(WORLD, 0), Duration.ofMillis(100), context -> fired.incrementAndGet());
+        Scheduled scheduled = timer.after(GameContext.of(WORLD, 1), Duration.ofMillis(100), context -> fired.incrementAndGet());
         timer.close();
         TimeUnit.MILLISECONDS.sleep(200);
         assertEquals(0, fired.get());
@@ -390,13 +391,13 @@ class GameTimerTest {
         @Cron(domain = WORLD, routeKey = 7, value = "* * * * * *")
         void tick(GameContext context) { ran.add("tick on " + Context.current().routeKey() + " as " + context.routeKey()); }
 
-        @Cron(domain = WORLD, value = "* * * * * *")
+        @Cron(domain = WORLD, routeKey = 1, value = "* * * * * *")
         String report() { return ran.add("report") ? "ignored" : null; }
     }
 
     @Test void cronTimersFireWhenTheirExpressionMatchesOnTheirRoute() throws Exception {
         BlockingQueue<Object> seen = new LinkedBlockingQueue<>();
-        GameContext world = GameContext.of(WORLD, 0);
+        GameContext world = GameContext.of(WORLD, 1);
         Scheduled everySecond = timer.cron(world, "* * * * * *", context -> seen.add(Context.current()));
         Object first = seen.poll(3, TimeUnit.SECONDS), second = seen.poll(3, TimeUnit.SECONDS);
         assertEquals(world, first);
@@ -405,7 +406,7 @@ class GameTimerTest {
         assertTrue(everySecond.cancel());
         assertTrue(everySecond.isDone());
         assertThrows(IllegalArgumentException.class, () -> timer.cron(world, "0 0 5 * *", context -> {}));
-        assertThrows(IllegalArgumentException.class, () -> timer.cron(GameContext.of(99, 0), "* * * * * *", context -> {}));
+        assertThrows(IllegalArgumentException.class, () -> timer.cron(GameContext.of(99, 1), "* * * * * *", context -> {}));
     }
 
     /** A running clock that now shows {@code time} in Shanghai, in {@code zone}. */
@@ -419,7 +420,7 @@ class GameTimerTest {
         BlockingQueue<String> fired = new LinkedBlockingQueue<>();
         try {
             GameTime.setClock(clockAt("2026-11-01T04:59:58", ZoneOffset.UTC));   // 20:59:58 in the game's zone
-            timer.cron(GameContext.of(WORLD, 0), "0 0 5 * * *", context -> fired.add("five"));
+            timer.cron(GameContext.of(WORLD, 1), "0 0 5 * * *", context -> fired.add("five"));
             GameTime.setZone(ZoneId.of("Asia/Shanghai"));
             assertEquals("five", fired.poll(4, TimeUnit.SECONDS), "rescheduled for five in Shanghai, two seconds away");
             GameTime.setClock(Clock.fixed(Instant.parse("2026-10-31T20:59:58Z"), ZoneId.of("Asia/Shanghai")));
@@ -445,12 +446,13 @@ class GameTimerTest {
     @Test void registerRefusesBadCronMethodsAndThenSchedulesNothing() throws Exception {
         AtomicInteger good = new AtomicInteger();
         class Broken {
-            @Cron(domain = WORLD, value = "* * * * * *") void aGoodOne() { good.incrementAndGet(); }
-            @Cron(domain = WORLD, value = "* * * * *") void zBadExpression() {}
+            @Cron(domain = WORLD, routeKey = 1, value = "* * * * * *") void aGoodOne() { good.incrementAndGet(); }
+            @Cron(domain = WORLD, routeKey = 1, value = "* * * * *") void zBadExpression() {}
         }
-        class TakesAMessage { @Cron(domain = WORLD, value = "* * * * * *") void run(String message) {} }
-        class UnknownDomain { @Cron(domain = 99, value = "* * * * * *") void run() {} }
-        for (Object bad : List.of(new Broken(), new TakesAMessage(), new UnknownDomain()))
+        class TakesAMessage { @Cron(domain = WORLD, routeKey = 1, value = "* * * * * *") void run(String message) {} }
+        class UnknownDomain { @Cron(domain = 99, routeKey = 1, value = "* * * * * *") void run() {} }
+        class ZeroKey { @Cron(domain = WORLD, routeKey = 0, value = "* * * * * *") void run() {} }
+        for (Object bad : List.of(new Broken(), new TakesAMessage(), new UnknownDomain(), new ZeroKey()))
             assertThrows(IllegalArgumentException.class, () -> timer.register(List.of(bad)), bad.getClass().getSimpleName());
         TimeUnit.MILLISECONDS.sleep(1500);
         assertEquals(0, good.get(), "the good method of a refused object was not scheduled");

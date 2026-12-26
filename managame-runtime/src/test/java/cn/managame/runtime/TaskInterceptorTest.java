@@ -135,7 +135,7 @@ class TaskInterceptorTest {
 
     @AfterEach void stop() { runtime.close(); }
 
-    /** Dispatches and waits for the answer, then for the task on the source's route to end, afters included. */
+    /** Dispatches and waits for the answer, then for the task on the handler's route to end, afters included. */
     private String ask(Context source, Object message) throws InterruptedException {
         dispatcher.dispatch(source, message, result -> {
             if (result.code() != SUCCESS) {
@@ -146,7 +146,8 @@ class TaskInterceptorTest {
             answers.add("ok " + result.data());
         });
         String answer = answers.poll(5, TimeUnit.SECONDS);
-        awaitRoute(PLAYER, source.businessId());
+        if (message instanceof Hello) awaitRoute(LOGIN, 1);
+        else awaitRoute(PLAYER, message instanceof Lookup lookup ? lookup.playerId() : source.businessId());
         return answer;
     }
 
@@ -221,7 +222,6 @@ class TaskInterceptorTest {
         trace.clear();
         assertEquals("ok hi", ask(nobody, new Hello()), "the login domain's handlers need no role");
         assertTrue(trace.contains("hello"));
-        awaitRoute(LOGIN, 1);
         assertTrue(errors.isEmpty(), "a refusal is an answer, not an error");
     }
 

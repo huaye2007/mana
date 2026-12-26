@@ -10,7 +10,7 @@ import java.lang.annotation.Target;
  * {@link GameTimer#register(java.util.Collection)} schedules every such method of the objects it is given:
  *
  * <pre>{@code
- * @Cron(domain = WORLD, value = "0 0 5 * * *")     // every day at 05:00:00 in GameTime's zone
+ * @Cron(domain = WORLD, routeKey = 1, value = "0 0 5 * * *")     // every day at 05:00:00 in GameTime's zone
  * void resetDaily() { world.resetDaily(); }
  * }</pre>
  *
@@ -26,5 +26,6 @@ public @interface Cron {
 
     int domain();
 
-    long routeKey() default 0;
+    /** Required fixed route. A zero key fails registration before any job is scheduled. */
+    long routeKey();
 }

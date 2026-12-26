@@ -13,7 +13,10 @@ import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpStatusClass;
+import io.netty.util.ReferenceCountUtil;
 import java.lang.System.Logger.Level;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.net.SocketAddress;
 import java.util.Objects;
 
@@ -24,10 +27,20 @@ import java.util.Objects;
 public final class HttpRequestContext implements RequestContext {
     private static final System.Logger LOG = System.getLogger("cn.managame.runtime.http");
     private static final String[] NO_ARGS = {};
+    private static final VarHandle CODEC;
+    static {
+        try {
+            CODEC = MethodHandles.lookup().findVarHandle(HttpRequestContext.class, "codec", HttpCodec.class);
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
     private final Route route;
     private Metadata metadata;
     private final HttpExchange exchange;
-    private final HttpCodec codec;
+    /** The first reply takes the codec before encoding. A later failure then costs no encoding or response. */
+    private HttpCodec codec;
 
     HttpRequestContext(Route route, Metadata metadata, HttpExchange exchange, HttpCodec codec) {
         this.route = route;
@@ -59,17 +72,23 @@ public final class HttpRequestContext implements RequestContext {
     /**
      * A FullHttpResponse is sent as is, and null, a success with nothing to send back, is an empty 200; anything else
      * goes through the codec, and a result it cannot encode is answered with the failure for RUNTIME_EXECUTION_ERROR,
-     * and logged.
+     * and logged. Only the first answer is encoded. A duplicate returns false and releases any reference-counted
+     * response or payload handed to it.
      */
     @Override public boolean reply(Object result) {
+        HttpCodec encoder = (HttpCodec) CODEC.getAndSet(this, null);
+        if (encoder == null) {
+            while (result instanceof HttpResult wrapped) result = wrapped.data();
+            ReferenceCountUtil.release(result);
+            return false;
+        }
         if (result == null) return exchange.respond(HttpResponseStatus.OK);
-        if (result instanceof FullHttpResponse ready) return exchange.respond(ready);
         FullHttpResponse response;
         try {
-            response = finalResponse(codec.encode(result));
+            response = finalResponse(result instanceof FullHttpResponse ready ? ready : encoder.encode(result));
         } catch (Throwable cause) {
             LOG.log(Level.ERROR, "Cannot encode the HTTP result " + result.getClass().getName(), cause);
-            return fail(RUNTIME_EXECUTION_ERROR);
+            return sendFailure(encoder, RUNTIME_EXECUTION_ERROR, NO_ARGS);
         }
         return exchange.respond(response);
     }
@@ -82,9 +101,14 @@ public final class HttpRequestContext implements RequestContext {
      */
     @Override public boolean fail(int errorCode, String... args) {
         Objects.requireNonNull(args, "args");
+        HttpCodec encoder = (HttpCodec) CODEC.getAndSet(this, null);
+        return encoder != null && sendFailure(encoder, errorCode, args);
+    }
+
+    private boolean sendFailure(HttpCodec encoder, int errorCode, String[] args) {
         FullHttpResponse response;
         try {
-            response = finalResponse(codec.encodeFailure(errorCode, args));
+            response = finalResponse(encoder.encodeFailure(errorCode, args));
         } catch (Throwable cause) {
             LOG.log(Level.ERROR, "Cannot encode the HTTP failure " + FrameworkErrorCodes.describe(errorCode), cause);
             return exchange.respond(HttpResponseStatus.INTERNAL_SERVER_ERROR);
@@ -97,7 +121,7 @@ public final class HttpRequestContext implements RequestContext {
         HttpResponseStatus status = response.status();
         if (status.codeClass() == HttpStatusClass.INFORMATIONAL) {
             response.release();
-            throw new IllegalArgumentException("The HTTP codec must return a final response, got " + status);
+            throw new IllegalArgumentException("A final HTTP response is required, got " + status);
         }
         return response;
     }

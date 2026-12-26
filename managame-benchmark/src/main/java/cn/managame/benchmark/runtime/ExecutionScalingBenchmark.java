@@ -45,7 +45,7 @@ public class ExecutionScalingBenchmark {
     @Setup public void start() {
         executor = workers.equals("virtual") ? RouteExecutors.virtualThreads() : RouteExecutors.striped(Integer.parseInt(workers));
         runtime = GameRuntime.builder().domain(PLAYER, executor).build();
-        for (int i = 0; i < PLAYERS; i++) players[i] = GameContext.of(PLAYER, i);
+        for (int i = 0; i < PLAYERS; i++) players[i] = GameContext.of(PLAYER, i + 1);
     }
 
     @TearDown public void stop() {

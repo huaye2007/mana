@@ -5,6 +5,7 @@ import cn.managame.IdGenerator;
 import cn.managame.Metadata;
 import cn.managame.ai.AiClient;
 import cn.managame.ai.AiCodec;
+import cn.managame.ai.annotation.McpTool;
 import cn.managame.ai.mcp.McpHttpHandler;
 import cn.managame.ai.mcp.McpToolCall;
 import cn.managame.ai.mcp.McpToolDefinition;
@@ -46,7 +47,7 @@ import org.springframework.core.env.Environment;
  *   <li>出站：{@link AiClient} 通过 {@link AiDispatcher} 自动强制校验并捕获调用方 {@link Context} 与路由 {@link Continuation}，
  *       自动透传 {@code X-Trace-Id}，全服百余业务模块直接调 {@code aiClient.call} / {@code stream} 即可在原路由收回调</li>
  *   <li>入站：{@link McpTools} 通过 {@link McpToolExecutor#prepare} 在启动期校验并记录每个工具的 {@code @Domain}，
- *       运行期按 {@code call.routeKey()} 投递到玩家路由，异步回调经 {@code complete} 回到路由</li>
+ *       运行期按工具参数或固定键投递到玩家路由，异步回调经 {@code complete} 回到路由</li>
  *   <li>启停顺序：{@link McpEndpoint} 实现最高阶段 {@link SmartLifecycle}，保证开服就绪后再监听 {@code /mcp}，
  *       停服时最先关 {@code /mcp} 入口 → 再关客户端网关/RPC → 再关 {@code AiClient}/{@code McpTools}（在途回调安全回到
  *       仍存活的 {@code GameRuntime}）→ 最后关 {@code GameRuntime} 与 {@code GameData}（刷盘实体与审计日志）</li>
@@ -82,7 +83,7 @@ public class AiConfig {
             @Override public Executor capture(Object explicitContext) {
                 if (explicitContext != null) {
                     Context target = (Context) explicitContext;
-                    runtime.checkDomain(target.domain());
+                    runtime.checkRoute(target.domain(), target.routeKey());
                     return task -> runtime.handOn(target, _ -> task.run());
                 }
                 Continuation back = runtime.continuation();
@@ -110,7 +111,7 @@ public class AiConfig {
     @DependsOn("gameRuntime")
     public McpTools mcpTools(GameRuntime runtime, AiCodec aiCodec, PlayerBagService bagService,
             AiAuditLogRepository auditLogRepo, IdGenerator ids) {
-        // 1. 启动时校验工具的执行域，调用时按 call.routeKey() 投递到 GameRuntime
+        // 1. 启动时校验工具的执行域和取键规则，调用时投递到 GameRuntime
         McpToolExecutor runtimeExecutor = runtimeToolExecutor(runtime);
 
         // 2. 角色权限 + 跨玩家防越权：NPC 只能调 npc 组只读工具，且编译路由键必须等于绑定头 X-Role-Id
@@ -170,31 +171,40 @@ public class AiConfig {
 
     /** 启动时校验并记录每个工具的执行域，调用和回调使用同一路由。 */
     public static McpToolExecutor runtimeToolExecutor(GameRuntime runtime) {
-        Map<String, Integer> domains = new HashMap<>();
+        record ToolRoute(int domain, long fixedKey) {
+            long key(McpToolCall call) { return call.hasRouteKey() ? call.routeKey() : fixedKey; }
+        }
+        Map<String, ToolRoute> routes = new HashMap<>();
         return new McpToolExecutor() {
             @Override public void prepare(McpToolDefinition definition, Method method) {
                 if (method == null) return;
                 Domain domain = method.getAnnotation(Domain.class);
                 if (domain == null) domain = method.getDeclaringClass().getAnnotation(Domain.class);
                 if (domain == null) return;
-                runtime.checkDomain(domain.value());
-                domains.put(definition.name(), domain.value());
+                if (method.getAnnotation(McpTool.class).routeKey().isEmpty())
+                    runtime.checkRoute(domain.value(), domain.routeKey());
+                else runtime.checkDomain(domain.value());
+                routes.put(definition.name(), new ToolRoute(domain.value(), domain.routeKey()));
             }
 
             @Override public void execute(McpToolCall call, Runnable task) {
-                Integer domain = domains.get(call.toolName());
-                if (domain == null) {
+                ToolRoute route = routes.get(call.toolName());
+                if (route == null) {
                     McpToolExecutor.virtualThreads().execute(call, task);
                     return;
                 }
-                long routeKey = call.hasRouteKey() ? call.routeKey() : 0L;
+                long routeKey = route.key(call);
+                if (routeKey == 0) {
+                    call.context().fail(FrameworkErrorCodes.AI_TOOL_INVALID_ARGS, "A nonzero routeKey is required");
+                    return;
+                }
                 try {
-                    runtime.execute(GameContext.of(domain, routeKey), new GameTask<Context>() {
+                    runtime.execute(GameContext.of(route.domain(), routeKey), new GameTask<Context>() {
                         @Override public void run(Context context) { task.run(); }
 
                         @Override public void refused(Context context) {
                             call.context().fail(FrameworkErrorCodes.AI_TOOL_REJECTED,
-                                    "MCP tool refused on route (" + domain + ":" + routeKey + ")");
+                                    "MCP tool refused on route (" + route.domain() + ":" + routeKey + ")");
                         }
                     });
                 } catch (GameRuntimeException refused) {
@@ -203,14 +213,13 @@ public class AiConfig {
             }
 
             @Override public void complete(McpToolCall call, Runnable completion) {
-                Integer domain = domains.get(call.toolName());
-                if (domain == null) {
+                ToolRoute route = routes.get(call.toolName());
+                if (route == null) {
                     McpToolExecutor.virtualThreads().complete(call, completion);
                     return;
                 }
-                long routeKey = call.hasRouteKey() ? call.routeKey() : 0L;
                 try {
-                    runtime.handOn(GameContext.of(domain, routeKey), new GameTask<Context>() {
+                    runtime.handOn(GameContext.of(route.domain(), route.key(call)), new GameTask<Context>() {
                         @Override public void run(Context context) { completion.run(); }
 
                         @Override public void refused(Context context) {

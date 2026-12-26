@@ -45,6 +45,7 @@ runtime.execute(GameContext.of(PLAYER, 1001, ROLE, 1001), context -> players.get
 
 - `GameContext` 是普通的上下文：`GameContext.of(domain, key)`、`GameContext.of(domain, key, type, id)` 或
   `new GameContext(domain, key, type, id, metadata)`。
+- 传给 Dispatcher 的来源上下文在路由前可以使用 0。实际任务的 `routeKey` 必须非零，负数有效。`execute`、`handOn`、两种 `call` 和所有定时器都遵守这一规则。启动异步工作前，可用 `runtime.checkRoute(domain, key)` 提前校验目标路由。
 - 任务内部用 `Context.current()` 取得当前任务的上下文。用 `Context.hasCurrent()` 判断当前线程是否在执行任务。
 - `GameContext.copyOf(context)` 得到一份普通副本，用于针对同一对象的新工作，带着路由和上下文此刻的 metadata。请求的副本不能应答该请求。
 - `context.put(key, value)` 往上下文的 metadata 里设置一个值，让包在所有任务外面的那一层加上任务要读的东西，见[拦截器](#拦截器)。`Metadata` 本身从不改变：上下文换成一份新的，所以只有这个上下文能看到这个值；之前已经拿走它 metadata 的地方，比如一份副本、分发消息时的来源，仍是拿走时的样子。上下文的其它字段都不会变。
@@ -114,7 +115,7 @@ Dispatcher、EventBus 和 HttpRoutes 在注册处理器时，按以下顺序选�
 
 1. `@HandleMethod`、`@EventMethod` 或 `@HttpMethod` 的 `routeKey` 指定消息成员，取该成员的值。
 2. `@Domain` 的 `routeKey` 指定非零 `long` 常量。方法上的 `@Domain` 会整体替换类上的 `@Domain`。
-3. 只有列在 `businessIdDomains` 中的域才使用来源的 `businessId`。
+3. Dispatcher 和 EventBus 仅在列入 `businessIdDomains` 的域中使用来源的 `businessId`。
 
 没有可用规则时注册失败。`@Domain` 的 `routeKey` 为 0 表示未指定。选定规则后读到 0 或 null 会直接拒绝路由，不再尝试下一条规则。
 此时或取值方法抛出 `IllegalArgumentException` 时，Dispatcher 应答 `INVALID_ROUTE_KEY`，HttpRoutes 返回 400。取值方法抛出其他运行时异常时，记录错误日志，分别应答 `RUNTIME_EXECUTION_ERROR` 和 HTTP 500。此时任务尚未开始。
@@ -146,9 +147,9 @@ class Rankings {
 | `@HandleMethod` | 消息 | `Dispatcher` |
 | `@EventMethod` | 事件 | `EventBus` |
 | `@HttpMethod(path)` | HTTP 请求，默认 POST，可用 `method` 指定 | `HttpRoutes` |
-| `@Cron(domain, value)` | 日历时间，见[定时任务](#定时任务)；domain 和路由键写在注解里，方法不带消息 | `GameTimer` |
+| `@Cron(domain, routeKey, value)` | 按日历时间执行，必须指定非零固定键。见[定时任务](#定时任务) | `GameTimer` |
 
-大多数处理器只需要消息。`@HandleMethod` 和 `@EventMethod` 按精确类型匹配，注册时会拒绝基本类型的消息参数。整数消息请使用 `Integer`。HTTP 按请求方法和路径匹配，编解码器可以为基本类型参数提供包装值。需要读取上下文字段或稍后应答的处理器可以在消息前加一个上下文参数。
+大多数处理器只需要消息。`@HandleMethod` 和 `@EventMethod` 按运行时类型精确匹配，注册时只接受具体类或数组，拒绝基本类型、接口和抽象类。整数消息请使用 `Integer`。HTTP 按请求方法和路径匹配，编解码器可以为基本类型参数提供包装值。需要读取上下文字段或稍后应答的处理器可以在消息前加一个上下文参数。
 
 `@HandleMethod` 返回 `HandleResult`，`@HttpMethod` 返回 `HttpResult`、编解码器能写出的自定义类型或 `FullHttpResponse`。两者只有声明为 void 时才能稍后通过上下文应答。有返回类型的方法返回 null 是 bug，以 `RUNTIME_EXECUTION_ERROR` 应答，并交给错误处理器。注册时方法被编译成 method handle，调用时不走反射。缺少 `@Domain`、参数不对、`@HandleMethod` 返回其他类型、消息里没有 `routeKey` 指定的成员、同一个消息有两个处理器或上下文类型不兼容时，注册会抛 `IllegalArgumentException`。
 
@@ -343,7 +344,7 @@ expiry.cancel();
 timer.close();
 ```
 
-- `after`、`at`、`every` 和 `cron` 在创建定时器时检查 domain，未注册就立即抛出 `IllegalArgumentException`。
+- `after`、`at`、`every` 和 `cron` 在创建定时器时检查目标路由，domain 未注册或键为 0 就立即抛出 `IllegalArgumentException`。
 - Netty 的 `HashedWheelTimer` 每走一格检查一次到期定时器。大量定时器同时到期或路由繁忙时，任务实际开始执行可能晚于一格。
 - 时间轮的线程只负责把到期任务交给 runtime，业务逻辑和其它任务一样在路由上执行。
 - 所有定时器都按[游戏时间](#游戏时间)判断是否到期。`after` 从当前游戏时间起算一段时长。`at` 直接接受毫秒时间戳，适合用数据库里的到期时间恢复任务。已经到期的任务会排到下一次时间轮检查，两者都不会在调用线程直接执行业务。
@@ -396,7 +397,7 @@ timer.cron(GameContext.of(WORLD, 1), activity.cron(), context -> activity.open()
 ```
 
 - 表达式 6 段：秒、分、时、日、月、周。每段是 `*`、一个值、范围 `a-b`、列表 `a,b` 或步长（`*/15`、`5/20`、`9-17/2`）；月可写 `JAN`–`DEC`，周可写 `SUN`–`SAT` 或 `0`–`7`（0 和 7 都是周日）；`?` 等同于 `*`。日和周都写了具体值时，满足其一就触发，与 Unix cron 相同。不支持 `L`、`W`、`#`。
-- 方法不带参数，或带一个 `GameContext`（即 `GameContext.of(domain, routeKey)`），返回值忽略。方法签名、表达式不对或 domain 未注册时，`register` 抛 `IllegalArgumentException`，一个也不排。
+- 方法不带参数，或带一个 `GameContext`（即 `GameContext.of(domain, routeKey)`），返回值忽略。旧代码中省略了 `routeKey` 的 `@Cron` 需要补上该业务所属路由的非零键。键为 0、方法签名或表达式不对、domain 未注册时，`register` 抛 `IllegalArgumentException`，整批任务都不会排期。
 - `cron` 和 `@Cron` 使用[游戏时间](#游戏时间)和游戏时区。在同一时区从 04:00 拨到 06:00，原定 05:00 的任务会尝试触发一次，跨过多天也只尝试一次。切换时区则从新时区的当前时间开始找下一次。夏令时跳过的本地时刻不触发，重复的只触发一次。停机期间错过的不补。上一次还没结束或被 runtime 拒绝时，按 `every` 的规则跳过。
 
 ## HTTP
@@ -432,7 +433,7 @@ NetworkServer.start(8080, HttpInitializer.http().contextPath("/admin").handler(r
 - 接口只有一个参数，由编解码器从请求中读出，通常就是请求体。路径在监听的 contextPath 之下精确匹配；方法默认为 POST，需要其它方法时用 `method` 指定，例如 `@HttpMethod(value = "/status", method = "GET")`。
 - `routeKey` 读的就是这个参数，所以 `@HttpMethod(value = "/notice", routeKey = "guildId")` 按请求体上的那个成员路由。使用固定键时可以写 `@Domain(value = WORLD, routeKey = 1)`。
 - 接口一般用不到上下文。需要时在接口内调用 `HttpRequestContext.current()`，或者把它声明为第一个参数：`(HttpRequestContext context, SendMail mail)`。通过它可以取 `request()`（读请求头和查询参数，接口返回前可读）、`remoteAddress()`，以及用 `reply` / `fail` 稍后应答。
-- 每个 HTTP 请求都有独立的空来源上下文，`businessType` 和 `businessId` 都是 0。业务归属由接口从参数里读，编解码器可以从请求体和查询参数填充参数对象。
+- 每个 HTTP 请求都有独立的空来源上下文，`businessType` 和 `businessId` 都是 0。即使域已列入 `businessIdDomains`，也必须在 `@HttpMethod` 指定消息成员或在 `@Domain` 指定固定键，否则注册失败。编解码器可以从请求体和查询参数填充参数对象。
 - 状态码：未知路径 404；方法不对 405 并带 `Allow`；编解码器读不出参数 400，路由抛 `IllegalArgumentException` 也是 400；任务被拒绝（已关闭、过载）503；接口抛异常 500。
 - 辅助方法：`HttpRequests.query`、`longQuery`、`text`。
 
@@ -471,6 +472,8 @@ class JsonCodec implements HttpCodec {
 
 解码在连接的 EventLoop 上、调用接口之前进行。编解码器必须返回最终响应。如果 `encode` 抛出异常、返回 null 或 1xx 响应，runtime 会用 `RUNTIME_EXECUTION_ERROR` 调用 `encodeFailure`。如果 `encodeFailure` 出现上述情况，runtime 会返回空的 500 响应。被丢弃的 1xx 响应由 runtime 释放。
 
+多个线程同时调用 `reply` 或 `fail` 时，只有第一个取得应答权的调用会编码。拦截器已应答并返回 false 后，runtime 跳过默认失败响应的编码。重复应答返回 false，并释放交给它的引用计数响应或载荷。
+
 `encodeFailure(errorCode, args)` 默认在任务被拒绝时返回 503，其它情况返回 500，正文为错误码。重写此方法可以用游戏自己的文案表生成失败响应。
 
 ```java
@@ -481,7 +484,7 @@ public FullHttpResponse encodeFailure(int errorCode, String[] args) throws IOExc
 
 ## 错误与关闭
 
-- `execute` 在关闭后抛带 `RUNTIME_CLOSED` 的 `GameRuntimeException`，执行器已满时抛带 `ROUTE_EXECUTOR_OVERLOADED` 的，任务都不会执行；如果是请求，会先以该错误码应答。未注册的 domain 抛 `IllegalArgumentException`。
+- `execute` 在关闭后抛带 `RUNTIME_CLOSED` 的 `GameRuntimeException`，执行器已满时抛带 `ROUTE_EXECUTOR_OVERLOADED` 的，任务都不会执行。如果是请求，会先以该错误码应答。domain 未注册或目标键为 0 时抛 `IllegalArgumentException`。
 - 任务被拦截器拦下、拦截器在任务前抛异常或 runtime 拒绝提交时，会调用任务的 `refused(context)` 代替 `run`。任务持有的资源（例如 HTTP 请求缓冲区）在 `run` 结束时和 `refused` 里都要归还。提交被拒绝时，即使清理抛出异常，调用者收到的仍是原始拒绝异常，可以用 `getSuppressed()` 查看清理异常。
 - 任务抛出的异常交给错误处理器，默认记录日志（`builder.errorHandler((context, cause) -> ...)`）。
   任务抛出异常时，runtime 解除上下文绑定后仍在工作线程上发送失败应答、调用错误处理器。在这里调用 `close()` 会抛出 `IllegalStateException`。需要停服时可以调用 `shutdown()`，再由其他线程等待结束。

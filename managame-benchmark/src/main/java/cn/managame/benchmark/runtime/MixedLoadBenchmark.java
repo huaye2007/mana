@@ -42,7 +42,7 @@ public class MixedLoadBenchmark {
         GameRuntime.Builder builder = GameRuntime.builder().domain(PLAYER, ExecuteThroughputBenchmark.executor(executor));
         if (slowQueue) builder.slowQueue(Duration.ofSeconds(10));
         runtime = builder.build();
-        for (int i = 0; i < PLAYERS; i++) players[i] = GameContext.of(PLAYER, i);
+        for (int i = 0; i < PLAYERS; i++) players[i] = GameContext.of(PLAYER, i + 1);
     }
 
     @TearDown public void stop() { runtime.close(); }

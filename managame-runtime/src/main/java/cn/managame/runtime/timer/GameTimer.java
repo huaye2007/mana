@@ -39,11 +39,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *
  * <pre>{@code
  * timer.after(Duration.ofSeconds(30), context -> buffs.expire(context));      // the current task's route
- * timer.every(GameContext.of(WORLD, 0), Duration.ofMinutes(1), context -> world.tick());
- * timer.cron(GameContext.of(WORLD, 0), "0 0 5 * * *", context -> world.resetDaily());  // at five every morning
+ * timer.every(GameContext.of(WORLD, 1), Duration.ofMinutes(1), context -> world.tick());
+ * timer.cron(GameContext.of(WORLD, 1), "0 0 5 * * *", context -> world.resetDaily());  // at five every morning
  * timer.register(List.of(new DailyJobs()));                                           // its {@link Cron} methods
  * }</pre>
  *
+ * Every timer needs a registered domain and a nonzero route key. Invalid routes fail before scheduling.
  * Timers live on a hashed timing wheel, so adding and cancelling one costs the same however many there are,
  * which suits a timer per player. The default tick is 10 ms. A burst of due timers or a busy route can delay execution.
  * The wheel's single thread only hands due tasks to the runtime, so business logic never runs on it and
@@ -96,9 +97,9 @@ public final class GameTimer implements AutoCloseable {
         return after(GameContext.copyOf(Context.current()), delay, task);
     }
 
-    /** Runs once after {@code delay} in game time. An unregistered domain throws IllegalArgumentException. */
+    /** Runs once after {@code delay} in game time. An invalid route throws IllegalArgumentException. */
     public <C extends Context> Scheduled after(C context, Duration delay, GameTask<? super C> task) {
-        runtime.checkDomain(context.domain());
+        runtime.checkRoute(context.domain(), context.routeKey());
         Firing<C> firing = new Firing<>(context, task, 0, null);
         long nanos = nanos(delay);
         if (nanos == 0) firing.arm(0);
@@ -113,11 +114,11 @@ public final class GameTimer implements AutoCloseable {
 
     /**
      * Runs once on the given route when {@link GameTime#currentTimeMillis()} reaches {@code epochMillis}.
-     * A deadline already reached is submitted on the next wheel tick. An unregistered domain throws
+     * A deadline already reached is submitted on the next wheel tick. An invalid route throws
      * IllegalArgumentException. As with {@code after}, load cannot refuse the firing.
      */
     public <C extends Context> Scheduled at(C context, long epochMillis, GameTask<? super C> task) {
-        runtime.checkDomain(context.domain());
+        runtime.checkRoute(context.domain(), context.routeKey());
         Firing<C> firing = new Firing<>(context, task, 0, null);
         firing.start(Instant.ofEpochMilli(epochMillis));
         return firing;
@@ -133,7 +134,7 @@ public final class GameTimer implements AutoCloseable {
      * firings. An unregistered domain throws IllegalArgumentException.
      */
     public <C extends Context> Scheduled every(C context, Duration period, GameTask<? super C> task) {
-        runtime.checkDomain(context.domain());
+        runtime.checkRoute(context.domain(), context.routeKey());
         long nanos = nanos(period);
         if (nanos <= 0) throw new IllegalArgumentException("period must be positive");
         Firing<C> firing = new Firing<>(context, task, nanos, null);
@@ -148,7 +149,7 @@ public final class GameTimer implements AutoCloseable {
      * named JAN to DEC and days of week SUN to SAT, or 0 to 7 with both 0 and 7 Sunday, and {@code ?} is the same as
      * {@code *}. When both the day of month and the day of week name days, a day matching either fires, as in Unix cron.
      * {@code L}, {@code W} and {@code #} are not supported. A malformed expression, one naming no day that exists, or an
-     * unregistered domain throws IllegalArgumentException.
+     * invalid route throws IllegalArgumentException.
      * <p>
      * Crossing one or more scheduled times in the same zone attempts one firing, then resumes after the new
      * time. Moving back does not repeat a firing. Changing zone finds the next match in the new zone.
@@ -156,7 +157,7 @@ public final class GameTimer implements AutoCloseable {
      * down are not made up. Overlap and load follow the same rules as for a periodic timer.
      */
     public <C extends Context> Scheduled cron(C context, String expression, GameTask<? super C> task) {
-        runtime.checkDomain(context.domain());
+        runtime.checkRoute(context.domain(), context.routeKey());
         Firing<C> firing = new Firing<>(context, task, 0, CronExpression.parse(expression));
         firing.start(null);
         LOG.log(Level.DEBUG, () -> "Scheduled a task at '" + expression + "' in domain " + context.domain() + ", route key " + context.routeKey());
@@ -166,8 +167,8 @@ public final class GameTimer implements AutoCloseable {
     /**
      * Schedules every {@link Cron} method of the given objects, each with {@code GameContext.of(domain, routeKey)}, as
      * {@link #cron(Context, String, GameTask)} does, and returns their timers. A static method, one taking anything but
-     * nothing or one GameContext, a bad expression or an unregistered domain throws IllegalArgumentException, and then
-     * nothing is scheduled.
+     * nothing or one GameContext, a bad expression or an invalid route throws IllegalArgumentException.
+     * In that case nothing is scheduled.
      */
     public List<Scheduled> register(Collection<?> targets) {
         List<CronJob> jobs = new ArrayList<>();
@@ -230,7 +231,7 @@ public final class GameTimer implements AutoCloseable {
             if (Modifier.isStatic(method.getModifiers())) throw new IllegalArgumentException(name + " must not be static");
             if (parameters.length > 1 || parameters.length == 1 && !parameters[0].isAssignableFrom(GameContext.class))
                 throw new IllegalArgumentException(name + " must take nothing or a GameContext");
-            runtime.checkDomain(cron.domain());
+            runtime.checkRoute(cron.domain(), cron.routeKey());
             MethodHandle call;
             try {
                 method.setAccessible(true);

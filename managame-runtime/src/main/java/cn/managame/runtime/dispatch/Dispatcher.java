@@ -166,15 +166,14 @@ public final class Dispatcher {
         }
 
         /**
-         * Registers every {@link HandleMethod} of each object. A primitive message parameter, duplicate message
-         * class, return type other than HandleResult or void, incompatible context, unregistered domain or
-         * missing routeKey member throws IllegalArgumentException.
+         * Registers every {@link HandleMethod} of each object. A message must have a concrete class or array type.
+         * An invalid or duplicate message type, return type other than HandleResult or void, incompatible context,
+         * unregistered domain or missing routeKey member throws IllegalArgumentException.
          */
         public Builder register(Collection<?> targets) {
             for (Object target : targets) {
                 for (AnnotatedMethod handler : AnnotatedMethod.scan(runtime, target, HandleMethod.class, HandleMethod::routeKey)) {
-                    if (handler.messageType().isPrimitive())
-                        throw new IllegalArgumentException(handler + " must take a reference type as its message");
+                    handler.requireExactMessageType();
                     Class<?> returned = handler.method().getReturnType();
                     if (returned != HandleResult.class && returned != void.class)
                         throw new IllegalArgumentException(handler + " must return HandleResult, or void to answer through its HandleContext");

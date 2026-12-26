@@ -27,7 +27,7 @@ AiDispatcher runtimeDispatcher = new AiDispatcher() {
     @Override public Executor capture(Object explicitCtx) {
         if (explicitCtx != null) {
             Context target = (Context) explicitCtx;
-            runtime.checkDomain(target.domain());
+            runtime.checkRoute(target.domain(), target.routeKey());
             return task -> runtime.handOn(target, _ -> task.run());
         }
         Continuation back = runtime.continuation();   // 强制要求当前在业务路由任务内，并捕获原路由

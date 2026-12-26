@@ -12,7 +12,7 @@ public interface Context {
     /** The execution domain; it selects the executor and the ordering rule. */
     int domain();
 
-    /** Tasks of one domain with the same route key run serially. */
+    /** Tasks of one domain with the same key run serially. Only an unrouted source may use zero. */
     long routeKey();
 
     /** The kind of {@link #businessId}, for example player or guild; 0 when there is none. */

@@ -66,7 +66,7 @@ public class ExecuteThroughputBenchmark {
         CountDownLatch taken = new CountDownLatch(PLAYERS);
         for (int id = 0; id < PLAYERS; id++) {
             int player = id;
-            players[id] = GameContext.of(PLAYER, id, ROLE, id);
+            players[id] = GameContext.of(PLAYER, id + 1, ROLE, id + 1);
             runtime.execute(players[id], context -> {
                 backs[player] = runtime.continuation();
                 taken.countDown();
@@ -113,7 +113,7 @@ public class ExecuteThroughputBenchmark {
     @Benchmark public void executeAndCallThen(Player player) throws InterruptedException {
         inFlight.acquire();
         int id = player.next();
-        runtime.execute(players[id], context -> runtime.call(PLAYER, (id + 1) & (PLAYERS - 1), key -> id)
+        runtime.execute(players[id], context -> runtime.call(PLAYER, ((id + 1) & (PLAYERS - 1)) + 1, key -> id)
                 .then(done -> inFlight.release()));
     }
 

@@ -47,6 +47,9 @@ Every piece of business logic runs with a `Context`:
 
 - `GameContext` is the plain context: `GameContext.of(domain, key)`, `GameContext.of(domain, key, type, id)`
   or `new GameContext(domain, key, type, id, metadata)`.
+- A source passed to `Dispatcher` may have key 0 before routing. Every task destination needs a nonzero
+  `routeKey`, including `execute`, `handOn`, both forms of `call` and all timers. Negative keys are valid.
+  Use `runtime.checkRoute(domain, key)` to validate a destination before starting asynchronous work.
 - Inside a task, use `Context.current()` to get its context. Use `Context.hasCurrent()` to check whether a
   task is running on this thread.
 - `GameContext.copyOf(context)` is a plain copy for new work about the same subject, with the route and the metadata
@@ -162,7 +165,7 @@ Dispatcher, EventBus and HttpRoutes choose one rule when registering a handler, 
 
 1. A member named by `@HandleMethod`, `@EventMethod` or `@HttpMethod` supplies the key.
 2. A nonzero `long` constant on `@Domain` supplies a fixed key. A method's `@Domain` replaces the class annotation.
-3. For a domain listed in `businessIdDomains`, the key is the source's `businessId`.
+3. Dispatcher and EventBus may use the source's `businessId` in a domain listed in `businessIdDomains`.
 
 Registration fails if none applies. Zero on `@Domain` leaves the key unspecified. A selected member or business id
 that yields zero or null fails routing without trying a lower priority rule. Dispatcher answers `INVALID_ROUTE_KEY`
@@ -205,10 +208,11 @@ registrations do not change afterwards.
 | `@HandleMethod` | Messages | `Dispatcher` |
 | `@EventMethod` | Events | `EventBus` |
 | `@HttpMethod(path)` | HTTP requests, POST unless `method` says otherwise | `HttpRoutes` |
-| `@Cron(domain, value)` | Calendar times, see [Cron](#cron); domain and route key in the annotation, no message | `GameTimer` |
+| `@Cron(domain, routeKey, value)` | Calendar times, see [Cron](#cron). A fixed nonzero key is required. | `GameTimer` |
 
-A handler usually takes just the message. `@HandleMethod` and `@EventMethod` match its exact class and reject
-primitive parameters at registration. Use `Integer` for an integer message. HTTP matches by verb and path,
+A handler usually takes just the message. `@HandleMethod` and `@EventMethod` match its exact runtime class.
+Registration accepts concrete classes and arrays, and rejects primitives, interfaces and abstract classes.
+Use `Integer` for an integer message. HTTP matches by verb and path,
 so a codec can supply a boxed value for a primitive parameter. A handler that reads its context or answers
 later takes the context before the message.
 A `@HandleMethod` returns a `HandleResult`, or is void when it answers later through its context. An `@HttpMethod`
@@ -462,7 +466,7 @@ expiry.cancel();
 timer.close();
 ```
 
-- `after`, `at`, `every` and `cron` reject an unregistered domain with `IllegalArgumentException` before scheduling.
+- `after`, `at`, `every` and `cron` reject an unregistered domain or a zero key with `IllegalArgumentException` before scheduling.
 - Netty's `HashedWheelTimer` checks for due timers once per tick. Many timers due together or a busy route can
   delay the start of the task beyond one tick.
 - The wheel's thread only hands due tasks to the runtime; business logic runs on the route like any other task.
@@ -540,7 +544,8 @@ timer.cron(GameContext.of(WORLD, 1), activity.cron(), context -> activity.open()
   (0 and 7 are both Sunday); `?` is the same as `*`. When both day fields name days, a day matching either fires, as
   in Unix cron. `L`, `W` and `#` are not supported.
 - The method takes nothing or its `GameContext`, `GameContext.of(domain, routeKey)`, and what it returns is ignored.
-  A wrong method, a bad expression or an unregistered domain makes `register` throw
+  When migrating an older `@Cron`, specify the nonzero key of the route that owns the scheduled work.
+  A zero key, a wrong method, a bad expression or an unregistered domain makes `register` throw
   `IllegalArgumentException`, and nothing is scheduled.
 - `cron` and `@Cron` use the [game clock and zone](#game-time). Advancing from 04:00 to 06:00 in the same
   zone triggers a 05:00 job once, even if the jump spans several days. Changing zones finds the next match
@@ -586,6 +591,7 @@ NetworkServer.start(8080, HttpInitializer.http().contextPath("/admin").handler(r
   declares it first: `(HttpRequestContext context, SendMail mail)`. It gives `request()` for headers and query
   (readable until the endpoint returns), `remoteAddress()`, and `reply` / `fail` to answer later.
 - Each HTTP request starts with its own empty source context. Its `businessType` and `businessId` are 0.
+  Registration requires a member on `@HttpMethod` or a fixed key on `@Domain` even in a business id domain.
   The endpoint reads whom it is about from its argument.
   A codec may fill the argument from the query as well as the body, since it is given the whole request.
 - Statuses: unknown path 404; another method 405 with `Allow`; an argument the codec cannot read 400, as is an
@@ -639,6 +645,10 @@ If `encode` throws, returns null or returns a 1xx response, the runtime calls `e
 `RUNTIME_EXECUTION_ERROR`. If `encodeFailure` does any of those, the runtime sends an empty 500 response.
 The runtime releases discarded 1xx responses.
 
+Only the first `reply` or `fail` may encode an answer, even across threads. If an interceptor answers and
+returns false, the runtime skips the default failure response. Duplicate answers return false and release
+any reference-counted response or payload handed to them.
+
 By default `encodeFailure(errorCode, args)` answers 503 for a refused task and 500 otherwise, with the code as
 text. Override it to format the failure using the game's messages.
 
@@ -652,7 +662,7 @@ public FullHttpResponse encodeFailure(int errorCode, String[] args) throws IOExc
 
 - `execute` throws `GameRuntimeException` with `RUNTIME_CLOSED` after shutdown or `ROUTE_EXECUTOR_OVERLOADED` when
   the domain's executor is full, and the task never runs; a request is first failed with that code. An unregistered
-  domain throws `IllegalArgumentException`.
+  domain or a zero destination key throws `IllegalArgumentException`.
 - A task that will not run has its `refused(context)` called instead of `run`: when an interceptor refused it or threw
   before it, or when the runtime did not accept it. A task that holds something, as the one `HttpRoutes` gives the
   runtime holds the request's buffer, gives it back at the end of `run` and in `refused`. If cleanup throws during
