@@ -44,7 +44,7 @@ runtime.execute(GameContext.of(PLAYER, 1001, ROLE, 1001), context -> players.get
 
 - `GameContext` 是普通的上下文：`GameContext.of(domain, key)`、`GameContext.of(domain, key, type, id)` 或
   `new GameContext(domain, key, type, id, metadata)`。
-- 任务内部用 `Context.current()` 取得当前任务的上下文；`Context.hasCurrent()` 判断当前线程是否在执行任务。
+- 任务内部用 `Context.current()` 取得当前任务的上下文。用 `Context.hasCurrent()` 判断当前线程是否在执行任务。
 - `GameContext.copyOf(context)` 得到一份普通副本，用于针对同一对象的新工作，带着路由和上下文此刻的 metadata。请求的副本不能应答该请求。
 - `context.put(key, value)` 往上下文的 metadata 里设置一个值，让包在所有任务外面的那一层加上任务要读的东西，见[拦截器](#拦截器)。`Metadata` 本身从不改变：上下文换成一份新的，所以只有这个上下文能看到这个值；之前已经拿走它 metadata 的地方，比如一份副本、分发消息时的来源，仍是拿走时的样子。上下文的其它字段都不会变。
 - `RequestContext` 在此基础上增加 `reply(result)` 和 `fail(errorCode)`，用于有人在等待结果的工作。只有第一次应答有效，可以在任意线程、在任务返回之后应答。请求一定会得到应答：任务抛异常时 runtime 以 `RUNTIME_EXECUTION_ERROR` 应答，`execute` 拒绝任务时以拒绝的错误码应答。`fail(errorCode, args...)` 还可以带上字符串参数，例如错误提示里要显示的数值，由来源按自己的格式放置；HTTP 请求要显示的是文案，由编解码器根据它们生成。
@@ -92,6 +92,8 @@ runtime 把这次调用分成两个 `GameTask`。
 **执行器**
 
 启动时用 `RouteExecutors` 为每个 domain 创建自己的执行器。两种内置执行器使用同一套业务代码，每个任务开始时都不会继承上个任务的中断标记。业务状态按路由键和上下文访问，不要依赖同一路由的任务始终运行在同一个 Java 线程上。
+
+runtime、内置执行器和 `GameTimer` 创建的线程不继承创建者的 `InheritableThreadLocal` 值，初始线程上下文类加载器为系统类加载器。工作线程可能复用，业务代码自行设置的线程局部变量要在任务结束前清理。
 
 - `virtualThreads()` 为每个忙碌的键启动一个虚拟线程。任务阻塞只影响自己的键。第一个任务直接执行，只有在该键忙时又来了任务，才会为它分配一个等待队列，同一个键共用这一个队列。
   `virtualThreads(maxPendingPerKey, idleTimeout)` 可以设置每个键的等待上限和空闲时间，默认值分别为 4096 个等待任务和 60 秒。空闲时间从该键最后一个任务结束时算起。清理线程定期回收空闲时间已满的键和队列。以上两种用法都不限制键数，内存占用随近期访问过的不同键数量增长。

@@ -284,6 +284,22 @@ class GameTimerTest {
         assertEquals(0, fired.get());
     }
 
+    @Test void wheelDoesNotInheritCallerLocals() throws Exception {
+        runtime.shutdown();
+        var local = new InheritableThreadLocal<String>();
+        BlockingQueue<Boolean> inherited = new LinkedBlockingQueue<>();
+        local.set("caller");
+        try (GameTimer wheel = new GameTimer(runtime)) {
+            wheel.after(GameContext.of(WORLD, 0), Duration.ZERO, new GameTask<GameContext>() {
+                @Override public void run(GameContext context) { throw new AssertionError(); }
+                @Override public void refused(GameContext context) { inherited.add(local.get() != null); }
+            });
+            assertEquals(Boolean.FALSE, inherited.poll(5, TimeUnit.SECONDS));
+        } finally {
+            local.remove();
+        }
+    }
+
     @Test void aTimerSetAfterCloseIsCancelledAndNeverFires() throws Exception {
         GameContext world = GameContext.of(WORLD, 0);
         AtomicInteger fired = new AtomicInteger();

@@ -393,7 +393,7 @@ public final class GameRuntime implements AutoCloseable {
         if (shutdown) return;
         shutdown = true;
         LOG.log(Level.INFO, "Game runtime shutting down; accepted tasks still run");
-        Thread.ofVirtual().name("game-runtime-shutdown").start(this::shutDownExecutorsWhenIdle);
+        Thread.ofVirtual().inheritInheritableThreadLocals(false).name("game-runtime-shutdown").start(this::shutDownExecutorsWhenIdle);
     }
 
     /**
