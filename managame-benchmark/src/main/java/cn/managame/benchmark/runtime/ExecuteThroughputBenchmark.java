@@ -44,6 +44,7 @@ import org.openjdk.jmh.annotations.Warmup;
 public class ExecuteThroughputBenchmark {
     static final int PLAYER = 1, PLAYERS = 1024;
     static final byte ROLE = 1;
+    private static final RuntimeException LOOKUP_FAILED = new IllegalStateException("lookup failed");
     @Param({"virtualThreads", "striped"})
     public String executor;
     @Param({"4096"})
@@ -60,7 +61,10 @@ public class ExecuteThroughputBenchmark {
         inFlight = new Semaphore(window);
         task = context -> inFlight.release();
         continued = context -> inFlight.release();
-        runtime = GameRuntime.builder().domain(PLAYER, executor(executor)).metrics(metrics()).build();
+        runtime = GameRuntime.builder().domain(PLAYER, executor(executor)).metrics(metrics())
+                .errorHandler((context, cause) -> {
+                    if (cause != LOOKUP_FAILED) throw new AssertionError(cause);
+                }).build();
         intercepted = GameRuntime.builder().domain(PLAYER, executor(executor))
                 .metrics(metrics()).intercept(List.of(new TaskInterceptor() {})).build();
         CountDownLatch taken = new CountDownLatch(PLAYERS);
@@ -115,6 +119,22 @@ public class ExecuteThroughputBenchmark {
         int id = player.next();
         runtime.execute(players[id], context -> runtime.call(PLAYER, ((id + 1) & (PLAYERS - 1)) + 1, key -> id)
                 .then(done -> inFlight.release()));
+    }
+
+    /** The successful path with a failure callback supplied. */
+    @Benchmark public void executeAndCallWithFailureHandler(Player player) throws InterruptedException {
+        inFlight.acquire();
+        int id = player.next();
+        runtime.execute(players[id], context -> runtime.call(PLAYER, ((id + 1) & (PLAYERS - 1)) + 1, key -> id)
+                .then(done -> inFlight.release(), cause -> inFlight.release()));
+    }
+
+    /** Reuse the exception to measure returning the failure without constructing a stack trace or logging it. */
+    @Benchmark public void executeAndCallFailure(Player player) throws InterruptedException {
+        inFlight.acquire();
+        int id = player.next();
+        runtime.execute(players[id], context -> runtime.call(PLAYER, ((id + 1) & (PLAYERS - 1)) + 1, key -> { throw LOOKUP_FAILED; })
+                .then(done -> inFlight.release(), cause -> inFlight.release()));
     }
 
     /**

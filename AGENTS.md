@@ -127,6 +127,9 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   Work that comes back from another route (a visit to another player's route) goes on
   through `GameRuntime.execute(context, task)` with the context to continue on; a game task that needs a result from
   another route uses `runtime.call(domain, key, task).then(onResult)`. Submit once with `then` in the original task.
+  With `.then(onResult, onFailure)`, a target function that throws hands the original exception to `onFailure`
+  on the caller's route and context. The game then answers the request. The target still reports the exception.
+  An interceptor refusing the target skips both callbacks and fails the request as usual.
   The target task receives the route key. For an explicit target context use `runtime.call(target, task, onResult)`.
   Both forms run two `GameTask`s, one on the target route and one back on the caller's route with its original context.
   Neither waits or is refused for load or shutdown, so what was accepted finishes what it began. Work that comes
@@ -181,8 +184,8 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   common shape, a type of its own that the codec writes for a format the other side fixes, or a `FullHttpResponse`;
   its failures go to the codec's `encodeFailure` whatever it returns. Only the first HTTP answer may encode a
   response. Release reference-counted duplicates. Game logic hands its failures up as it hands up
-  its results and never throws them; an exception is a bug, answered with `RUNTIME_EXECUTION_ERROR` and handed to the
-  error handler.
+  its results and never throws them. Exceptions reach the error handler and fail the request with
+  `RUNTIME_EXECUTION_ERROR` by default.
   Registrations are immutable once built. `@Cron` methods (registered with `GameTimer.register`) are the exception:
   they run at calendar times on a fixed route, so the annotation requires `domain` and a nonzero `routeKey`, and they take no
   message, only optionally their `GameContext`.

@@ -32,7 +32,9 @@ server in a process of its own; see [Two processes](#two-processes).
 
 For runtime, `executeAndCall` and `executeAndCallThen` each measure three tasks per cross-route call, including the
 caller. The former reuses a target context. The latter creates one with `call(domain, key, task).then(onResult)`.
-Both run with and without metrics.
+`executeAndCallWithFailureHandler` measures a normal return with both callbacks supplied. `executeAndCallFailure`
+measures the trip back through `onFailure` using a prebuilt exception to exclude stack trace creation and logging.
+All four run with and without metrics.
 
 `RouteLoadBenchmark` uses one producer except for `concurrentNewKeys`. `hotKey` and `snowflake` run the same CPU work in bursts of
 1,024 tasks on one key or on distinct IDs from one generator in one tick. Compare both sizes of work
