@@ -18,7 +18,6 @@ import cn.managame.rpc.RpcPeer;
 import cn.managame.runtime.GameContext;
 import cn.managame.runtime.GameRuntime;
 import cn.managame.runtime.GameRuntimeException;
-import cn.managame.runtime.RouteKeys;
 import cn.managame.runtime.annotation.Domain;
 import cn.managame.runtime.dispatch.Dispatcher;
 import cn.managame.runtime.executor.RouteExecutors;
@@ -26,6 +25,7 @@ import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelOption;
 import java.net.InetSocketAddress;
+import java.util.List;
 import java.util.function.Consumer;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.annotation.Bean;
@@ -55,7 +55,8 @@ public class GameServerConfig {
     @DependsOn("gameData")
     public GameRuntime gameRuntime() {
         return GameRuntime.builder()
-                .domain(DomainConstant.PLAYER, RouteExecutors.virtualThreads(), RouteKeys.businessId())
+                .domain(DomainConstant.PLAYER, RouteExecutors.virtualThreads())
+                .businessIdDomains(List.of(DomainConstant.PLAYER))
                 .domain(DomainConstant.LOGIN, RouteExecutors.virtualThreads())   // 登录与账号查询按 userId 路由
                 .build();
     }

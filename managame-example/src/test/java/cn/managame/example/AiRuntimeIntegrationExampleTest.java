@@ -30,7 +30,6 @@ import cn.managame.runtime.GameContext;
 import cn.managame.runtime.GameRuntime;
 import cn.managame.runtime.GameRuntimeException;
 import cn.managame.runtime.GameTask;
-import cn.managame.runtime.RouteKeys;
 import cn.managame.runtime.TaskInterceptor;
 import cn.managame.runtime.annotation.Domain;
 import cn.managame.runtime.executor.RouteExecutors;
@@ -171,7 +170,8 @@ class AiRuntimeIntegrationExampleTest {
 
         AtomicBoolean freezeRole9999 = new AtomicBoolean(true);
         GameRuntime runtime = GameRuntime.builder()
-                .domain(DomainConstant.PLAYER, RouteExecutors.virtualThreads(), RouteKeys.businessId())
+                .businessIdDomains(List.of(DomainConstant.PLAYER))
+                .domain(DomainConstant.PLAYER, RouteExecutors.virtualThreads())
                 .intercept(List.of(new TaskInterceptor() {
                     @Override public boolean before(Context context) {
                         return !(freezeRole9999.get() && context.routeKey() == 9999L);

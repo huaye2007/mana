@@ -129,7 +129,7 @@ public class PurchaseTcpBenchmark {
         void send(int index) throws InterruptedException {
             if (!window.tryAcquire(10, TimeUnit.SECONDS)) throw new AssertionError("No purchase replies");
             int id = sequence++;
-            sendFrame(connection, id, index * PER_CLIENT + id % PER_CLIENT, id / PER_CLIENT % 16);
+            sendFrame(connection, id, index * PER_CLIENT + id % PER_CLIENT + 1, id / PER_CLIENT % 16);
         }
 
         @Override public void onRead(Connection connection, Object message) {
@@ -149,7 +149,8 @@ public class PurchaseTcpBenchmark {
 
     /** Runs here or in the child JVM managed by PeerProcess. */
     public static final class Server extends FrameHandler implements AutoCloseable {
-        private final GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.striped(4)).build();
+        private final GameRuntime runtime = GameRuntime.builder()
+                .domain(PLAYER, RouteExecutors.striped(4)).businessIdDomains(List.of(PLAYER)).build();
         private final Dispatcher dispatcher = Dispatcher.builder(runtime).register(List.of(new StripedPurchaseBenchmark.Shop())).build();
         private final NetworkServer listener = NetworkServer.start(new InetSocketAddress("127.0.0.1", 0), pipeline(this));
 

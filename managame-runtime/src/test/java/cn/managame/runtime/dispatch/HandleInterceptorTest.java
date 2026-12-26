@@ -125,7 +125,7 @@ class HandleInterceptorTest {
     };
 
     private void start(HandleInterceptor... interceptors) {
-        runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads()).intercept(List.of(everyTask))
+        runtime = GameRuntime.builder().businessIdDomains(List.of(PLAYER)).domain(PLAYER, RouteExecutors.virtualThreads()).intercept(List.of(everyTask))
                 .errorHandler((context, cause) -> errors.add(cause)).build();
         dispatcher = Dispatcher.builder(runtime).intercept(List.of(interceptors)).register(List.of(new Shop(), new Chats())).build();
     }

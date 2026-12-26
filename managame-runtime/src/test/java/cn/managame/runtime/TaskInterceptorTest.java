@@ -34,6 +34,7 @@ class TaskInterceptorTest {
 
     record Buy(int item) {}
     record Hello() {}
+    record Lookup(long playerId) {}
     record Boom() {}
     record Later() {}
     record LevelUp(long playerId) {}
@@ -51,6 +52,7 @@ class TaskInterceptorTest {
 
     @Domain(PLAYER)
     class Shop {
+        @HandleMethod(routeKey = "playerId") void lookup(Lookup lookup) { trace.add("lookup"); }
         @HandleMethod void buy(HandleContext context, Buy buy) {
             trace.add("buy");
             context.reply("bought " + buy.item());
@@ -62,7 +64,7 @@ class TaskInterceptorTest {
         @EventMethod(routeKey = "playerId") void levelUp(LevelUp event) { trace.add("event"); }
     }
 
-    @Domain(LOGIN)
+    @Domain(value = LOGIN, routeKey = 1)
     class Accounts {
         @HandleMethod void hello(HandleContext context, Hello hello) {
             trace.add("hello");
@@ -123,7 +125,7 @@ class TaskInterceptorTest {
     }
 
     private void start(TaskInterceptor... interceptors) {
-        runtime = GameRuntime.builder()
+        runtime = GameRuntime.builder().businessIdDomains(List.of(PLAYER))
                 .domain(PLAYER, RouteExecutors.virtualThreads())
                 .domain(LOGIN, RouteExecutors.virtualThreads())
                 .intercept(List.of(interceptors))
@@ -185,7 +187,7 @@ class TaskInterceptorTest {
 
     @Test void whatAnInterceptorPutsIsReadByTheTaskAndByWhatItStarts() throws Exception {
         Door door = new Door();
-        runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads()).intercept(List.of(new Tracer()))
+        runtime = GameRuntime.builder().businessIdDomains(List.of(PLAYER)).domain(PLAYER, RouteExecutors.virtualThreads()).intercept(List.of(new Tracer()))
                 .errorHandler((context, cause) -> errors.add(cause)).build();
         dispatcher = Dispatcher.builder(runtime).register(List.of(door)).build();
         door.events = EventBus.builder(runtime).register(List.of(door)).build();
@@ -211,15 +213,15 @@ class TaskInterceptorTest {
             }
         };
         start(new Recorder("a"), new LoginCheck(), levelCheck, new Recorder("b"));
-        assertEquals("fail " + NOT_LOGGED_IN, ask(nobody, new Buy(5)));
-        assertEquals(List.of("a before " + PLAYER + ":0", "a after"), trace,
+        assertEquals("fail " + NOT_LOGGED_IN, ask(nobody, new Lookup(5)));
+        assertEquals(List.of("a before " + PLAYER + ":5", "a after"), trace,
                 "neither the task nor a later before ran, and the after of the before that returned true did");
         assertEquals("fail " + LEVEL_TOO_LOW + " 10", ask(GameContext.of(0, 0, ROLE, 1002), new Buy(5)));
 
         trace.clear();
         assertEquals("ok hi", ask(nobody, new Hello()), "the login domain's handlers need no role");
         assertTrue(trace.contains("hello"));
-        awaitRoute(PLAYER, 0);
+        awaitRoute(LOGIN, 1);
         assertTrue(errors.isEmpty(), "a refusal is an answer, not an error");
     }
 

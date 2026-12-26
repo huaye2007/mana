@@ -32,7 +32,7 @@ import java.util.Objects;
  * <pre>{@code
  * @Domain(PLAYER)
  * class PlayerAdmin {
- *     @HttpMethod("/mail") String mail(SendMail mail) { ... }
+ *     @HttpMethod(value = "/mail", routeKey = "roleId") String mail(SendMail mail) { ... }
  * }
  * HttpRoutes routes = HttpRoutes.builder(runtime)
  *         .codec(json)
@@ -43,8 +43,8 @@ import java.util.Objects;
  *
  * The codec reads an endpoint's argument from the request, normally its body; an endpoint taking a FullHttpRequest
  * gets the request itself, without the codec. The request then runs in the
- * endpoint's domain, on the route key its routeKey member of the argument holds, or else the domain's resolver
- * finds for the argument. It acts for no one, its business type and id being 0: an endpoint reads whom it is about from
+ * endpoint's domain. The annotated member of the argument takes priority over the fixed key of the Domain.
+ * It acts for no one, its business type and id being 0: an endpoint reads whom it is about from
  * its argument. Unknown paths are answered with 404, other methods with 405, an argument the codec cannot read with
  * 400, and so is a route that cannot be found because of IllegalArgumentException. The request stays readable until
  * the endpoint returns. A request the runtime refuses is answered with the codec's failure response.
@@ -93,7 +93,7 @@ public final class HttpRoutes implements HttpHandler {
         GameContext source = GameContext.of(0, 0);
         Route route;
         try {
-            route = endpoint.method().route(runtime, source, argument);
+            route = endpoint.method().route(source, argument);
         } catch (IllegalArgumentException invalid) {
             badRequest(exchange, invalid);
             return;

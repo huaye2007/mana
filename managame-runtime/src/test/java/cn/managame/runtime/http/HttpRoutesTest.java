@@ -11,7 +11,6 @@ import cn.managame.network.http.HttpInitializer;
 import cn.managame.network.netty.NetworkServer;
 import cn.managame.runtime.Context;
 import cn.managame.runtime.GameRuntime;
-import cn.managame.runtime.RouteKeys;
 import cn.managame.runtime.TaskInterceptor;
 import cn.managame.runtime.annotation.Domain;
 import cn.managame.runtime.dispatch.HandleContext;
@@ -36,6 +35,8 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class HttpRoutesTest {
     private static final int PLAYER = 1, GUILD = 2, WORLD = 3, ROOM = 4;
@@ -50,8 +51,8 @@ class HttpRoutesTest {
     private final GameRuntime runtime = GameRuntime.builder()
             .domain(PLAYER, RouteExecutors.virtualThreads())
             .domain(GUILD, RouteExecutors.virtualThreads())
-            .domain(WORLD, RouteExecutors.striped(1), RouteKeys.constant(0))
-            .domain(ROOM, RouteExecutors.striped(1), (source, message) -> { throw new IllegalArgumentException("Which room?"); })
+            .domain(WORLD, RouteExecutors.striped(1))
+            .domain(ROOM, RouteExecutors.striped(1))
             .build();
     private NetworkServer server;
 
@@ -68,7 +69,7 @@ class HttpRoutesTest {
         }
     }
 
-    @Domain(WORLD)
+    @Domain(value = WORLD, routeKey = 1)
     static class WorldAdmin {
         @HttpMethod(value = "/status", method = "GET") String status(FullHttpRequest request) {
             return "up for " + HttpRequests.query(request, "who");
@@ -146,8 +147,8 @@ class HttpRoutesTest {
     }
 
     @Test void aPathsMethodsAndAllowHeaderAreFixedAtBuild() throws Exception {
-        @Domain(WORLD) class Post { @HttpMethod("/status") String update(String body) { return body; } }
-        @Domain(WORLD) class Put { @HttpMethod(value = "/status", method = "PUT") String update(String body) { return body; } }
+        @Domain(value = WORLD, routeKey = 1) class Post { @HttpMethod("/status") String update(String body) { return body; } }
+        @Domain(value = WORLD, routeKey = 1) class Put { @HttpMethod(value = "/status", method = "PUT") String update(String body) { return body; } }
         HttpRoutes.Builder builder = routes().register(List.of(new Post()));
         serve(builder.build());
         builder.register(List.of(new Put()));
@@ -158,14 +159,13 @@ class HttpRoutesTest {
         assertEquals("GET, POST", response.headers().firstValue("allow").orElseThrow());
     }
 
-    @Test void aRouteThatCannotBeFoundIsAnswered400() throws Exception {
+    @Test void aMissingRouteIsRejectedAtRegistration() {
         @Domain(ROOM) class RoomAdmin { @HttpMethod("/room") String room(String body) { return "unreachable"; } }
-        serve(HttpRoutes.builder(runtime).register(List.of(new RoomAdmin())).build());
-        assertEquals(400, send("POST", "/room", "x").statusCode());
+        assertThrows(IllegalArgumentException.class, () -> HttpRoutes.builder(runtime).register(List.of(new RoomAdmin())));
     }
 
     @Test void aPathCanStillSelectAnEndpointWithAPrimitiveArgument() throws Exception {
-        @Domain(PLAYER) class Admin {
+        @Domain(value = PLAYER, routeKey = 1) class Admin {
             @HttpMethod("/double") String twice(int value) { return Integer.toString(value * 2); }
         }
         HttpCodec codec = new HttpCodec() {
@@ -186,7 +186,7 @@ class HttpRoutesTest {
                 return text.isEmpty() ? null : Long.valueOf(text);
             }
         }
-        @Domain(PLAYER) class Admin {
+        @Domain(value = PLAYER, routeKey = 1) class Admin {
             @HttpMethod(value = "/target", routeKey = "roleId") String target(Target target) {
                 return Long.toString(Context.current().routeKey());
             }
@@ -197,23 +197,22 @@ class HttpRoutesTest {
         };
         serve(HttpRoutes.builder(runtime).codec(codec).register(List.of(new Admin())).build());
         assertEquals(400, send("POST", "/target", "").statusCode());
+        assertEquals(400, send("POST", "/target", "0").statusCode());
         assertEquals(500, send("POST", "/target", "broken").statusCode());
         assertEquals("7", send("POST", "/target", "7").body());
     }
 
-    @Test void theResolverGetsAnEmptySourceForEachRequest() throws Exception {
+    @Test void aFixedRouteHasNoBusinessIdentityAndEachRequestHasItsOwnMetadata() throws Exception {
         MetadataKey<String> trace = MetadataKey.stringKey(1);
-        @Domain(WORLD) class Traced {
-            @HttpMethod("/trace") String read(String body) { return String.valueOf(Context.current().metadata().get(trace)); }
+        @Domain(value = WORLD, routeKey = 42) class Traced {
+            @HttpMethod("/trace") String read(HttpRequestContext context, String body) {
+                if ("first".equals(body)) context.put(trace, "t1");
+                return context.routeKey() + " " + context.businessId() + " " + context.metadata().get(trace);
+            }
         }
-        try (GameRuntime traced = GameRuntime.builder().domain(WORLD, RouteExecutors.striped(1), (source, message) -> {
-            if ("first".equals(message)) source.put(trace, "t1");
-            return 0;
-        }).build()) {
-            serve(HttpRoutes.builder(traced).register(List.of(new Traced())).build());
-            assertEquals("t1", send("POST", "/trace", "first").body());
-            assertEquals("null", send("POST", "/trace", "second").body());
-        }
+        serve(HttpRoutes.builder(runtime).register(List.of(new Traced())).build());
+        assertEquals("42 0 t1", send("POST", "/trace", "first").body());
+        assertEquals("42 0 null", send("POST", "/trace", "second").body());
     }
 
     @Test void aFailingEndpointIsAnswered500() throws Exception {
@@ -263,7 +262,7 @@ class HttpRoutesTest {
     }
 
     @Test void aResultGoesThroughTheBasicCodecAsItsDataOrItsFailure() throws Exception {
-        @Domain(WORLD) class Results {
+        @Domain(value = WORLD, routeKey = 1) class Results {
             @HttpMethod("/ok") HttpResult ok(String body) { return HttpResult.ok("got " + body); }
             @HttpMethod("/empty") HttpResult empty(String body) { return HttpResult.ok(null); }
             @HttpMethod("/sold-out") HttpResult soldOut(String body) { return HttpResult.fail(SOLD_OUT, "sold out"); }
@@ -283,7 +282,7 @@ class HttpRoutesTest {
     }
 
     @Test void endpointsAnswerInTheApisShapeOrTheOtherSidesAndFailAlike() throws Exception {
-        @Domain(WORLD) class Api {
+        @Domain(value = WORLD, routeKey = 1) class Api {
             @HttpMethod("/mail") HttpResult mail(String text) { return HttpResult.ok(text); }
             @HttpMethod("/pay/notify") PayAck payNotify(String order) { return new PayAck(order + " paid"); }
             @HttpMethod("/buy") void buy(HttpRequestContext context, String item) { context.fail(SOLD_OUT, item); }
@@ -320,14 +319,42 @@ class HttpRoutesTest {
         assertEquals("", response.body());
     }
 
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void aNullOrInformationalCodecResponseCannotLeaveARequestUnanswered(boolean informational) throws Exception {
+        FullHttpResponse result = informational ? interimResponse() : null;
+        FullHttpResponse failure = informational ? interimResponse() : null;
+        HttpCodec broken = new HttpCodec() {
+            @Override public Object decode(FullHttpRequest request, Type type) throws Exception { return HttpCodec.basic().decode(request, type); }
+            @Override public FullHttpResponse encode(Object value) { return result; }
+            @Override public FullHttpResponse encodeFailure(int code, String[] args) throws Exception {
+                return code == SOLD_OUT ? failure : HttpCodec.super.encodeFailure(code, args);
+            }
+        };
+        serve(HttpRoutes.builder(runtime).codec(broken).register(List.of(new WorldAdmin())).build());
+        HttpResponse<String> badResult = send("POST", "/size", "x");
+        assertEquals(500, badResult.statusCode());
+        assertEquals(FrameworkErrorCodes.describe(RUNTIME_EXECUTION_ERROR), badResult.body());
+        HttpResponse<String> badFailure = send("POST", "/sold-out", "x");
+        assertEquals(500, badFailure.statusCode());
+        assertEquals("", badFailure.body());
+        if (informational) {
+            assertEquals(0, result.refCnt());
+            assertEquals(0, failure.refCnt());
+        }
+    }
+
+    private static FullHttpResponse interimResponse() {
+        return new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.CONTINUE, Unpooled.buffer(1));
+    }
+
     @Test void onlyAVoidEndpointAnswersLater() throws Exception {
-        @Domain(WORLD) class Forgetful { @HttpMethod("/forgets") String forgets(String body) { return null; } }
+        @Domain(value = WORLD, routeKey = 1) class Forgetful { @HttpMethod("/forgets") String forgets(String body) { return null; } }
         serve(HttpRoutes.builder(runtime).register(List.of(new Forgetful())).build());
         assertEquals(500, send("POST", "/forgets", "x").statusCode());
     }
 
     @Test void replyingWithNothingFromAnotherThreadIsAnEmptySuccess() throws Exception {
-        @Domain(WORLD) class Later {
+        @Domain(value = WORLD, routeKey = 1) class Later {
             @HttpMethod("/nothing") void nothing(HttpRequestContext context, String body) { Thread.ofVirtual().start(() -> context.reply(null)); }
         }
         serve(HttpRoutes.builder(runtime).register(List.of(new Later())).build());
@@ -352,10 +379,10 @@ class HttpRoutesTest {
                 return true;
             }
         };
-        @Domain(WORLD) class Traced {
+        @Domain(value = WORLD, routeKey = 1) class Traced {
             @HttpMethod("/traced") String traced(String body) { return Context.current().metadata().get(trace) + " " + body; }
         }
-        try (GameRuntime traced = GameRuntime.builder().domain(WORLD, RouteExecutors.striped(1), RouteKeys.constant(0))
+        try (GameRuntime traced = GameRuntime.builder().domain(WORLD, RouteExecutors.striped(1))
                 .intercept(List.of(tracing)).build()) {
             serve(HttpRoutes.builder(traced).register(List.of(new Traced())).build());
             assertEquals("t1 x", send(request("POST", "/traced", "x").header("X-Trace", "t1")).body());
@@ -374,7 +401,7 @@ class HttpRoutesTest {
             }
         };
         AtomicReference<FullHttpRequest> seen = new AtomicReference<>();
-        try (GameRuntime gated = GameRuntime.builder().domain(WORLD, RouteExecutors.striped(1), RouteKeys.constant(0))
+        try (GameRuntime gated = GameRuntime.builder().domain(WORLD, RouteExecutors.striped(1))
                 .intercept(List.of(gate)).errorHandler((context, cause) -> {}).build()) {
             HttpCodec seeing = new HttpCodec() {   // sees every request, also one the runtime refuses
                 @Override public Object decode(FullHttpRequest request, Type type) throws Exception {
@@ -399,7 +426,7 @@ class HttpRoutesTest {
     }
 
     @Test void aRequestTakenOrResponseGivenAsIsSkipsTheCodec() throws Exception {
-        @Domain(WORLD) class Raw {
+        @Domain(value = WORLD, routeKey = 1) class Raw {
             @HttpMethod(value = "/raw", method = "GET") FullHttpResponse raw(FullHttpRequest request) {
                 return new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.CREATED,
                         Unpooled.copiedBuffer("for " + HttpRequests.query(request, "who"), StandardCharsets.UTF_8));
@@ -415,9 +442,9 @@ class HttpRoutesTest {
         assertEquals("for gm", response.body());
     }
 
-    @Domain(WORLD) static class Duplicate { @HttpMethod(value = "/boom", method = "post") String again(String body) { return ""; } }
-    @Domain(WORLD) static class NoSlash { @HttpMethod("boom") String boom(String body) { return ""; } }
-    @Domain(WORLD) static class WrongContext { @HttpMethod("/x") String x(HandleContext context, String body) { return ""; } }
+    @Domain(value = WORLD, routeKey = 1) static class Duplicate { @HttpMethod(value = "/boom", method = "post") String again(String body) { return ""; } }
+    @Domain(value = WORLD, routeKey = 1) static class NoSlash { @HttpMethod("boom") String boom(String body) { return ""; } }
+    @Domain(value = WORLD, routeKey = 1) static class WrongContext { @HttpMethod("/x") String x(HandleContext context, String body) { return ""; } }
     @Domain(GUILD) static class Unreadable { @HttpMethod(value = "/x", routeKey = "guildId") String x(Notice notice) { return ""; } }
 
     @Test void registrationRejectsWhatCannotWork() {

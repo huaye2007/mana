@@ -7,4 +7,5 @@ public class DomainConstant {
     public final static int LOGIN  = 2;
     /** 世界：只有一条路由，所有消息依次执行。 */
     public final static int WORLD  = 3;
+    public static final long WORLD_KEY = 1;
 }

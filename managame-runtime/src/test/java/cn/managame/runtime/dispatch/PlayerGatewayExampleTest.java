@@ -12,7 +12,6 @@ import cn.managame.network.netty.NetworkServer;
 import cn.managame.runtime.GameContext;
 import cn.managame.runtime.GameRuntime;
 import cn.managame.runtime.GameTask;
-import cn.managame.runtime.RouteKeys;
 import cn.managame.runtime.annotation.Domain;
 import cn.managame.runtime.annotation.HandleMethod;
 import cn.managame.runtime.executor.RouteExecutors;
@@ -84,7 +83,12 @@ class PlayerGatewayExampleTest {
                 case "buy" -> new Buy(Integer.parseInt(packet[2]));
                 default -> throw new IllegalArgumentException("Unknown packet type " + packet[1]);
             };
-            dispatcher.dispatch(context(connection.get(SESSION)), body, result -> {
+            Session session = connection.get(SESSION);
+            if (body instanceof Buy && session.roleId() == 0) {
+                connection.write(seq + "|err|" + INVALID_ROUTE_KEY + "|");
+                return;
+            }
+            dispatcher.dispatch(context(session), body, result -> {
                 if (result.code() != SUCCESS) {
                     connection.write(seq + "|err|" + result.code() + "|" + String.join(",", result.args()));
                     return;
@@ -110,11 +114,8 @@ class PlayerGatewayExampleTest {
     }
 
     private final GameRuntime runtime = GameRuntime.builder()
-            .domain(PLAYER, RouteExecutors.virtualThreads(MAX_WAITING, Duration.ofMinutes(1)), (source, message) -> {
-                if (source.businessId() == 0) throw new IllegalArgumentException("Not logged in");
-                return RouteKeys.businessId().routeKey(source, message);
-            })
-            .domain(LOGIN, RouteExecutors.striped(2)).build();
+            .domain(PLAYER, RouteExecutors.virtualThreads(MAX_WAITING, Duration.ofMinutes(1)))
+            .domain(LOGIN, RouteExecutors.striped(2)).businessIdDomains(List.of(PLAYER)).build();
     private final BlockingQueue<Long> loggedOut = new LinkedBlockingQueue<>();
     private final NetworkServer server = NetworkServer.start(new InetSocketAddress("127.0.0.1", 0),
             ConnectionInitializer.tcp()

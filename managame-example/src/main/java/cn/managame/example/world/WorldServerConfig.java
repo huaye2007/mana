@@ -3,7 +3,6 @@ package cn.managame.example.world;
 import cn.managame.example.DomainConstant;
 import cn.managame.example.Protocols;
 import cn.managame.runtime.GameRuntime;
-import cn.managame.runtime.RouteKeys;
 import cn.managame.runtime.annotation.Domain;
 import cn.managame.runtime.dispatch.Dispatcher;
 import cn.managame.runtime.executor.RouteExecutors;
@@ -21,7 +20,7 @@ public class WorldServerConfig {
     @Bean
     public GameRuntime gameRuntime() {
         return GameRuntime.builder()
-                .domain(DomainConstant.WORLD, RouteExecutors.striped(1, 4096), RouteKeys.constant(0))
+                .domain(DomainConstant.WORLD, RouteExecutors.striped(1, 4096))
                 .build();
     }
 

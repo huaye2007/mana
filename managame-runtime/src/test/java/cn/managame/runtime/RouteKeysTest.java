@@ -41,41 +41,55 @@ class RouteKeysTest {
     private final GameRuntime runtime = GameRuntime.builder()
             .domain(PLAYER, RouteExecutors.virtualThreads())
             .domain(GUILD, RouteExecutors.virtualThreads())
-            .domain(ROOM, RouteExecutors.virtualThreads(), (source, message) -> 42).build();
+            .domain(ROOM, RouteExecutors.virtualThreads())
+            .businessIdDomains(List.of(PLAYER)).build();
     private final GameContext role = new GameContext(0, 0, ROLE, 1001, Metadata.empty());
 
     @AfterEach void stop() { runtime.close(); }
 
-    @Test void theRuntimeRoutesByTheDomainsResolverActingForTheSource() {
-        Donate donate = new Donate(7, 100);
-        assertEquals(Route.of(PLAYER, 1001, ROLE, 1001), runtime.route(PLAYER, role, donate), "by the acting role, by default");
-        assertEquals(Route.of(ROOM, 42, ROLE, 1001), runtime.route(ROOM, role, donate));
-        assertThrows(IllegalArgumentException.class, () -> runtime.route(99, role, donate));
+    @Test void onlyDeclaredDomainsCanUseTheBusinessId() {
+        @Domain(ROOM) class Missing { @HandleMethod void chat(Chat chat) {} }
+        @Domain(value = ROOM, routeKey = 0) class Zero { @HandleMethod void chat(Chat chat) {} }
+        for (Object target : List.of(new Missing(), new Zero()))
+            assertThrows(IllegalArgumentException.class,
+                    () -> AnnotatedMethod.scan(runtime, target, HandleMethod.class, HandleMethod::routeKey));
+        assertThrows(IllegalArgumentException.class, () -> handler("mine").route(GameContext.of(PLAYER, 42), new Chat("hi")));
     }
 
-    @Domain(GUILD)
+    @Test void handlerMemberOverridesTheConstantAndMethodDomainReplacesClassDomain() {
+        Donate donate = new Donate(7, 100);
+        assertEquals(Route.of(GUILD, 42, ROLE, 1001), handler("all").route(role, donate));
+        assertEquals(Route.of(ROOM, 99, ROLE, 1001), handler("room").route(role, donate));
+        assertEquals(Route.of(PLAYER, 11, ROLE, 1001), handler("fixedPlayer").route(role, donate));
+        assertThrows(IllegalArgumentException.class, () -> handler("donate").route(role, new Donate(0, 100)));
+    }
+
+    @Domain(value = GUILD, routeKey = 42)
     static class Guild {
+        @HandleMethod void all(Donate donate) {}
+        @Domain(value = ROOM, routeKey = 99) @HandleMethod void room(Donate donate) {}
+        @Domain(value = PLAYER, routeKey = 11) @HandleMethod void fixedPlayer(Donate donate) {}
         @HandleMethod(routeKey = "guildId") void donate(Donate donate) {}
         @HandleMethod(routeKey = "guildId") void apply(ApplyReq apply) {}
         @HandleMethod(routeKey = "getGuildId") void applyByGetter(ApplyReq apply) {}
         @HandleMethod(routeKey = "guildId") void derived(Derived derived) {}
         @HandleMethod(routeKey = "guildId") void boxed(Boxed boxed) {}
         @HandleMethod(routeKey = "guildId") void both(Both both) {}
-        @HandleMethod void mine(Chat chat) {}                                   // no routeKey: the domain's resolver
+        @Domain(PLAYER) @HandleMethod void mine(Chat chat) {}
         @Domain(ROOM) @HandleMethod(routeKey = "roomId") void chat(Chat chat) {} // an int, widened
     }
 
     @Test void aHandlerRoutesByTheMemberItsAnnotationNamesActingForTheSource() {
         AnnotatedMethod donate = handler("donate"), apply = handler("apply"), applyByGetter = handler("applyByGetter");
-        assertEquals(Route.of(GUILD, 7, ROLE, 1001), donate.route(runtime, role, new Donate(7, 100)), "a record component");
-        assertEquals(6, apply.route(runtime, role, new ApplyReq()).routeKey(), "a protobuf getter, by the field's name");
-        assertEquals(6, applyByGetter.route(runtime, role, new ApplyReq()).routeKey(), "or by the getter's own name");
-        assertEquals(5, handler("derived").route(runtime, role, new Derived()).routeKey(), "an inherited field");
-        assertEquals(8, handler("boxed").route(runtime, role, new Boxed(8L)).routeKey(), "a box");
-        assertThrows(IllegalArgumentException.class, () -> handler("boxed").route(runtime, role, new Boxed(null)), "a null box cannot route");
-        assertEquals(1, handler("both").route(runtime, role, new Both()).routeKey());
-        assertEquals(Route.of(GUILD, 1001, ROLE, 1001), handler("mine").route(runtime, role, new Chat("hi")));
-        assertEquals(Route.of(ROOM, 9, ROLE, 1001), handler("chat").route(runtime, role, new Chat("hi")));
+        assertEquals(Route.of(GUILD, 7, ROLE, 1001), donate.route(role, new Donate(7, 100)), "a record component");
+        assertEquals(6, apply.route(role, new ApplyReq()).routeKey(), "a protobuf getter, by the field's name");
+        assertEquals(6, applyByGetter.route(role, new ApplyReq()).routeKey(), "or by the getter's own name");
+        assertEquals(5, handler("derived").route(role, new Derived()).routeKey(), "an inherited field");
+        assertEquals(8, handler("boxed").route(role, new Boxed(8L)).routeKey(), "a box");
+        assertThrows(IllegalArgumentException.class, () -> handler("boxed").route(role, new Boxed(null)), "a null box cannot route");
+        assertEquals(1, handler("both").route(role, new Both()).routeKey());
+        assertEquals(Route.of(PLAYER, 1001, ROLE, 1001), handler("mine").route(role, new Chat("hi")));
+        assertEquals(Route.of(ROOM, 9, ROLE, 1001), handler("chat").route(role, new Chat("hi")));
     }
 
     @Test void aMemberTheMessageLacksOrThatIsNotIntegralFailsAtRegistration() {

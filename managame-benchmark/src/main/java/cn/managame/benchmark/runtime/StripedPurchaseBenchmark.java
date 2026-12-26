@@ -69,7 +69,7 @@ public class StripedPurchaseBenchmark {
         }
 
         @HandleMethod public HandleResult buy(HandleContext context, Buy buy) {
-            Wallet wallet = wallets[(int) context.businessId()];
+            Wallet wallet = wallets[(int) context.businessId() - 1];
             int price = buy.item() + 1;
             if (wallet.coins < price) return HandleResult.fail(10_001);
             wallet.coins -= price;
@@ -105,10 +105,10 @@ public class StripedPurchaseBenchmark {
     }
 
     @Setup public void start() {
-        var builder = GameRuntime.builder().domain(PLAYER, RouteExecutors.striped(workers));
+        var builder = GameRuntime.builder().businessIdDomains(List.of(PLAYER)).domain(PLAYER, RouteExecutors.striped(workers));
         if (metrics) builder.metrics(new CountingMetrics());
         runtime = builder.build();
-        for (int id = 0; id < PLAYERS; id++) players[id] = GameContext.of(PLAYER, id, ROLE, id);
+        for (int id = 0; id < PLAYERS; id++) players[id] = GameContext.of(PLAYER, id + 1, ROLE, id + 1);
         dispatcher = Dispatcher.builder(runtime).register(List.of(shop)).build();
     }
 

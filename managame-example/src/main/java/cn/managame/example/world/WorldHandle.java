@@ -15,7 +15,7 @@ import java.util.HashMap;
 import java.util.Map;
 
 /** 世界服的处理器，和客户端请求的处理器写法一样，经 RPC 调到这里。都在世界的那一条路由上依次执行，所以不用加锁。 */
-@Domain(DomainConstant.WORLD)
+@Domain(value = DomainConstant.WORLD, routeKey = DomainConstant.WORLD_KEY)
 public class WorldHandle {
     /** 世界已满，参数是人数上限。 */
     public static final int WORLD_FULL = 10_001;
@@ -38,11 +38,11 @@ public class WorldHandle {
     /** 旧连接迟到的离线通知不能移除同一角色的新会话。 */
     public void leave(int node, long roleId, Metadata metadata) {
         Login login = new Login(node, metadata.get(Session.LOGIN_ID));
-        runtime.handOn(GameContext.of(DomainConstant.WORLD, 0), _ -> online.remove(roleId, login));
+        runtime.handOn(GameContext.of(DomainConstant.WORLD, DomainConstant.WORLD_KEY), _ -> online.remove(roleId, login));
     }
 
     /** 游戏服断开时清掉仍由它持有的角色。 */
     public void disconnected(int node) {
-        runtime.handOn(GameContext.of(DomainConstant.WORLD, 0), _ -> online.values().removeIf(login -> login.node() == node));
+        runtime.handOn(GameContext.of(DomainConstant.WORLD, DomainConstant.WORLD_KEY), _ -> online.values().removeIf(login -> login.node() == node));
     }
 }

@@ -33,8 +33,7 @@ import java.util.function.Consumer;
  *         result -> connection.write(new Packet(packet.seq(), result.code(), result.args(), result.data())));
  * }</pre>
  *
- * A message runs in its handler's domain, on the route key its handler's routeKey member holds, or else the domain's
- * resolver finds for it and the source, acting for the source's business identity, and its handler answers by
+ * A message runs on its handler's route, preserving the source's business identity. The handler answers by
  * returning a {@link HandleResult}, or through its {@link HandleContext}, also later from any thread. Messages are
  * matched by exact class. One with no handler fails with HANDLER_NOT_FOUND, one that cannot be routed with
  * INVALID_ROUTE_KEY, one the runtime refuses with the runtime's code, and a handler that throws with
@@ -67,7 +66,7 @@ public final class Dispatcher {
     /**
      * Dispatches {@code message} from {@code source}, the context it comes in with, which the application builds for
      * each message: who acts, such as the player a connection is logged in as, and the message's metadata; the
-     * handler gives the domain, and its routeKey member or the domain's resolver the route key. {@code onAnswer}
+     * handler's routeKey member takes priority over the key on its Domain. {@code onAnswer}
      * delivers its answer in the application's format, a success and a failure alike, at most once, from whichever
      * thread answers, and holds the way back, such as the connection; it must not block, since that may be an
      * EventLoop. Null for a message that expects no answer. An IllegalArgumentException while routing answers
@@ -83,7 +82,7 @@ public final class Dispatcher {
         }
         Route route;
         try {
-            route = handler.route(runtime, source, message);
+            route = handler.route(source, message);
         } catch (IllegalArgumentException e) {
             reject(message, onAnswer, INVALID_ROUTE_KEY, e);
             return;

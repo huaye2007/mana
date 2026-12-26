@@ -60,10 +60,9 @@ public final class HandleContext implements RequestContext {
     @Override public boolean fail(int errorCode, String... args) { return answer(HandleResult.fail(errorCode, args)); }
 
     /** Answers with {@code result}; false when the message expects no answer or was already answered. */
-    @SuppressWarnings("unchecked") // only the constructor supplies a callback
     boolean answer(HandleResult result) {
-        Consumer<HandleResult> callback = (Consumer<HandleResult>) ON_ANSWER.getAndSet(this, null);
-        if (callback == null) return false;
+        Consumer<HandleResult> callback = onAnswer;
+        if (callback == null || !ON_ANSWER.compareAndSet(this, callback, null)) return false;
         callback.accept(result);
         return true;
     }

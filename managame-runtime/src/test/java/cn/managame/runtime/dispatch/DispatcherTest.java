@@ -6,6 +6,7 @@ import static cn.managame.FrameworkErrorCodes.RUNTIME_CLOSED;
 import static cn.managame.FrameworkErrorCodes.RUNTIME_EXECUTION_ERROR;
 import static cn.managame.FrameworkErrorCodes.SUCCESS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -18,7 +19,6 @@ import cn.managame.runtime.GameRuntime;
 import cn.managame.runtime.GameRuntimeException;
 import cn.managame.runtime.GameTask;
 import cn.managame.runtime.Route;
-import cn.managame.runtime.RouteKeys;
 import cn.managame.runtime.annotation.Domain;
 import cn.managame.runtime.annotation.HandleMethod;
 import cn.managame.runtime.executor.RouteExecutors;
@@ -57,7 +57,8 @@ class DispatcherTest {
 
     private final BlockingQueue<Throwable> errors = new LinkedBlockingQueue<>();
     private final GameRuntime runtime = GameRuntime.builder()
-            .domain(PLAYER, RouteExecutors.virtualThreads(), RouteKeys.businessId())
+            .domain(PLAYER, RouteExecutors.virtualThreads())
+            .businessIdDomains(List.of(PLAYER))
             .domain(GUILD, RouteExecutors.virtualThreads())   // its handlers route by their message's guildId
             .errorHandler((context, cause) -> errors.add(cause)).build();
     private final List<String> notes = new CopyOnWriteArrayList<>();
@@ -205,10 +206,33 @@ class DispatcherTest {
         }
     }
 
+    @Test void aOneWayMessageHasNoCallbackToClaim() {
+        HandleContext context = new HandleContext(Route.of(PLAYER, 1), Metadata.empty(), null);
+        assertFalse(context.reply("ignored"));
+        assertFalse(context.fail(NOT_ENOUGH));
+        assertFalse(context.answer(HandleResult.ok("ignored")));
+    }
+
     @Test void onlyAVoidHandlerAnswersLater() throws Exception {
         dispatch(dispatcher(), new Forgets());
         assertEquals("fail:" + RUNTIME_EXECUTION_ERROR, answer(), "null from a handler with a result is a bug, never a later answer");
         assertTrue(errors.poll(5, TimeUnit.SECONDS) instanceof IllegalStateException);
+    }
+
+    @Test void aRankingUsesItsFixedKeyUnlessTheMessageSelectsARankType() throws Exception {
+        record Overall() {}
+        record Ranking(long rankType) {}
+        @Domain(value = GUILD, routeKey = 99) class Rankings {
+            @HandleMethod HandleResult overall(Overall request) { return HandleResult.ok(Context.current().routeKey()); }
+            @HandleMethod(routeKey = "rankType") HandleResult ranking(Ranking request) { return HandleResult.ok(Context.current().routeKey()); }
+        }
+        Dispatcher dispatcher = Dispatcher.builder(runtime).register(List.of(new Rankings())).build();
+        dispatch(dispatcher, new Overall());
+        assertEquals("ok:99", answer());
+        dispatch(dispatcher, new Ranking(8));
+        assertEquals("ok:8", answer());
+        dispatch(dispatcher, new Ranking(0));
+        assertEquals("fail:" + INVALID_ROUTE_KEY, answer());
     }
 
     @Test void aHandlerWhoseDomainCannotRouteItsMessageFailsAtRegistration() {
@@ -230,23 +254,24 @@ class DispatcherTest {
     }
 
     @Test void routingRejectsInvalidInputButReportsBugsAsExecutionErrorsWithoutSubmittingATask() {
+        record Invalid(int item) {
+            long key() {
+                if (item < 0) throw new IllegalArgumentException("bad key");
+                throw new IllegalStateException("broken getter");
+            }
+        }
         record Broken() {
             Long guildId() { throw new NullPointerException("broken getter"); }
         }
         @Domain(PLAYER) class Handler {
-            @HandleMethod void buy(Buy buy) { notes.add("buy"); }
+            @HandleMethod(routeKey = "key") void buy(Invalid buy) { notes.add("buy"); }
             @HandleMethod(routeKey = "guildId") void broken(Broken message) { notes.add("broken"); }
         }
-        try (GameRuntime routes = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads(), (source, message) -> {
-            if (((Buy) message).item() < 0) throw new IllegalArgumentException("bad key");
-            throw new IllegalStateException("broken resolver");
-        }).errorHandler((context, cause) -> errors.add(cause)).build()) {
-            Dispatcher dispatcher = Dispatcher.builder(routes).register(List.of(new Handler())).build();
-            dispatch(dispatcher, new Buy(-1));
-            dispatch(dispatcher, new Buy(1));
-            dispatch(dispatcher, new Broken());
-            dispatcher.dispatch(role, new Broken(), null);
-        }
+        Dispatcher dispatcher = Dispatcher.builder(runtime).register(List.of(new Handler())).build();
+        dispatch(dispatcher, new Invalid(-1));
+        dispatch(dispatcher, new Invalid(1));
+        dispatch(dispatcher, new Broken());
+        dispatcher.dispatch(role, new Broken(), null);
         assertEquals(List.of("fail:" + INVALID_ROUTE_KEY, "fail:" + RUNTIME_EXECUTION_ERROR,
                 "fail:" + RUNTIME_EXECUTION_ERROR), List.copyOf(answers));
         assertTrue(notes.isEmpty());

@@ -18,7 +18,7 @@
 
 网关和客户端都把 Netty 的 `MESSAGE_SIZE_ESTIMATOR` 设为 `GamePacketCodec.SIZES`。跨线程提交的包在等待编码时，4 字节长度、12 字节包头和 protobuf 消息体的序列化大小就已计入写水位。
 
-世界服只在一条路由上维护内存中的在线名单，使用一个固定工作线程，最多等待 4,096 个任务。游戏服的 `LOGIN` 和 `PLAYER` 域在缓存未命中时可能同步读取数据库，因此使用虚拟线程。
+游戏服只为 `PLAYER` 域启用 `businessId` 路由，登录按消息中的 `userId` 路由。网关在分发进入世界的请求之前检查登录状态。世界服的 `WorldHandle` 在 `@Domain` 上用 `DomainConstant.WORLD_KEY` 固定在线名单的路由，离线和断线清理也用同一个键。世界服使用一个固定工作线程，最多等待 4,096 个任务。游戏服的 `LOGIN` 和 `PLAYER` 域在缓存未命中时可能同步读取数据库，因此使用虚拟线程。
 
 每个游戏服由 Spring 管理一个 `SnowflakeIdGenerator`，新角色和所有 AI 审计日志共用它。使用 `IdLayout.DEFAULT` 时，各游戏服的 `rpc.node` 应互不重复，取值范围为 0–1023。已有用户再次登录同一区服时沿用已保存的角色 ID。
 
