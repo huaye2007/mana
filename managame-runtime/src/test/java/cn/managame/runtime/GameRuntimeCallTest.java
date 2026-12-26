@@ -68,7 +68,7 @@ class GameRuntimeCallTest {
     }
 
     private Dispatcher start(RouteExecutor executor, List<TaskInterceptor> interceptors) {
-        runtime = GameRuntime.builder().domain(PLAYER, executor).errorHandler((context, cause) -> errors.add(cause)).intercept(interceptors).build();
+        runtime = GameRuntime.builder().businessIdDomains(List.of(PLAYER)).domain(PLAYER, executor).errorHandler((context, cause) -> errors.add(cause)).intercept(interceptors).build();
         return Dispatcher.builder(runtime).register(List.of(new Trades())).build();
     }
 

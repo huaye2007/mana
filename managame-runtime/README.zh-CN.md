@@ -22,9 +22,10 @@ static final int PLAYER = 1, GUILD = 2, WORLD = 3;
 static final byte ROLE = 1;
 
 GameRuntime runtime = GameRuntime.builder()
-        .domain(PLAYER, RouteExecutors.virtualThreads())                              // 按当前操作的玩家路由
-        .domain(GUILD, RouteExecutors.virtualThreads())                              // 处理方法自己指定：routeKey = "guildId"
-        .domain(WORLD, RouteExecutors.striped(1), RouteKeys.constant(0))              // 全部在同一条路由上
+        .domain(PLAYER, RouteExecutors.virtualThreads())
+        .domain(GUILD, RouteExecutors.virtualThreads())
+        .domain(WORLD, RouteExecutors.striped(1))
+        .businessIdDomains(List.of(PLAYER))
         .build();
 
 runtime.execute(GameContext.of(PLAYER, 1001, ROLE, 1001), context -> players.get(context.businessId()).levelUp());
@@ -87,7 +88,7 @@ runtime 把这次调用分成两个 `GameTask`。
 
 ## Domain、执行器与路由键
 
-每个 domain 注册一次，同时指定执行它的任务的执行器，以及为消息找路由键的 `RouteKeyResolver`。
+每个 domain 用 `domain(id, executor)` 注册一个执行器，路由键由业务决定。
 
 **执行器**
 
@@ -106,37 +107,34 @@ runtime、内置执行器和 `GameTimer` 创建的线程不继承创建者的 `I
 
 可能阻塞在数据库调用上的任务适合虚拟线程。短小的纯计算任务可以用真实的键分布测一下 striped。工作线程自旋时会和 EventLoop 争用 CPU，选择线程数时也要带上网络流量比较。两种执行器都会串行处理同一个键。等待上限要考虑域能容忍的延迟，例如前方有 100 个任务，每个执行 1 ms，排队就要 100 ms。用突发流量检查 `tasks.pending`、`routes.max_pending` 和 `tasks.refused`，还要考虑可以越过上限的接续任务。
 
-**路由键**：每个 domain 的 resolver 为这个 domain 收到的所有消息统一给出路由键：
+**路由键**
 
-- `RouteKeys.businessId()`，即 `domain(id, executor)` 的默认值：当前操作的玩家，请求取会话里的，事件取发布任务的。大多数
-  domain 用它就够了。
-- `RouteKeys.constant(key)`：所有消息走同一条路由。
-- 自定义 lambda `(source, message) -> key`。解析器或路由键取值方法抛出 `IllegalArgumentException` 时，Dispatcher 应答 `INVALID_ROUTE_KEY`，HttpRoutes 返回 400。其他运行时异常会记录错误日志，分别应答 `RUNTIME_EXECUTION_ERROR` 和 HTTP 500。此时尚未提交任务，不会调用任务错误处理器。
+业务用 `businessIdDomains(List.of(PLAYER))` 指定哪些域可以按来源的 `businessId` 路由。列出的域必须在构建完成前注册执行器。
+Dispatcher、EventBus 和 HttpRoutes 在注册处理器时，按以下顺序选定一条规则。
 
-消息本身带着路由键的处理方法（比如捐献给哪个公会），在注解里写出这个成员，各个消息里叫什么名字都行：
+1. `@HandleMethod`、`@EventMethod` 或 `@HttpMethod` 的 `routeKey` 指定消息成员，取该成员的值。
+2. `@Domain` 的 `routeKey` 指定非零 `long` 常量。方法上的 `@Domain` 会整体替换类上的 `@Domain`。
+3. 只有列在 `businessIdDomains` 中的域才使用来源的 `businessId`。
+
+没有可用规则时注册失败。`@Domain` 的 `routeKey` 为 0 表示未指定。选定规则后读到 0 或 null 会直接拒绝路由，不再尝试下一条规则。
+此时或取值方法抛出 `IllegalArgumentException` 时，Dispatcher 应答 `INVALID_ROUTE_KEY`，HttpRoutes 返回 400。取值方法抛出其他运行时异常时，记录错误日志，分别应答 `RUNTIME_EXECUTION_ERROR` 和 HTTP 500。此时任务尚未开始。
 
 ```java
-@Domain(GUILD)
-class GuildHandle {
-    @HandleMethod(routeKey = "guildId")         // 在 GUILD:捐献的公会 上执行
-    HandleResult donate(Donate donate) { ... }
-    @HandleMethod(routeKey = "targetGuildId")   // 另一个消息里叫别的名字
-    HandleResult apply(ApplyReq apply) { ... }
+@Domain(value = WORLD, routeKey = 1)
+class Rankings {
+    @HandleMethod HandleResult overall(Overall request) { ... }
+    @HandleMethod(routeKey = "rankType") HandleResult ranking(Ranking request) { ... }
 }
 ```
 
-- `routeKey` 是方法参数里那个消息的成员名：先找同名的无参方法，再找它的 getter（`getGuildId()`，protobuf 和 JavaBean
-  的命名），再找字段。声明类型必须是 `byte`、`short`、`int`、`long`、`char` 或对应的包装类型。成员不存在或声明为
-  `void`、`Number`、`Object` 等其他类型时，注册就会失败。每条消息只多一次 method handle 调用。
-  包装类型的键为 null 时，Dispatcher 应答 `INVALID_ROUTE_KEY`，HttpRoutes 返回 400。
-- 只有需要的方法才写；同一个 domain 或同一个类里没写的方法，照样用 domain 的路由键。
-- 一个 domain 里路由键的含义要一致：公会 domain 里每个方法都必须按公会 id 路由，不管消息里叫什么名字，否则不同公会的任务会
-  排到同一条路由上，同一个公会的任务也不再依次执行。框架判断不了一个成员装的是哪种 id。
+总榜固定走键 1，分类榜按请求的 `rankType` 路由。访问同一份状态的任务要选同一条路由，不同路由的任务可能并发执行。
 
-不在任何玩家任务里发布的事件或请求没有操作的玩家，按 businessId 路由的 domain 会把它排到 0 号路由上：玩家的事件要在该玩家
-的任务里发布。
+以 `routeKey = "guildId"` 为例，先在消息类中依次查找 `guildId()`、`getGuildId()` 和字段 `guildId`，再逐级向父类查找。
+成员类型必须是 `byte`、`short`、`int`、`long`、`char` 或对应的包装类型。注册时编译为方法句柄，成员缺失或类型不符会立即报错。
 
-路由后的任务，业务身份总是来源的身份：为玩家消息执行的公会处理器，`businessType` / `businessId` 是这个玩家。`runtime.route(domain, source, message)` 返回入口为没写 `routeKey` 的处理方法使用的 `Route`。
+路由不改变业务身份。公会处理器替玩家执行时，`businessType` 和 `businessId` 仍属于该玩家。HTTP 请求和任务外发布的事件没有玩家身份，处理器需要指定消息成员或固定键。
+
+迁移旧代码时，注册执行器改用 `domain(id, executor)`，固定键移到处理器的 `@Domain`，使用业务 ID 的域单独声明。需要计算键时可以在消息上提供无参方法。自定义入口可以直接构造上下文交给 `runtime.execute`，注解入口使用 `AnnotatedMethod.route(source, message)`。
 
 ## 处理器：注解声明，批量注册
 
@@ -144,7 +142,7 @@ class GuildHandle {
 
 | 注解 | 处理什么 | 入口 |
 | --- | --- | --- |
-| `@Domain(id)` | 标在类（或单个方法）上：其中的处理器在哪个 domain 执行 | |
+| `@Domain(id)` | 在类或单个方法上指定 domain 和可选的固定 `routeKey` | |
 | `@HandleMethod` | 消息 | `Dispatcher` |
 | `@EventMethod` | 事件 | `EventBus` |
 | `@HttpMethod(path)` | HTTP 请求，默认 POST，可用 `method` 指定 | `HttpRoutes` |
@@ -212,7 +210,7 @@ class Gateway implements ConnectionHandler {
 }
 ```
 
-- 来源是消息带进来的上下文，由入口为每条消息建立：谁在执行（比如连接登录的角色），以及消息的 metadata（比如 trace id）。domain 由处理器决定，路由键由处理器的 routeKey 成员或 domain 的解析器决定。会话是业务自己的东西，不进入 runtime；入口给它绑定角色，比如在登录的应答里。
+- 来源是消息带进来的上下文，由入口为每条消息建立：谁在执行（比如连接登录的角色），以及消息的 metadata（比如 trace id）。处理器的注解决定 domain 和路由规则。会话是业务自己的东西，不进入 runtime；入口给它绑定角色，比如在登录的应答里。
 - 应答经回调回去，回调里捕获了回去的路（连接、包的序号），所以上下文不需要连接，稍后在别的线程上应答也一样。在请求之外推送给玩家（来自定时器或别的玩家的路由），走业务自己维护的角色到会话的登记，由网关维护。
 - 回调最多调用一次，在应答发生的线程上执行，不能阻塞。单向消息不传回调。
 - 所有结果都以 `HandleResult` 交给回调，字段是 `code`、`data` 和 `args`：成功时是 `SUCCESS` 和返回结果；失败时是错误码和原样的参数，没有参数时是空数组，框架自己的失败也一样。它们放在包里的什么位置由业务决定，例如放在失败包的 body 里。
@@ -263,6 +261,7 @@ Dispatcher dispatcher = Dispatcher.builder(runtime)
 - `handler` 是处理器的 `java.lang.reflect.Method`：能读到它的类、方法名，以及应用加在类或方法上的注解，比如应用自己的 `@Feature("shop")`，按名字开关功能。`message` 是处理器将要拿到的消息。
 - 所有把消息交给这个 Dispatcher 的入口都经过它，客户端网关和别的服务器进来的入口一样，检查只写一处。
 - 续接请求的任务、事件、定时器都不经过它；没有到达处理器的消息也不经过它：没有处理器的、路由不了的、被 runtime 拒绝的。
+- 路由先于 `LoginCheck`。按 `businessId` 路由的请求在未登录时会因键为 0 收到 `INVALID_ROUTE_KEY`。如果要返回业务自己的未登录错误，在网关分发前检查登录状态。
 - `before` 按拦截器添加的顺序执行，然后是处理器，再按相反顺序执行 `before` 返回了 true 的那些拦截器的 `after`。`before` 返回 false 时，处理器和之后的 `before` 都不再执行，也不会交给错误处理器，因为拒绝不是错误。被拒绝的请求由拦截器自己应答，没有应答时以 `RUNTIME_EXECUTION_ERROR` 应答，因为请求一定会得到应答。
 - `after` 拿到处理器或后面某个 `before` 抛出的异常，没有则为 null。处理器返回的应答此时已经发出；void 的处理器可能之后才应答。
 - `before` 或 `after` 抛异常时，和处理器抛异常一样处理：请求以 `RUNTIME_EXECUTION_ERROR` 应答，已经应答过的除外，异常交给错误处理器。
@@ -289,6 +288,7 @@ class SavePlayer implements TaskInterceptor {             // 不管是请求、�
 GameRuntime runtime = GameRuntime.builder()
         .domain(PLAYER, RouteExecutors.virtualThreads())
         .domain(LOGIN, RouteExecutors.virtualThreads())
+        .businessIdDomains(List.of(PLAYER))
         .intercept(List.of(new Trace(), new SavePlayer()))
         .build();
 ```
@@ -307,20 +307,24 @@ record LevelUp(long playerId, long guildId, int level) {}   // 只是数据，�
 
 @Domain(PLAYER)
 class Quests {
-    @EventMethod void onLevelUp(LevelUp event) { ... }                        // 在 PLAYER:发布事件的玩家 上执行
+    @EventMethod(routeKey = "playerId")
+    void onLevelUp(LevelUp event) { ... }
 }
 @Domain(GUILD)
 class GuildLog {
-    @EventMethod(routeKey = "guildId")                                         // 在 GUILD:guildId 上执行
-    void onLevelUp(GameContext context, LevelUp event) { ... }
+    @EventMethod(routeKey = "guildId")
+    void onLevelUp(LevelUp event) { ... }
 }
 
 EventBus events = EventBus.builder(runtime).register(List.of(new Quests(), new GuildLog())).build();
 events.publish(new LevelUp(1001, 7, 10));
 ```
 
+任务内外都可以直接发布。EventBus 根据两个订阅者的注解，分别向 `(PLAYER, 1001)` 和 `(GUILD, 7)` 提交任务。
+升级的玩家由 `event.playerId()` 指定。两个订阅者通过 `Context.current().businessId()` 读到的都是发布者的身份，任务外发布时为 0。
+
 - 每个订阅者都是独立任务。与发布者同路由的订阅者在发布任务结束后执行，其他路由的订阅者可以与发布任务并行执行。同一条路由按发布顺序收到事件。所有订阅者共享同一个事件对象，建议使用不可变事件。
-- 订阅者继承发布任务的业务身份和 metadata。在任务之外发布时，每次发布都有独立的空来源上下文。
+- 订阅者继承发布任务的 metadata，在任务之外发布时 metadata 为空。
 - 事件按精确类型匹配订阅者，按注册顺序提交任务。路由或提交失败时继续投递给其他订阅者，最后抛出第一个异常。后续异常会附加到第一个异常上，遇到与第一个相同的异常实例时跳过附加。
 - 上下文参数的类型为 `GameContext`（或 `Context`）。
 
@@ -333,7 +337,7 @@ GameTimer timer = new GameTimer(runtime);    // 默认 10 ms 一格；new GameTi
 Scheduled expiry = timer.after(Duration.ofSeconds(30), context -> buffs.expire(context.businessId()));
 timer.at(building.finishMillis(), context -> building.complete());
 // 任意位置：使用自己给出的上下文
-timer.every(GameContext.of(WORLD, 0), Duration.ofMinutes(1), context -> world.tick());
+timer.every(GameContext.of(WORLD, 1), Duration.ofMinutes(1), context -> world.tick());
 
 expiry.cancel();
 timer.close();
@@ -380,15 +384,15 @@ timers.cancelAll();                                                           //
 
 ```java
 class DailyJobs {
-    @Cron(domain = WORLD, value = "0 0 5 * * *")                                  // 每天 05:00:00，routeKey 默认 0
+    @Cron(domain = WORLD, routeKey = 1, value = "0 0 5 * * *")                    // 每天 05:00:00
     void resetDaily() { world.resetDaily(); }
 
-    @Cron(domain = GUILD, routeKey = 0, value = "0 0 20 * * SAT")
+    @Cron(domain = GUILD, routeKey = 7, value = "0 0 20 * * SAT")
     void openWar(GameContext context) { war.open(); }
 }
 
 List<Scheduled> jobs = timer.register(List.of(new DailyJobs()));                 // 排上每个 @Cron 方法
-timer.cron(GameContext.of(WORLD, 0), activity.cron(), context -> activity.open()); // 代码里的同等写法，比如表达式来自配置
+timer.cron(GameContext.of(WORLD, 1), activity.cron(), context -> activity.open()); // 代码里的同等写法，比如表达式来自配置
 ```
 
 - 表达式 6 段：秒、分、时、日、月、周。每段是 `*`、一个值、范围 `a-b`、列表 `a,b` 或步长（`*/15`、`5/20`、`9-17/2`）；月可写 `JAN`–`DEC`，周可写 `SUN`–`SAT` 或 `0`–`7`（0 和 7 都是周日）；`?` 等同于 `*`。日和周都写了具体值时，满足其一就触发，与 Unix cron 相同。不支持 `L`、`W`、`#`。
@@ -398,13 +402,13 @@ timer.cron(GameContext.of(WORLD, 0), activity.cron(), context -> activity.open()
 ## HTTP
 
 ```java
-record SendMail(String title, String text) {}
+record SendMail(long roleId, String title, String text) {}
 record GuildNotice(long guildId, String text) {}
 
 @Domain(PLAYER)
 class PlayerAdmin {
-    @HttpMethod("/mail") String mail(SendMail mail) {          // POST；参数就是请求体
-        mails.send(Context.current().businessId(), mail);
+    @HttpMethod(value = "/mail", routeKey = "roleId") String mail(SendMail mail) {          // POST；参数就是请求体
+        mails.send(mail.roleId(), mail);
         return "ok";
     }
 }
@@ -426,17 +430,18 @@ NetworkServer.start(8080, HttpInitializer.http().contextPath("/admin").handler(r
 ```
 
 - 接口只有一个参数，由编解码器从请求中读出，通常就是请求体。路径在监听的 contextPath 之下精确匹配；方法默认为 POST，需要其它方法时用 `method` 指定，例如 `@HttpMethod(value = "/status", method = "GET")`。
-- `routeKey` 读的就是这个参数，所以 `@HttpMethod(value = "/notice", routeKey = "guildId")` 按请求体上的那个成员路由；没写时由 domain 的 resolver 路由。
+- `routeKey` 读的就是这个参数，所以 `@HttpMethod(value = "/notice", routeKey = "guildId")` 按请求体上的那个成员路由。使用固定键时可以写 `@Domain(value = WORLD, routeKey = 1)`。
 - 接口一般用不到上下文。需要时在接口内调用 `HttpRequestContext.current()`，或者把它声明为第一个参数：`(HttpRequestContext context, SendMail mail)`。通过它可以取 `request()`（读请求头和查询参数，接口返回前可读）、`remoteAddress()`，以及用 `reply` / `fail` 稍后应答。
-- 每个 HTTP 请求都有独立的空来源上下文，`businessType` 和 `businessId` 都是 0。路由解析器写入的 metadata 只对这次请求生效。业务归属由接口从参数里读，编解码器可以从请求体和查询参数填充参数对象。
+- 每个 HTTP 请求都有独立的空来源上下文，`businessType` 和 `businessId` 都是 0。业务归属由接口从参数里读，编解码器可以从请求体和查询参数填充参数对象。
 - 状态码：未知路径 404；方法不对 405 并带 `Allow`；编解码器读不出参数 400，路由抛 `IllegalArgumentException` 也是 400；任务被拒绝（已关闭、过载）503；接口抛异常 500。
 - 辅助方法：`HttpRequests.query`、`longQuery`、`text`。
 
 **返回值**：接口的返回值就是它的应答，类型按需要选：
 
 ```java
-@HttpMethod("/mail") HttpResult mail(SendMail mail) { return HttpResult.ok(mails.send(mail)); }    // 接口统一的格式
-@HttpMethod("/pay/notify") PayAck payNotify(PayNotice notice) { return new PayAck("SUCCESS"); }    // 对方指定的格式
+@HttpMethod(value = "/mail", routeKey = "roleId") HttpResult mail(SendMail mail) { return HttpResult.ok(mails.send(mail)); }    // 接口统一的格式
+@HttpMethod(value = "/pay/notify", routeKey = "roleId") PayAck payNotify(PayNotice notice) { return new PayAck("SUCCESS"); }    // 对方指定的格式
+@Domain(value = WORLD, routeKey = 1)
 @HttpMethod(value = "/export", method = "GET") FullHttpResponse export(FullHttpRequest request) { ... }   // 自己定状态码和响应头
 ```
 
@@ -464,7 +469,9 @@ class JsonCodec implements HttpCodec {
 }
 ```
 
-解码在连接的 EventLoop 上、调用接口之前进行。重写 `encodeFailure(errorCode, args)` 可以定制失败响应，默认任务被拒绝时 503、其它情况 500，错误码作为文本。HTTP 要显示的是文案而不是参数，所以用游戏自己的文案表生成；它抛异常时以 500 空响应应答：
+解码在连接的 EventLoop 上、调用接口之前进行。编解码器必须返回最终响应。如果 `encode` 抛出异常、返回 null 或 1xx 响应，runtime 会用 `RUNTIME_EXECUTION_ERROR` 调用 `encodeFailure`。如果 `encodeFailure` 出现上述情况，runtime 会返回空的 500 响应。被丢弃的 1xx 响应由 runtime 释放。
+
+`encodeFailure(errorCode, args)` 默认在任务被拒绝时返回 503，其它情况返回 500，正文为错误码。重写此方法可以用游戏自己的文案表生成失败响应。
 
 ```java
 public FullHttpResponse encodeFailure(int errorCode, String[] args) throws IOException {
@@ -480,7 +487,7 @@ public FullHttpResponse encodeFailure(int errorCode, String[] args) throws IOExc
   任务抛出异常时，runtime 解除上下文绑定后仍在工作线程上发送失败应答、调用错误处理器。在这里调用 `close()` 会抛出 `IllegalStateException`。需要停服时可以调用 `shutdown()`，再由其他线程等待结束。
   错误处理器抛异常或计数器更新失败时，runtime 记录错误并继续处理这条路由的任务。计数器更新失败不影响请求应答。
 - 限流和关闭只针对从外部进来的工作。在游戏任务里调用 `execute` 不会因为过载或关闭被拒绝，已接受的工作能把开始的事做完。任务在 runtime 之外发起的工作经它的 `continuation()` 回来，同样不会因为过载被拒绝：一条路由超出上限的量，最多是正在回来路上的结果数；只有已关闭的 runtime 会以 `RUNTIME_CLOSED` 拒绝它。其它调用方都算入口，它们的任务可能被拒绝；例外是用 `handOn` 交进来的、已经发生且没有第二次机会的事，它同样只会被已关闭的 runtime 拒绝。任务不断给自己交工作时同样会越过所有限制，可以从 `routes.max_pending` 发现。
-- `shutdown()` 拒绝来自外部的任务，并立即返回。已接受的任务继续执行，也可以继续交出工作，所有 domain 都没有工作后执行器才关闭；`awaitTermination(timeout)` 等到这一步，`close()` 两者都做，不能在任务中调用。先关闭各入口（服务器、RPC、定时器等），再关闭 runtime，这样 RPC 回调带回来的工作进来时 runtime 还能接受。
+- `shutdown()` 拒绝来自外部的任务，无需等待任务结束就返回。多个线程同时调用也只启动一次关闭流程。已接受的任务继续执行，也可以继续交出工作。所有 domain 都没有工作后执行器才关闭。`awaitTermination(timeout)` 等到这一步，`close()` 两者都做，不能在任务中调用。先关闭各入口（服务器、RPC、定时器等），再关闭 runtime，这样 RPC 回调带回来的工作进来时 runtime 还能接受。
 - runtime 关闭时实时检查各 domain 是否还有任务。内置执行器找到第一个未完成任务就停止本次扫描，自定义执行器通过 `pending()` 提供当前积压。游戏任务内部交出的工作、continuation 和显式的 `handOn` 直接交给 `RouteExecutor.handOn`。执行器自身关闭后，即使键已经有队列，`execute` 和 `handOn` 也都会拒绝新任务，已接受的任务继续执行完。
 
 ### 接入外部异步客户端

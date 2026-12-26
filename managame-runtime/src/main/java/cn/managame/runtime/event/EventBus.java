@@ -20,15 +20,15 @@ import java.util.Objects;
  * <pre>{@code
  * @Domain(GUILD)
  * class GuildSystem {
- *     @EventMethod void onJoined(GuildJoined event) { ... }
+ *     @EventMethod(routeKey = "guildId") void onJoined(GuildJoined event) { ... }
  * }
- * EventBus events = EventBus.builder(runtime).register(List.of(guildSystem, questSystem)).build();
+ * EventBus events = EventBus.builder(runtime).register(List.of(new GuildSystem())).build();
  * events.publish(new GuildJoined(playerId, guildId));
  * }</pre>
  *
- * A subscriber runs in its domain, on the route key its routeKey member of the event holds, or else the domain's
- * resolver finds for the event and the publishing context, acting for the publisher's business identity with its metadata; outside a game task the
- * publisher is a fresh empty context for each publication. Subscribers receive events of exactly their class.
+ * A subscriber runs on its own route with the publisher's business identity and metadata. Its routeKey member
+ * takes priority over the key on its Domain. Outside a game task the publisher has no business identity or
+ * metadata. Subscribers receive events of exactly their class.
  * On the publishing route they run after the publishing task, in publication order. On other routes they
  * may run concurrently with the publisher. Thread-safe.
  */
@@ -61,7 +61,7 @@ public final class EventBus {
         RuntimeException failure = null;
         for (AnnotatedMethod subscriber : targets) {
             try {
-                GameContext context = new GameContext(subscriber.route(runtime, publisher, event), publisher.metadata());
+                GameContext context = new GameContext(subscriber.route(publisher, event), publisher.metadata());
                 runtime.execute(context, task -> subscriber.invoke(task, event));
             } catch (RuntimeException e) {
                 if (failure == null) failure = e;

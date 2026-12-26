@@ -160,13 +160,13 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   changes. Each task has a context of its own where the framework makes it (a message, an event, an HTTP request, a
   firing of a periodic or cron timer set with a `GameContext`, which is copied), so what is put is that task's and
   what continues it.
-- **The business decides routing per domain, and a handler may name its message's key.** Each domain has its own
-  `RouteExecutor` and its own `RouteKeyResolver`, set once for the whole domain: by default the source's business id
-  (the acting player). A handler whose message carries its key names that member in its annotation
-  (`@HandleMethod(routeKey = "guildId")`, also `@EventMethod` and `@HttpMethod`): a method, its getter or a field,
-  compiled into a method handle at registration, so a missing member fails at startup and a message pays one call.
-  Only the handlers that need it name one, since messages name the same key differently; a domain's key keeps one
-  meaning (a guild's id in a guild domain).
+- **Business code chooses handler routes.** Register executors with `domain(id, executor)` and declare the domains
+  that may use the source's business id with `businessIdDomains(List.of(PLAYER))`. At registration a named message
+  member on `@HandleMethod`, `@EventMethod` or `@HttpMethod` takes priority over a nonzero fixed long key on
+  `@Domain`. A method's Domain replaces the class annotation. A handler with neither key must belong to a declared
+  business id domain or registration fails. A selected key of zero or null fails routing without fallback.
+  Read a named member through a no-argument method, getter or field compiled to a method handle at registration.
+  Preserve the source's business identity regardless of the route. Direct execution uses the supplied context.
 - **Handlers are annotated and registered in batches at startup:** `@HandleMethod`, `@EventMethod`,
   `@HttpMethod`, placed by `@Domain`. A handler takes one message parameter, optionally preceded by its context.
   Dispatcher and EventBus match exact classes and reject primitive message parameters at registration.

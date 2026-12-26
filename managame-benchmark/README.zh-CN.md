@@ -9,7 +9,7 @@
 | `cn.managame.benchmark.common` | `MetadataBenchmark`、`IdGeneratorBenchmark`、`MetricsBenchmark` | 构建 metadata、读取一个值、包装收到的字节、再设置一个值；生成 id；用 no-op 指标计数，与什么都不做对比；经 `Metrics` 用 LongAdder 计数，与直接用 LongAdder 对比，单线程和四线程（ns/op） |
 | `cn.managame.benchmark.network` | `EchoThroughputBenchmark`、`EchoLatencyBenchmark`，以及对应的 `…ProcessBenchmark` | 在回环地址上回显带长度前缀的消息：多个消息在途时的每秒吞吐，以及单条消息的往返时间 |
 | `cn.managame.benchmark.network` | `TransportLatencyBenchmark`、`TransportLatencyProcessBenchmark` | 64 字节消息在 TCP、TLS、二进制 WS、WSS 上的往返时间，以及 256 条 TCP 连接轮流收发的延迟 |
-| `cn.managame.benchmark.runtime` | `ExecuteThroughputBenchmark`、`DispatchThroughputBenchmark`、`RouteLoadBenchmark` | 带和不带拦截器或指标的任务与请求吞吐，跨路由调用、续接、热键、新键、雪花 ID、满队列交接，以及任务和定时器延迟 |
+| `cn.managame.benchmark.runtime` | `ExecuteThroughputBenchmark`、`DispatchThroughputBenchmark`、`RouteLoadBenchmark` | 带和不带拦截器或指标的任务与请求吞吐、无应答消息分发、固定键和按消息成员路由、跨路由调用、续接、热键、新键、雪花 ID、满队列交接，以及任务和定时器延迟 |
 | `cn.managame.benchmark.runtime` | `MixedLoadBenchmark` | 热键和阻塞任务混合时的往返延迟，以及开关排队计时的吞吐差异 |
 | `cn.managame.benchmark.runtime` | `GameTimerBenchmark` | 定时器注册和取消吞吐，以及保留 10,240 或 1,048,576 个定时器时的游戏调时延迟 |
 | `cn.managame.benchmark.runtime` | `StripedPurchaseBenchmark` | 通过 Dispatcher 在 4 或 8 个固定工作线程上执行内存购买逻辑，对比开启和关闭指标时的吞吐量 |

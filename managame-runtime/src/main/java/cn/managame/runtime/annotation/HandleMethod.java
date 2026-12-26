@@ -29,8 +29,8 @@ public @interface HandleMethod {
      * The member of the message whose value is the route key, such as {@code "guildId"}: a no-argument method of that
      * name or its getter ({@code getGuildId()}, as protobuf and JavaBeans name it), or a field, of an integral type or
      * its box. It is compiled into a method handle at registration, which fails for a message without it, and read
-     * once per message. Empty, the default, routes by the domain's resolver. Every method of a domain must route by
-     * the same kind of key, such as the guild's id in a guild domain.
+     * once per message. This overrides {@link Domain#routeKey()}. With neither key, registration fails unless the
+     * domain was declared in {@link cn.managame.runtime.GameRuntime.Builder#businessIdDomains}.
      */
     String routeKey() default "";
 }

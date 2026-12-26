@@ -23,7 +23,7 @@ import java.util.function.Function;
  * A handler method found by its annotation and compiled once, at registration, into a method handle, so calling
  * it costs no reflection. It takes the message, or a context and the message, and runs in the domain of its
  * {@link Domain}, on the method or else on the class, on the route key its annotation's routeKey member of the
- * message holds, or else the domain's resolver gives. Registries such as the EventBus and the Dispatcher build on it.
+ * message holds, then the fixed key of its Domain, then the source's business id in domains configured for it.
  */
 public final class AnnotatedMethod {
     private final Object target;
@@ -32,7 +32,7 @@ public final class AnnotatedMethod {
     private final Class<?> contextType, messageType;
     private final MethodHandle handle;
 
-    /** Reads the route key from the message, {@code (Object) long}; null to route by the domain's resolver. */
+    /** Reads a message member or returns a constant, both as {@code (Object) long}. Null uses the business id. */
     private final MethodHandle routeKey;
 
     private AnnotatedMethod(Object target, Method method, int domain, Class<?> contextType, Class<?> messageType, MethodHandle handle,
@@ -49,7 +49,7 @@ public final class AnnotatedMethod {
     /**
      * The methods of {@code target} and its superclasses carrying {@code annotation}, in name order; a method
      * overridden in a subclass counts once. {@code routeKey} gives the annotation's routeKey, the message member to
-     * route by, or empty for the domain's resolver. Throws IllegalArgumentException for a static method, a method
+     * route by, or empty for the default of its Domain. Throws IllegalArgumentException for a static method, a method
      * taking other parameters, one without a registered domain, or one whose message lacks its routeKey member.
      */
     public static <A extends Annotation> List<AnnotatedMethod> scan(GameRuntime runtime, Object target, Class<A> annotation, Function<? super A, String> routeKey) {
@@ -85,9 +85,14 @@ public final class AnnotatedMethod {
         Domain domain = method.getAnnotation(Domain.class);
         if (domain == null) domain = target.getClass().getAnnotation(Domain.class);
         if (domain == null) throw invalid(method, "needs @Domain on the method or its class");
-        runtime.checkDomain(domain.value());
+        boolean byBusinessId = runtime.routesByBusinessId(domain.value());
         Class<?> messageType = parameters[parameters.length - 1];
-        MethodHandle routeKeyReader = routeKey.isEmpty() ? null : routeKeyReader(method, messageType, routeKey);
+        MethodHandle routeKeyReader = null;
+        if (!routeKey.isEmpty()) routeKeyReader = routeKeyReader(method, messageType, routeKey);
+        else if (domain.routeKey() != 0)
+            routeKeyReader = MethodHandles.dropArguments(MethodHandles.constant(long.class, domain.routeKey()), 0, Object.class);
+        else if (!byBusinessId)
+            throw invalid(method, "needs a routeKey for domain " + domain.value() + " on the handler or @Domain");
         try {
             method.setAccessible(true);
             MethodHandle handle = MethodHandles.lookup().unreflect(method).bindTo(target);
@@ -160,21 +165,25 @@ public final class AnnotatedMethod {
     public int domain() { return domain; }
 
     /**
-     * Where {@code message}, arriving from {@code source}, runs: in the method's domain, on the key its routeKey member
-     * holds, or else on the one the domain's resolver gives, acting for the source. A null boxed key throws
-     * IllegalArgumentException. Exceptions from the getter or resolver pass through.
+     * Uses the rule selected at registration and preserves the source's business identity.
+     * A null or zero key throws IllegalArgumentException.
+     * A getter's runtime exception passes through.
      */
-    public Route route(GameRuntime runtime, Context source, Object message) {
-        if (routeKey == null) return runtime.route(domain, source, message);
-        long key;
+    public Route route(Context source, Object message) {
+        long id = source.businessId();
+        long key = routeKey == null ? id : readKey(message);
+        if (key == 0) throw new IllegalArgumentException("Zero route key for " + this);
+        return Route.of(domain, key, source.businessType(), id);
+    }
+
+    private long readKey(Object message) {
         try {
-            key = (long) routeKey.invokeExact(message);
+            return (long) routeKey.invokeExact(message);
         } catch (RuntimeException | Error e) {
             throw e;
         } catch (Throwable e) {
             throw new UndeclaredThrowableException(e);
         }
-        return Route.of(domain, key, source.businessType(), source.businessId());
     }
 
     /** The class of message this method handles. */

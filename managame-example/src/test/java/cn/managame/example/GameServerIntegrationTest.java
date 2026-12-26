@@ -36,10 +36,10 @@ class GameServerIntegrationTest {
         try (var runtime = new WorldServerConfig().gameRuntime()) {
             var first = new CompletableFuture<Thread>();
             var second = new CompletableFuture<Thread>();
-            runtime.execute(GameContext.of(DomainConstant.WORLD, 0), _ -> first.complete(Thread.currentThread()));
+            runtime.execute(GameContext.of(DomainConstant.WORLD, DomainConstant.WORLD_KEY), _ -> first.complete(Thread.currentThread()));
             Thread worker = first.get(5, TimeUnit.SECONDS);
             assertFalse(worker.isVirtual());
-            runtime.handOn(GameContext.of(DomainConstant.WORLD, 0), _ -> second.complete(Thread.currentThread()));
+            runtime.handOn(GameContext.of(DomainConstant.WORLD, DomainConstant.WORLD_KEY), _ -> second.complete(Thread.currentThread()));
             assertSame(worker, second.get(5, TimeUnit.SECONDS));
         }
     }

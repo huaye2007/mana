@@ -209,7 +209,7 @@ class RuntimeMetricsTest {
     private static final GameContext PLAYER_ONE = GameContext.of(PLAYER, 1, (byte) 1, 1);
 
     private GameRuntime observed() {
-        return GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads()).errorHandler((context, cause) -> {}).metrics(backend).build();
+        return GameRuntime.builder().businessIdDomains(List.of(PLAYER)).domain(PLAYER, RouteExecutors.virtualThreads()).errorHandler((context, cause) -> {}).metrics(backend).build();
     }
 
     private long executed(int domain) { return backend.count("managame.runtime.tasks.executed", "domain", String.valueOf(domain)); }
@@ -221,7 +221,7 @@ class RuntimeMetricsTest {
             }
         };
         List<Throwable> errors = new CopyOnWriteArrayList<>();
-        GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads())
+        GameRuntime runtime = GameRuntime.builder().businessIdDomains(List.of(PLAYER)).domain(PLAYER, RouteExecutors.virtualThreads())
                 .metrics(broken).errorHandler((context, cause) -> errors.add(cause)).build();
         Dispatcher dispatcher = Dispatcher.builder(runtime).register(List.of(new Shop())).build();
         List<Integer> codes = new CopyOnWriteArrayList<>();
@@ -265,7 +265,7 @@ class RuntimeMetricsTest {
                 };
             }
         };
-        try (GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads()).metrics(recording).build()) {
+        try (GameRuntime runtime = GameRuntime.builder().businessIdDomains(List.of(PLAYER)).domain(PLAYER, RouteExecutors.virtualThreads()).metrics(recording).build()) {
             Dispatcher dispatcher = Dispatcher.builder(runtime).register(List.of(new Shop())).build();
             dispatcher.dispatch(PLAYER_ONE, new Buy(1), result -> {});
             assertEquals(Set.of("managame.runtime.tasks.pending[domain, 1]", "managame.runtime.routes.max_pending[domain, 1]"),
@@ -359,7 +359,7 @@ class RuntimeMetricsTest {
     }
 
     @Test void aCrossDomainCallCountsEachStepWhereItRuns() {
-        GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads())
+        GameRuntime runtime = GameRuntime.builder().businessIdDomains(List.of(PLAYER)).domain(PLAYER, RouteExecutors.virtualThreads())
                 .domain(WORLD, RouteExecutors.virtualThreads()).metrics(backend).build();
         List<Long> visited = new CopyOnWriteArrayList<>();
         runtime.execute(PLAYER_ONE, context -> runtime.call(WORLD, 2, id -> id).then(visited::add));
@@ -369,7 +369,7 @@ class RuntimeMetricsTest {
         assertEquals(1, executed(WORLD), "target");
     }
 
-    @Domain(PLAYER)
+    @Domain(value = PLAYER, routeKey = 1)
     static class Subscriber {
         @EventMethod void on(Buy event) {}
     }
@@ -396,7 +396,7 @@ class RuntimeMetricsTest {
         assertTrue(executed(PLAYER) >= 3, "subscriber, timer and at least one cron firing");
     }
 
-    @Domain(PLAYER)
+    @Domain(value = PLAYER, routeKey = 1)
     static class Admin {
         @HttpMethod("/ok") String ok(String body) { return "done"; }
         @HttpMethod("/refused") HttpResult refused(String body) { return HttpResult.fail(GOLD_SHORT, "short of gold"); }

@@ -7,12 +7,15 @@ import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 
 /**
- * The domain the annotated handler methods run in: on a class for all its methods, on a method for that one.
- * Where a method runs and what triggers it are separate: this says where, the method annotation what.
+ * Selects the domain and optionally a fixed route for its handlers. A method's Domain replaces the class's
+ * Domain. A message member named by the handler annotation takes priority over the fixed key.
  */
 @Retention(RetentionPolicy.RUNTIME)
 @Target({ElementType.TYPE, ElementType.METHOD})
 @Inherited
 public @interface Domain {
     int value();
+
+    /** A nonzero fixed key. Zero leaves the key unspecified. Only declared business id domains have a default. */
+    long routeKey() default 0;
 }

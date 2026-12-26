@@ -10,7 +10,7 @@ import java.lang.annotation.Target;
  * parameter is the request's argument, which the routes' {@link HttpCodec} reads, normally from the body:
  *
  * <pre>{@code
- * @HttpMethod("/mail") String mail(SendMail mail) { ... }
+ * @HttpMethod(value = "/mail", routeKey = "roleId") String mail(SendMail mail) { ... }
  * }</pre>
  *
  * The {@link HttpRequestContext} is {@link HttpRequestContext#current()} while the method runs, or may be declared

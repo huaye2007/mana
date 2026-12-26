@@ -35,7 +35,8 @@ class EventBusTest {
     private final GameRuntime runtime = GameRuntime.builder()
             .domain(PLAYER, RouteExecutors.virtualThreads())                              // by the acting player
             .domain(GUILD, RouteExecutors.virtualThreads())
-            .domain(ROOM, RouteExecutors.virtualThreads(), (source, message) -> { throw new IllegalArgumentException("no room"); })
+            .domain(ROOM, RouteExecutors.virtualThreads())
+            .businessIdDomains(List.of(PLAYER))
             .build();
     private final BlockingQueue<String> seen = new LinkedBlockingQueue<>();
 
@@ -43,28 +44,28 @@ class EventBusTest {
 
     @Domain(PLAYER)
     class Quests {
-        @EventMethod void onLevelUp(LevelUp event) {
+        @EventMethod(routeKey = "playerId") void onLevelUp(LevelUp event) {
             Context context = Context.current();
             seen.add("player " + context.routeKey() + " level " + event.level() + " by " + context.businessId()
                     + " " + context.metadata().get(TRACE));
         }
     }
 
-    @Domain(GUILD)
+    @Domain(value = GUILD, routeKey = 42)
     class GuildLog {
         @EventMethod(routeKey = "guildId") void onLevelUp(GameContext context, LevelUp event) {
-            seen.add("guild " + context.routeKey() + " " + context.metadata().get(TRACE));
+            seen.add("guild " + context.routeKey() + " by " + context.businessId() + " " + context.metadata().get(TRACE));
         }
     }
 
     @Test void everySubscriberRunsOnItsDomainsRouteActingForThePublisher() throws Exception {
         EventBus events = EventBus.builder(runtime).register(List.of(new Quests(), new GuildLog())).build();
         Metadata traced = Metadata.builder().put(TRACE, "t1").build();
-        runtime.execute(new GameContext(PLAYER, 1001, ROLE, 1001, traced), context -> events.publish(new LevelUp(1001, 7, 10)));
+        runtime.execute(new GameContext(PLAYER, 2002, ROLE, 2002, traced), context -> events.publish(new LevelUp(1001, 7, 10)));
 
         List<String> received = List.of(seen.poll(5, TimeUnit.SECONDS), seen.poll(5, TimeUnit.SECONDS));
-        assertTrue(received.contains("player 1001 level 10 by 1001 t1"), received.toString());
-        assertTrue(received.contains("guild 7 t1"), received.toString());
+        assertTrue(received.contains("player 1001 level 10 by 2002 t1"), received.toString());
+        assertTrue(received.contains("guild 7 by 2002 t1"), received.toString());
     }
 
     @Test void subscribersRunAfterThePublishingTaskInPublishOrder() throws Exception {
@@ -86,49 +87,51 @@ class EventBusTest {
         assertEquals(List.of("task start", "task end", "event 1", "event 2", "event 3"), order);
     }
 
-    @Test void publishingOutsideATaskActsForNobodyAndUnheardEventsAreIgnored() throws Exception {
-        EventBus events = EventBus.builder(runtime).register(List.of(new Quests())).build();
+    @Test void directPublicationRoutesByEachSubscribersMemberWithoutAnActingPlayer() throws Exception {
+        EventBus events = EventBus.builder(runtime).register(List.of(new Quests(), new GuildLog())).build();
         events.publish(new Unheard());
-        events.publish(new LevelUp(5, 0, 1));
-        assertEquals("player 0 level 1 by 0 null", seen.poll(5, TimeUnit.SECONDS), "no acting player: route 0");
+        events.publish(new LevelUp(1001, 7, 10));
+
+        List<String> received = List.of(seen.poll(5, TimeUnit.SECONDS), seen.poll(5, TimeUnit.SECONDS));
+        assertTrue(received.contains("player 1001 level 10 by 0 null"), received.toString());
+        assertTrue(received.contains("guild 7 by 0 null"), received.toString());
     }
 
-    @Test void publicationsOutsideATaskHaveSeparateSources() throws Exception {
-        try (GameRuntime external = GameRuntime.builder().domain(PLAYER, RouteExecutors.striped(1), (source, message) -> {
-            if (((LevelUp) message).level() == 1) source.put(TRACE, "first");
-            return 0;
-        }).build()) {
-            EventBus bus = EventBus.builder(external).register(List.of(new Quests())).build();
-            bus.publish(new LevelUp(5, 0, 1));
-            bus.publish(new LevelUp(5, 0, 2));
-            assertEquals("player 0 level 1 by 0 first", seen.poll(5, TimeUnit.SECONDS));
-            assertEquals("player 0 level 2 by 0 null", seen.poll(5, TimeUnit.SECONDS));
+    @Test void publicationsOutsideATaskOnAFixedRouteHaveSeparateContexts() throws Exception {
+        @Domain(value = ROOM, routeKey = 42) class RoomLog {
+            @EventMethod void on(GameContext context, LevelUp event) {
+                if (event.level() == 1) context.put(TRACE, "first");
+                seen.add(context.routeKey() + " " + context.metadata().get(TRACE));
+            }
         }
+        EventBus bus = EventBus.builder(runtime).register(List.of(new RoomLog())).build();
+        bus.publish(new LevelUp(5, 0, 1));
+        bus.publish(new LevelUp(5, 0, 2));
+        assertEquals("42 first", seen.poll(5, TimeUnit.SECONDS));
+        assertEquals("42 null", seen.poll(5, TimeUnit.SECONDS));
     }
 
     @Test void repeatedRoutingFailureDoesNotStopLaterSubscribers() throws Exception {
         IllegalArgumentException invalid = new IllegalArgumentException("no room");
         IllegalStateException other = new IllegalStateException("no guild");
-        @Domain(ROOM) class RoomLog { @EventMethod void on(LevelUp event) {} }
-        @Domain(GUILD) class Guild { @EventMethod void on(LevelUp event) {} }
-        try (GameRuntime routing = GameRuntime.builder()
-                .domain(ROOM, RouteExecutors.striped(1), (source, message) -> { throw invalid; })
-                .domain(GUILD, RouteExecutors.striped(1), (source, message) -> { throw other; })
-                .domain(PLAYER, RouteExecutors.striped(1)).build()) {
-            EventBus bus = EventBus.builder(routing).register(List.of(new RoomLog(), new RoomLog(), new Guild(), new Quests())).build();
-            assertSame(invalid, assertThrows(IllegalArgumentException.class, () -> bus.publish(new LevelUp(5, 0, 1))));
-            assertEquals(List.of(other), List.of(invalid.getSuppressed()));
-            assertEquals("player 0 level 1 by 0 null", seen.poll(5, TimeUnit.SECONDS));
+        class Broken {
+            long roomId() { throw invalid; }
+            long guildId() { throw other; }
         }
+        @Domain(ROOM) class RoomLog { @EventMethod(routeKey = "roomId") void on(Broken event) {} }
+        @Domain(GUILD) class Guild { @EventMethod(routeKey = "guildId") void on(Broken event) {} }
+        @Domain(value = PLAYER, routeKey = 1) class Last { @EventMethod void on(Broken event) { seen.add("last"); } }
+        EventBus bus = EventBus.builder(runtime).register(List.of(new RoomLog(), new RoomLog(), new Guild(), new Last())).build();
+        assertSame(invalid, assertThrows(IllegalArgumentException.class, () -> bus.publish(new Broken())));
+        assertEquals(List.of(other), List.of(invalid.getSuppressed()));
+        assertEquals("last", seen.poll(5, TimeUnit.SECONDS));
     }
 
     @Test void aSubscriberThatCannotBeRoutedDoesNotStopTheOthers() throws Exception {
-        @Domain(ROOM) class RoomLog { // ROOM's resolver refuses every event
-            @EventMethod void on(LevelUp event) { seen.add("room"); }
-        }
+        @Domain(ROOM) class RoomLog { @EventMethod(routeKey = "guildId") void on(LevelUp event) { seen.add("room"); } }
         EventBus events = EventBus.builder(runtime).register(List.of(new RoomLog(), new Quests())).build();
         assertThrows(IllegalArgumentException.class, () -> events.publish(new LevelUp(5, 0, 1)));
-        assertTrue(seen.poll(5, TimeUnit.SECONDS).startsWith("player 0"));
+        assertTrue(seen.poll(5, TimeUnit.SECONDS).startsWith("player 5"));
         assertNull(seen.poll(100, TimeUnit.MILLISECONDS));
     }
 
@@ -140,7 +143,7 @@ class EventBusTest {
 
     @Test void exactClassPublicationRequiresTheBoxedEventType() throws Exception {
         @Domain(PLAYER) class Primitive { @EventMethod void on(Context context, long id) {} }
-        @Domain(PLAYER) class Boxed { @EventMethod void on(Long id) { seen.add(id.toString()); } }
+        @Domain(value = PLAYER, routeKey = 1) class Boxed { @EventMethod void on(Long id) { seen.add(id.toString()); } }
         assertThrows(IllegalArgumentException.class, () -> EventBus.builder(runtime).register(List.of(new Primitive())));
         EventBus.builder(runtime).register(List.of(new Boxed())).build().publish(7L);
         assertEquals("7", seen.poll(5, TimeUnit.SECONDS));

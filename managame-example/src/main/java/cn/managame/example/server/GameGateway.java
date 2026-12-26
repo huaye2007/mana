@@ -5,6 +5,8 @@ import cn.managame.example.DomainConstant;
 import cn.managame.example.GamePacket;
 import cn.managame.example.Protocols;
 import cn.managame.example.proto.Login;
+import cn.managame.example.proto.World;
+import cn.managame.example.world.EnterWorldHandle;
 import cn.managame.network.connection.Connection;
 import cn.managame.network.connection.ConnectionHandler;
 import cn.managame.runtime.GameContext;
@@ -50,7 +52,12 @@ public final class GameGateway implements ConnectionHandler {
 
     @Override public void onRead(Connection connection, Object message) {
         GamePacket packet = (GamePacket) message;
-        GameContext source = context(connection.get(SESSION));
+        Session session = connection.get(SESSION);
+        if (session.roleId() == 0 && packet.getBody() instanceof World.EnterWorldReq) {
+            if (packet.getSeq() != 0) connection.write(noBody(packet.getCommand(), packet.getSeq(), EnterWorldHandle.LOGIN_REQUIRED));
+            return;
+        }
+        GameContext source = context(session);
         if (packet.getSeq() == 0) {
             dispatcher.dispatch(source, packet.getBody());
             return;

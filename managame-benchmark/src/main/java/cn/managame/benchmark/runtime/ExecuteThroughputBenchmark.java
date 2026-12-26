@@ -6,7 +6,6 @@ import cn.managame.runtime.Continuation;
 import cn.managame.runtime.GameContext;
 import cn.managame.runtime.GameRuntime;
 import cn.managame.runtime.GameTask;
-import cn.managame.runtime.RouteKeys;
 import cn.managame.runtime.TaskInterceptor;
 import cn.managame.runtime.executor.RouteExecutor;
 import cn.managame.runtime.executor.RouteExecutors;
@@ -61,8 +60,8 @@ public class ExecuteThroughputBenchmark {
         inFlight = new Semaphore(window);
         task = context -> inFlight.release();
         continued = context -> inFlight.release();
-        runtime = GameRuntime.builder().domain(PLAYER, executor(executor), RouteKeys.businessId()).metrics(metrics()).build();
-        intercepted = GameRuntime.builder().domain(PLAYER, executor(executor), RouteKeys.businessId())
+        runtime = GameRuntime.builder().domain(PLAYER, executor(executor)).metrics(metrics()).build();
+        intercepted = GameRuntime.builder().domain(PLAYER, executor(executor))
                 .metrics(metrics()).intercept(List.of(new TaskInterceptor() {})).build();
         CountDownLatch taken = new CountDownLatch(PLAYERS);
         for (int id = 0; id < PLAYERS; id++) {

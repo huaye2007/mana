@@ -14,9 +14,11 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.Callable;
 import java.util.concurrent.TimeUnit;
@@ -58,7 +60,7 @@ public final class GameRuntime implements AutoCloseable {
         slowNanos = b.slowTask == null ? 0 : b.slowTask.toNanos();
         slowQueueNanos = b.slowQueue == null ? 0 : b.slowQueue.toNanos();
         Map<Integer, RouteDomain> built = new HashMap<>();
-        b.domains.forEach((domain, config) -> built.put(domain, new RouteDomain(domain, config.executor(), config.resolver(), b.metrics)));
+        b.domains.forEach((domain, executor) -> built.put(domain, new RouteDomain(domain, executor, b.businessIdDomains.contains(domain), b.metrics)));
         domains = Map.copyOf(built);
         errorHandler = b.errorHandler;
         interceptors = b.interceptors.toArray(TaskInterceptor[]::new);
@@ -68,21 +70,16 @@ public final class GameRuntime implements AutoCloseable {
 
     public static Builder builder() { return new Builder(); }
 
-    /**
-     * Where {@code message}, arriving from {@code source}, runs in {@code domain}: the domain's resolver gives the
-     * route key, and the business identity is the source's, since that is who acts. Entries such as the
-     * Dispatcher and the EventBus use this to build the context of a handler whose annotation names no routeKey. An
-     * unregistered domain throws IllegalArgumentException; a resolver's own exception passes through.
-     */
-    public Route route(int domain, Context source, Object message) {
+    /** IllegalArgumentException for an unregistered domain; entries call it as they register a method, so it fails at startup. */
+    public void checkDomain(int domain) { requireDomain(domain); }
+
+    /** Whether handlers without an explicit key use the source's business id. An unknown domain is rejected. */
+    public boolean routesByBusinessId(int domain) { return requireDomain(domain).byBusinessId; }
+
+    private RouteDomain requireDomain(int domain) {
         RouteDomain target = domains.get(domain);
         if (target == null) throw new IllegalArgumentException("Unknown domain " + domain);
-        return Route.of(domain, target.resolver.routeKey(source, message), source.businessType(), source.businessId());
-    }
-
-    /** IllegalArgumentException for an unregistered domain; entries call it as they register a method, so it fails at startup. */
-    public void checkDomain(int domain) {
-        if (!domains.containsKey(domain)) throw new IllegalArgumentException("Unknown domain " + domain);
+        return target;
     }
 
     /**
@@ -272,8 +269,7 @@ public final class GameRuntime implements AutoCloseable {
     /** {@code pastLimits} takes the work past the executor's limits on load, as a game task's own always is. */
     private <C extends Context> void submit(C context, GameTask<? super C> task, boolean pastLimits) {
         Objects.requireNonNull(context, "context");
-        RouteDomain domain = domains.get(context.domain());
-        if (domain == null) throw new IllegalArgumentException("Unknown domain " + context.domain());
+        RouteDomain domain = requireDomain(context.domain());
         RouteExecutor executor = domain.executor;
         try {
             if (shutdown && !CURRENT.isBound()) throw new GameRuntimeException(RUNTIME_CLOSED, "the runtime is shut down");
@@ -386,9 +382,9 @@ public final class GameRuntime implements AutoCloseable {
 
     /**
      * Refuses tasks from outside; accepted ones still run and may hand work on, and the executors shut down once none is
-     * left. Returns at once. Idempotent.
+     * left. Returns without waiting for tasks. Concurrent calls start just one shutdown.
      */
-    public void shutdown() {
+    public synchronized void shutdown() {
         if (shutdown) return;
         shutdown = true;
         LOG.log(Level.INFO, "Game runtime shutting down; accepted tasks still run");
@@ -471,16 +467,16 @@ public final class GameRuntime implements AutoCloseable {
     /** The queue and counters are bound together at startup. A task only needs its domain, context and code. */
     private final class RouteDomain {
         final RouteExecutor executor;
+        final boolean byBusinessId;
         final PendingTasks pending;
-        final RouteKeyResolver resolver;
         final Counter executed, failed, refused, timerSkipped;
         final AtomicLong lastQueueWarning = slowQueueNanos == 0 ? null : new AtomicLong(System.nanoTime() - QUEUE_WARNING_INTERVAL);
         final List<Meter> meters = new ArrayList<>(3);
 
-        RouteDomain(int domain, RouteExecutor executor, RouteKeyResolver resolver, Metrics metrics) {
+        RouteDomain(int domain, RouteExecutor executor, boolean byBusinessId, Metrics metrics) {
             this.executor = executor;
+            this.byBusinessId = byBusinessId;
             pending = new PendingTasks(executor);
-            this.resolver = resolver;
             String id = String.valueOf(domain);
             LongSupplier completed = executor.completedTasks();
             if (completed == null) {
@@ -528,9 +524,8 @@ public final class GameRuntime implements AutoCloseable {
     }
 
     public static final class Builder {
-        private record DomainConfig(RouteExecutor executor, RouteKeyResolver resolver) {}
-
-        private final Map<Integer, DomainConfig> domains = new HashMap<>();
+        private final Map<Integer, RouteExecutor> domains = new HashMap<>();
+        private final Set<Integer> businessIdDomains = new HashSet<>();
         private final List<TaskInterceptor> interceptors = new ArrayList<>();
         private Metrics metrics = Metrics.noop();
         private Duration slowTask, slowQueue;
@@ -540,27 +535,23 @@ public final class GameRuntime implements AutoCloseable {
 
         private Builder() {}
 
-        /**
-         * Registers a domain routed by the source's business id, the acting player's, which suits most domains; see
-         * {@link #domain(int, RouteExecutor, RouteKeyResolver)}.
-         */
+        /** Registers a domain and its executor. An executor serves one domain only. Handlers choose their route keys. */
         public Builder domain(int domain, RouteExecutor executor) {
-            return domain(domain, executor, RouteKeys.businessId());
+            Objects.requireNonNull(executor, "executor");
+            if (domains.containsKey(domain)) throw new IllegalArgumentException("Duplicate domain " + domain);
+            for (var entry : domains.entrySet())
+                if (entry.getValue() == executor)
+                    throw new IllegalArgumentException("The executor already serves domain " + entry.getKey());
+            domains.put(domain, executor);
+            return this;
         }
 
         /**
-         * Registers a domain, the executor that runs its tasks, and how a message arriving for it finds its route
-         * key, which the application decides per domain: a player domain may take the player's id from the source
-         * context, a guild domain the guild id from the message. An executor serves one domain only.
+         * Adds domains where handlers with no explicit route key use the source's business id. All other handlers
+         * must declare a message member or a fixed key. The domains must be registered by build time.
          */
-        public Builder domain(int domain, RouteExecutor executor, RouteKeyResolver resolver) {
-            Objects.requireNonNull(executor, "executor");
-            Objects.requireNonNull(resolver, "resolver");
-            if (domains.containsKey(domain)) throw new IllegalArgumentException("Duplicate domain " + domain);
-            for (var entry : domains.entrySet())
-                if (entry.getValue().executor() == executor)
-                    throw new IllegalArgumentException("The executor already serves domain " + entry.getKey());
-            domains.put(domain, new DomainConfig(executor, resolver));
+        public Builder businessIdDomains(Collection<Integer> domains) {
+            for (Integer domain : domains) businessIdDomains.add(Objects.requireNonNull(domain, "domain"));
             return this;
         }
 
@@ -613,6 +604,8 @@ public final class GameRuntime implements AutoCloseable {
 
         public GameRuntime build() {
             if (domains.isEmpty()) throw new IllegalStateException("At least one domain is required");
+            for (int domain : businessIdDomains)
+                if (!domains.containsKey(domain)) throw new IllegalArgumentException("Unknown business id domain " + domain);
             return new GameRuntime(this);
         }
     }

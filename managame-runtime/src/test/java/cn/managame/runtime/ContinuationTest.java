@@ -82,7 +82,7 @@ class ContinuationTest {
     }
 
     private Dispatcher start(RouteExecutor executor) {
-        runtime = GameRuntime.builder().domain(PLAYER, executor).errorHandler((context, cause) -> errors.add(cause)).build();
+        runtime = GameRuntime.builder().businessIdDomains(List.of(PLAYER)).domain(PLAYER, executor).errorHandler((context, cause) -> errors.add(cause)).build();
         return Dispatcher.builder(runtime).register(List.of(new Enter())).build();
     }
 
@@ -156,7 +156,7 @@ class ContinuationTest {
 
     @Test void aRequestWhoseAnswerComesTooLateIsFailedWithTheRefusal() throws Exception {
         BlockingQueue<Continuation> taken = new LinkedBlockingQueue<>();
-        runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.virtualThreads()).build();
+        runtime = GameRuntime.builder().businessIdDomains(List.of(PLAYER)).domain(PLAYER, RouteExecutors.virtualThreads()).build();
         @Domain(PLAYER)
         class Slow {
             @HandleMethod void enter(HandleContext request, EnterWorld enter) { taken.add(runtime.continuation()); }

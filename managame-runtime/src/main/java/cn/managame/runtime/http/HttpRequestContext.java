@@ -12,6 +12,7 @@ import cn.managame.runtime.Route;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
+import io.netty.handler.codec.http.HttpStatusClass;
 import java.lang.System.Logger.Level;
 import java.net.SocketAddress;
 import java.util.Objects;
@@ -65,7 +66,7 @@ public final class HttpRequestContext implements RequestContext {
         if (result instanceof FullHttpResponse ready) return exchange.respond(ready);
         FullHttpResponse response;
         try {
-            response = codec.encode(result);
+            response = finalResponse(codec.encode(result));
         } catch (Throwable cause) {
             LOG.log(Level.ERROR, "Cannot encode the HTTP result " + result.getClass().getName(), cause);
             return fail(RUNTIME_EXECUTION_ERROR);
@@ -83,11 +84,21 @@ public final class HttpRequestContext implements RequestContext {
         Objects.requireNonNull(args, "args");
         FullHttpResponse response;
         try {
-            response = codec.encodeFailure(errorCode, args);
+            response = finalResponse(codec.encodeFailure(errorCode, args));
         } catch (Throwable cause) {
             LOG.log(Level.ERROR, "Cannot encode the HTTP failure " + FrameworkErrorCodes.describe(errorCode), cause);
             return exchange.respond(HttpResponseStatus.INTERNAL_SERVER_ERROR);
         }
         return exchange.respond(response);
+    }
+
+    private static FullHttpResponse finalResponse(FullHttpResponse response) {
+        Objects.requireNonNull(response, "The HTTP codec returned null");
+        HttpResponseStatus status = response.status();
+        if (status.codeClass() == HttpStatusClass.INFORMATIONAL) {
+            response.release();
+            throw new IllegalArgumentException("The HTTP codec must return a final response, got " + status);
+        }
+        return response;
     }
 }

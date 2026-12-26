@@ -32,8 +32,8 @@ public interface HttpCodec {
     Object decode(FullHttpRequest request, Type type) throws Exception;
 
     /**
-     * The response for an endpoint's result, any but a FullHttpResponse. An exception answers with the failure for
-     * RUNTIME_EXECUTION_ERROR.
+     * The final response for an endpoint's result, any but a FullHttpResponse. An exception, null or a 1xx response
+     * goes through {@link #encodeFailure} with RUNTIME_EXECUTION_ERROR.
      */
     FullHttpResponse encode(Object result) throws Exception;
 
@@ -49,7 +49,7 @@ public interface HttpCodec {
      * }</pre>
      *
      * By default 503 when the runtime refused the request because it is shut down or full, 500 otherwise, with the
-     * error code as text, leaving the args out. An exception answers 500 with no body.
+     * error code as text, leaving the args out. An exception, null or a 1xx response answers 500 with no body.
      */
     default FullHttpResponse encodeFailure(int errorCode, String[] args) throws Exception {
         return BasicHttpCodec.failure(errorCode, FrameworkErrorCodes.describe(errorCode));

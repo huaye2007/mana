@@ -16,6 +16,9 @@ import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -213,6 +216,32 @@ class GameRuntimeTest {
         runtime.close();
     }
 
+    @Test void concurrentShutdownStopsTheExecutorOnce() throws Exception {
+        AtomicInteger shutdowns = new AtomicInteger();
+        RouteExecutor executor = new RouteExecutor() {
+            final RouteExecutor worker = RouteExecutors.striped(1);
+            @Override public void execute(long key, Runnable task) { worker.execute(key, task); }
+            @Override public long pending() { return worker.pending(); }
+            @Override public void shutdown() { shutdowns.incrementAndGet(); worker.shutdown(); }
+            @Override public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+                return worker.awaitTermination(timeout, unit);
+            }
+        };
+        CyclicBarrier start = new CyclicBarrier(8);
+        try (GameRuntime runtime = GameRuntime.builder().domain(PLAYER, executor).build();
+             var callers = Executors.newFixedThreadPool(start.getParties())) {
+            List<Future<?>> calls = new ArrayList<>();
+            for (int i = 0; i < start.getParties(); i++) calls.add(callers.submit(() -> {
+                start.await(5, TimeUnit.SECONDS);
+                runtime.shutdown();
+                return null;
+            }));
+            for (Future<?> call : calls) call.get(5, TimeUnit.SECONDS);
+            assertTrue(runtime.awaitTermination(Duration.ofSeconds(5)));
+        }
+        assertEquals(1, shutdowns.get());
+    }
+
     @ParameterizedTest(name = "{0}") @MethodSource("limited")
     void aFullRouteRefusesAnEntryButNotATaskHandingWorkOn(String name, Supplier<RouteExecutor> executor) throws Exception {
         CountDownLatch release = new CountDownLatch(1), started = new CountDownLatch(1), handedOn = new CountDownLatch(1);
@@ -288,7 +317,7 @@ class GameRuntimeTest {
         TaskInterceptor outer = new TaskInterceptor() {
             @Override public void after(Context context, Throwable failure) { trace.add("outer after"); }
         };
-        GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.striped(1), RouteKeys.constant(0))
+        GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.striped(1))
                 .intercept(List.of(outer, gate)).errorHandler((context, cause) -> {}).build();
         runtime.execute(GameContext.of(PLAYER, 7), new Holding(trace, "accepted"));
         runtime.execute(GameContext.of(PLAYER, 7, refusedRole, 1), new Holding(trace, "stopped"));
@@ -385,12 +414,12 @@ class GameRuntimeTest {
         assertThrows(IllegalStateException.class, () -> GameRuntime.builder().build());
         RouteExecutor players = RouteExecutors.virtualThreads(), world = RouteExecutors.virtualThreads();
         GameRuntime.Builder builder = GameRuntime.builder().domain(PLAYER, players);
+        assertThrows(IllegalArgumentException.class, () -> builder.businessIdDomains(List.of(WORLD)).build());
         assertThrows(IllegalArgumentException.class, () -> builder.domain(PLAYER, world));
         assertThrows(IllegalArgumentException.class, () -> builder.domain(WORLD, players));
-        try (GameRuntime runtime = builder.domain(WORLD, world, (source, message) -> 7).build()) {
-            GameContext source = GameContext.of(PLAYER, 1, PLAYER_ID, 42);
-            assertEquals(42, runtime.route(PLAYER, source, "request").routeKey());
-            assertEquals(7, runtime.route(WORLD, source, "request").routeKey());
+        try (GameRuntime runtime = builder.domain(WORLD, world).build()) {
+            assertFalse(runtime.routesByBusinessId(PLAYER));
+            assertTrue(runtime.routesByBusinessId(WORLD));
             assertThrows(IllegalArgumentException.class, () -> runtime.execute(GameContext.of(99, 1), context -> {}));
         }
     }

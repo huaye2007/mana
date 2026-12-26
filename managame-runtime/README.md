@@ -24,9 +24,10 @@ static final int PLAYER = 1, GUILD = 2, WORLD = 3;
 static final byte ROLE = 1;
 
 GameRuntime runtime = GameRuntime.builder()
-        .domain(PLAYER, RouteExecutors.virtualThreads())                              // keyed by the acting player
-        .domain(GUILD, RouteExecutors.virtualThreads())                              // handlers name the key: routeKey = "guildId"
-        .domain(WORLD, RouteExecutors.striped(1), RouteKeys.constant(0))              // everything on one route
+        .domain(PLAYER, RouteExecutors.virtualThreads())
+        .domain(GUILD, RouteExecutors.virtualThreads())
+        .domain(WORLD, RouteExecutors.striped(1))
+        .businessIdDomains(List.of(PLAYER))
         .build();
 
 runtime.execute(GameContext.of(PLAYER, 1001, ROLE, 1001), context -> players.get(context.businessId()).levelUp());
@@ -112,8 +113,7 @@ causes it, as a connection closes once.
 
 ## Domains, executors and route keys
 
-Each domain is registered once, with the executor that runs its tasks and the `RouteKeyResolver` that finds a
-message's route key.
+Register one executor per domain with `domain(id, executor)`. Business code chooses the route keys.
 
 **Executors**
 
@@ -154,45 +154,45 @@ with the event loops for CPU. Both executors serialize one key. Size the waiting
 tolerate. For example, 100 tasks ahead taking 1 ms each already add 100 ms. Check `tasks.pending`,
 `routes.max_pending` and `tasks.refused` under bursts. Work handed on can exceed the limit.
 
-**Route keys.** A domain's resolver gives the key of every message arriving for it, once for the whole domain:
+**Route keys**
 
-- `RouteKeys.businessId()`, the default of `domain(id, executor)`: the acting player, the session's for a request and
-  the publishing task's for an event. Most domains need nothing more.
-- `RouteKeys.constant(key)`: one route for everything.
-- Any lambda `(source, message) -> key`. Throwing `IllegalArgumentException` means the message cannot be routed:
-  the Dispatcher answers `INVALID_ROUTE_KEY`, HttpRoutes answers 400. Other runtime exceptions from the resolver
-  or a route key getter are logged and answered with `RUNTIME_EXECUTION_ERROR` or HTTP 500 respectively.
-  Routing happens before submission, so no task runs and the task error handler is not called.
+The application declares which domains may use the source's business id with
+`businessIdDomains(List.of(PLAYER))`. Every listed domain needs an executor by build time.
+Dispatcher, EventBus and HttpRoutes choose one rule when registering a handler, in this order.
 
-A handler whose message carries its key, such as the guild a donation goes to, names that member in its annotation
-instead, whatever each message calls it:
+1. A member named by `@HandleMethod`, `@EventMethod` or `@HttpMethod` supplies the key.
+2. A nonzero `long` constant on `@Domain` supplies a fixed key. A method's `@Domain` replaces the class annotation.
+3. For a domain listed in `businessIdDomains`, the key is the source's `businessId`.
+
+Registration fails if none applies. Zero on `@Domain` leaves the key unspecified. A selected member or business id
+that yields zero or null fails routing without trying a lower priority rule. Dispatcher answers `INVALID_ROUTE_KEY`
+and HttpRoutes answers 400 for this or an `IllegalArgumentException` from a getter. Other runtime exceptions from
+a getter are logged and answered with `RUNTIME_EXECUTION_ERROR` or HTTP 500. No task starts in either case.
 
 ```java
-@Domain(GUILD)
-class GuildHandle {
-    @HandleMethod(routeKey = "guildId")         // GUILD:the guild donated to
-    HandleResult donate(Donate donate) { ... }
-    @HandleMethod(routeKey = "targetGuildId")   // another message names it otherwise
-    HandleResult apply(ApplyReq apply) { ... }
+@Domain(value = WORLD, routeKey = 1)
+class Rankings {
+    @HandleMethod HandleResult overall(Overall request) { ... }
+    @HandleMethod(routeKey = "rankType") HandleResult ranking(Ranking request) { ... }
 }
 ```
 
-- `routeKey` names a member of the method's message: a no-argument method of that name, else its getter
-  (`getGuildId()`, as protobuf and JavaBeans name it), else a field. The declared type must be `byte`, `short`,
-  `int`, `long`, `char` or the corresponding wrapper. Registration rejects missing members and other types,
-  including `void`, `Number` and `Object`. Reading the key costs one method-handle call per message.
-  A null boxed key fails routing with `INVALID_ROUTE_KEY` in Dispatcher and 400 in HttpRoutes.
-- Only the methods that need it name one; the others, in the same domain or class, run on the domain's key.
-- The key keeps one meaning per domain: in a guild domain every method must route by a guild's id, whatever its
-  message calls it, or tasks of different guilds share a route and tasks of one guild stop running one at a time.
-  The framework cannot tell which id a member holds.
+The overall ranking runs on key 1. A ranking by type uses the request's `rankType`.
+Choose keys so all tasks touching the same state share one route. On different routes they may run concurrently.
 
-An event or a request published outside any player's task has no acting player, so a domain routed by business id
-puts it on key 0: publish a player's events from that player's tasks.
+A member can be a no-argument method, its JavaBean or protobuf getter, or a field, in that order.
+For `guildId`, registration checks `guildId()`, `getGuildId()` and then the `guildId` field on each class,
+starting with the message class and moving up its superclasses. The member must have type `byte`, `short`,
+`int`, `long`, `char` or a matching wrapper. Registration compiles the reader to a method handle and rejects
+missing or invalid members.
 
-The business identity of a routed task is always the source's: a guild handler running for a player's message
-has that player as `businessType` / `businessId`. `runtime.route(domain, source, message)` returns the `Route` an
-entry would use for a handler that names no `routeKey`.
+Routing preserves the source's business identity. A guild handler acting for a player still sees that player's
+`businessType` and `businessId`. HTTP requests and events published outside a game task have no acting player.
+Give their handlers a member or a fixed key.
+
+When migrating, use `domain(id, executor)` and move fixed keys onto the handler class or method. Declare domains that
+use business ids separately. For a computed key, expose a no-argument method on the message. Custom entries can
+supply an explicit context to `runtime.execute`. Annotated entries use `AnnotatedMethod.route(source, message)`.
 
 ## Handlers: annotated, registered in batches
 
@@ -201,7 +201,7 @@ registrations do not change afterwards.
 
 | Annotation | Called for | Entry |
 | --- | --- | --- |
-| `@Domain(id)` | On a class (or one method): where its handler methods run | |
+| `@Domain(id)` | Selects a domain and an optional fixed `routeKey` on a class or method | |
 | `@HandleMethod` | Messages | `Dispatcher` |
 | `@EventMethod` | Events | `EventBus` |
 | `@HttpMethod(path)` | HTTP requests, POST unless `method` says otherwise | `HttpRoutes` |
@@ -281,7 +281,7 @@ class Gateway implements ConnectionHandler {
 
 - The source is the context a message comes in with, which the entry builds for each message: who acts, such as
   the role a connection is logged in as, and the message's metadata, such as a trace id. The handler gives the domain,
-  and its routeKey member or the domain's resolver the route key. A session is the application's own and stays out
+  and the handler's routing rule determines the key. A session is the application's own and stays out
   of the runtime; the entry binds a role to it, on the answer to a login say.
 - The answer goes back through the callback, which holds the way back (the connection, the packet's sequence
   number), so a context needs no connection, also for an answer given later from another thread. Pushing to a
@@ -347,6 +347,8 @@ Dispatcher dispatcher = Dispatcher.builder(runtime)
   a check is written once.
 - It does not run for a task that continues the request, an event or a timer, nor for a message that never reaches a
   handler: one with no handler, one that cannot be routed, one the runtime refuses.
+- Routing happens before `LoginCheck`. If a handler routes by `businessId` and the session has none, check login
+  at the gateway before dispatch to return a specific login error. Otherwise the zero key gives `INVALID_ROUTE_KEY`.
 - `before` runs in the order interceptors were added, then the handler, then `after` in reverse order, for each
   interceptor whose `before` returned true. A `before` that returns false keeps the handler and the later `before`s
   from running, and nothing reaches the error handler, since a refusal is no error. The interceptor answers the
@@ -382,6 +384,7 @@ class SavePlayer implements TaskInterceptor {             // whatever changed th
 GameRuntime runtime = GameRuntime.builder()
         .domain(PLAYER, RouteExecutors.virtualThreads())
         .domain(LOGIN, RouteExecutors.virtualThreads())
+        .businessIdDomains(List.of(PLAYER))
         .intercept(List.of(new Trace(), new SavePlayer()))
         .build();
 ```
@@ -418,23 +421,27 @@ record LevelUp(long playerId, long guildId, int level) {}   // only data: it kno
 
 @Domain(PLAYER)
 class Quests {
-    @EventMethod void onLevelUp(LevelUp event) { ... }                        // runs on PLAYER:the publishing player
+    @EventMethod(routeKey = "playerId")
+    void onLevelUp(LevelUp event) { ... }
 }
 @Domain(GUILD)
 class GuildLog {
-    @EventMethod(routeKey = "guildId")                                         // runs on GUILD:guildId
-    void onLevelUp(GameContext context, LevelUp event) { ... }
+    @EventMethod(routeKey = "guildId")
+    void onLevelUp(LevelUp event) { ... }
 }
 
 EventBus events = EventBus.builder(runtime).register(List.of(new Quests(), new GuildLog())).build();
 events.publish(new LevelUp(1001, 7, 10));
 ```
 
+The same call works inside and outside a task. The bus submits directly to `(PLAYER, 1001)` and `(GUILD, 7)`.
+The event identifies the targets. Inside a task, `Context.current().businessId()` in either subscriber still
+identifies the publisher. Outside a task the publisher has no business identity, so that id is zero.
+
 - Each subscriber runs as a separate task. On the publishing route it runs after the publisher finishes.
   Other routes may run concurrently with the publisher. Each route receives events in publication order.
   Subscribers share the event object, so prefer immutable events.
-- Subscribers inherit the publishing task's business identity and metadata. Each publication outside a task
-  starts with its own empty source context.
+- Subscribers inherit the publishing task's metadata. A publication outside a task starts with empty metadata.
 - The bus submits tasks in registration order for subscribers of the exact event class. If routing or submission
   fails, it still tries the remaining subscribers, then throws the first failure. Later failures are suppressed
   on it unless they are the same exception instance as the first.
@@ -449,7 +456,7 @@ GameTimer timer = new GameTimer(runtime);    // 10 ms tick; new GameTimer(runtim
 Scheduled expiry = timer.after(Duration.ofSeconds(30), context -> buffs.expire(context.businessId()));
 timer.at(building.finishMillis(), context -> building.complete());
 // Anywhere: with a context of your own
-timer.every(GameContext.of(WORLD, 0), Duration.ofMinutes(1), context -> world.tick());
+timer.every(GameContext.of(WORLD, 1), Duration.ofMinutes(1), context -> world.tick());
 
 expiry.cancel();
 timer.close();
@@ -517,15 +524,15 @@ timers.cancelAll();                                                           //
 
 ```java
 class DailyJobs {
-    @Cron(domain = WORLD, value = "0 0 5 * * *")                                  // 05:00:00 every day, route key 0
+    @Cron(domain = WORLD, routeKey = 1, value = "0 0 5 * * *")                    // 05:00:00 every day
     void resetDaily() { world.resetDaily(); }
 
-    @Cron(domain = GUILD, routeKey = 0, value = "0 0 20 * * SAT")
+    @Cron(domain = GUILD, routeKey = 7, value = "0 0 20 * * SAT")
     void openWar(GameContext context) { war.open(); }
 }
 
 List<Scheduled> jobs = timer.register(List.of(new DailyJobs()));                 // schedules every @Cron method
-timer.cron(GameContext.of(WORLD, 0), activity.cron(), context -> activity.open()); // the same from code, e.g. from config
+timer.cron(GameContext.of(WORLD, 1), activity.cron(), context -> activity.open()); // the same from code, e.g. from config
 ```
 
 - Six fields: second, minute, hour, day of month, month, day of week. Each is `*`, a value, a range `a-b`, a list
@@ -543,13 +550,13 @@ timer.cron(GameContext.of(WORLD, 0), activity.cron(), context -> activity.open()
 ## HTTP
 
 ```java
-record SendMail(String title, String text) {}
+record SendMail(long roleId, String title, String text) {}
 record GuildNotice(long guildId, String text) {}
 
 @Domain(PLAYER)
 class PlayerAdmin {
-    @HttpMethod("/mail") String mail(SendMail mail) {          // POST; the body is the argument
-        mails.send(Context.current().businessId(), mail);
+    @HttpMethod(value = "/mail", routeKey = "roleId") String mail(SendMail mail) {          // POST; the body is the argument
+        mails.send(mail.roleId(), mail);
         return "ok";
     }
 }
@@ -574,12 +581,12 @@ NetworkServer.start(8080, HttpInitializer.http().contextPath("/admin").handler(r
   Paths match exactly below the listener's context path, and the method is POST unless `method` says otherwise,
   for example `@HttpMethod(value = "/status", method = "GET")`.
 - The argument is the message `routeKey` reads, so `@HttpMethod(value = "/notice", routeKey = "guildId")` routes by
-  that member of the body; without one, the domain's resolver routes.
+  that member of the body. For a fixed key use `@Domain(value = WORLD, routeKey = 1)`.
 - Endpoints rarely need their context. When one does, `HttpRequestContext.current()` returns it, or the endpoint
   declares it first: `(HttpRequestContext context, SendMail mail)`. It gives `request()` for headers and query
   (readable until the endpoint returns), `remoteAddress()`, and `reply` / `fail` to answer later.
 - Each HTTP request starts with its own empty source context. Its `businessType` and `businessId` are 0.
-  Metadata the resolver adds applies only to this request. The endpoint reads whom it is about from its argument.
+  The endpoint reads whom it is about from its argument.
   A codec may fill the argument from the query as well as the body, since it is given the whole request.
 - Statuses: unknown path 404; another method 405 with `Allow`; an argument the codec cannot read 400, as is an
   `IllegalArgumentException` from the routing; a refused task (shut down, overloaded) 503; an endpoint that throws 500.
@@ -588,8 +595,9 @@ NetworkServer.start(8080, HttpInitializer.http().contextPath("/admin").handler(r
 **Results.** What an endpoint returns is its answer, of whichever type suits it:
 
 ```java
-@HttpMethod("/mail") HttpResult mail(SendMail mail) { return HttpResult.ok(mails.send(mail)); }    // the API's common shape
-@HttpMethod("/pay/notify") PayAck payNotify(PayNotice notice) { return new PayAck("SUCCESS"); }    // the shape the other side fixes
+@HttpMethod(value = "/mail", routeKey = "roleId") HttpResult mail(SendMail mail) { return HttpResult.ok(mails.send(mail)); }    // the API's common shape
+@HttpMethod(value = "/pay/notify", routeKey = "roleId") PayAck payNotify(PayNotice notice) { return new PayAck("SUCCESS"); }    // the shape the other side fixes
+@Domain(value = WORLD, routeKey = 1)
 @HttpMethod(value = "/export", method = "GET") FullHttpResponse export(FullHttpRequest request) { ... }   // its own status and headers
 ```
 
@@ -626,9 +634,13 @@ class JsonCodec implements HttpCodec {
 }
 ```
 
-Decoding runs on the connection's EventLoop before the endpoint is called. Override `encodeFailure(errorCode, args)`
-to shape failures, which by default answer 503 for a refused task and 500 otherwise, with the code as text. HTTP shows
-a text rather than args, so make it from the game's own messages; an exception from it answers 500 with no body:
+Decoding runs on the connection's EventLoop before the endpoint is called. The codec must return a final response.
+If `encode` throws, returns null or returns a 1xx response, the runtime calls `encodeFailure` with
+`RUNTIME_EXECUTION_ERROR`. If `encodeFailure` does any of those, the runtime sends an empty 500 response.
+The runtime releases discarded 1xx responses.
+
+By default `encodeFailure(errorCode, args)` answers 503 for a refused task and 500 otherwise, with the code as
+text. Override it to format the failure using the game's messages.
 
 ```java
 public FullHttpResponse encodeFailure(int errorCode, String[] args) throws IOException {
@@ -656,7 +668,8 @@ public FullHttpResponse encodeFailure(int errorCode, String[] args) throws IOExc
   way to it, and only a runtime shut down refuses one, with `RUNTIME_CLOSED`. Any other caller is an entry, and its
   task may be refused, unless it is handed on with `handOn`, for what already happened and has no second try, which
   only a runtime shut down refuses too. A task that hands work to itself without end passes every limit too; `routes.max_pending` shows it.
-- `shutdown()` refuses tasks from outside and returns at once. Accepted tasks still run and may hand work on, and the
+- `shutdown()` refuses tasks from outside and returns without waiting for tasks to finish. Concurrent calls start
+  shutdown only once. Accepted tasks still run and may hand work on, and the
   executors shut down once no domain has work left; `awaitTermination(timeout)` waits for that, and `close()` does both
   and must not be called from a task. Close the entries (servers, RPC, timers and the like) before the runtime, so what
   RPC callbacks bring back comes in while the runtime still takes it.

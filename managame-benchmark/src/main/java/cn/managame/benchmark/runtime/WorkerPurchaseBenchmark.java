@@ -62,13 +62,13 @@ public class WorkerPurchaseBenchmark {
         int workers = params.getThreads();
         previous = new long[workers];
         executor = RouteExecutors.striped(workers);
-        runtime = GameRuntime.builder().domain(PLAYER, executor).build();
+        runtime = GameRuntime.builder().domain(PLAYER, executor).businessIdDomains(List.of(PLAYER)).build();
         dispatcher = Dispatcher.builder(runtime).register(List.of(shop)).build();
         var indexes = new ConcurrentHashMap<Thread, Integer>();
         var next = new AtomicInteger();
         var ready = new CountDownLatch(PLAYERS);
         for (int id = 0; id < PLAYERS; id++) {
-            players[id] = GameContext.of(PLAYER, id, ROLE, id);
+            players[id] = GameContext.of(PLAYER, id + 1, ROLE, id + 1);
             int player = id;
             runtime.execute(players[id], _ -> {
                 worker[player] = indexes.computeIfAbsent(Thread.currentThread(), _ -> next.getAndIncrement());
