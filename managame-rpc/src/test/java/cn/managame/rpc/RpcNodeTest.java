@@ -884,6 +884,31 @@ class RpcNodeTest {
         }
     }
 
+    @Test void aHandshakeReplyMustEchoTheDialedSlotAndConnectionCount() throws Exception {
+        Backend metrics = new Backend();
+        game = start(node(2, "game").metrics(metrics).redialDelay(Duration.ofSeconds(10), Duration.ofSeconds(10)));
+        try (ServerSocket listener = new ServerSocket(0, 2, LOOPBACK.getAddress())) {
+            listener.setSoTimeout(5000);
+            RpcPeer peer = game.createPeer(1, new InetSocketAddress(LOOPBACK.getAddress(), listener.getLocalPort()), 2);
+            for (boolean wrongSlot : new boolean[] {true, false}) {
+                try (Socket socket = listener.accept()) {
+                    socket.setSoTimeout(3000);
+                    DataInputStream in = new DataInputStream(socket.getInputStream());
+                    ByteBuffer handshake = ByteBuffer.wrap(readFrame(in));
+                    handshake.position(14); // skip type, version, node id and incarnation
+                    int slot = handshake.getShort();
+                    assertEquals(2, handshake.getShort());
+                    writeHandshake(socket, RpcCodec.VERSION, 1, wrongSlot ? 1 - slot : slot, wrongSlot ? 2 : 3);
+                    assertEquals(-1, in.read());
+                }
+            }
+            assertEquals(2, metrics.count("managame.rpc.handshakes.refused", "reason", "protocol"));
+            assertFalse(peer.isConnected());
+            assertEquals(0, peer.incarnation());
+            assertTrue(events.isEmpty());
+        }
+    }
+
     @Test void handshakesAreChecked() throws Exception {
         heartbeat = Duration.ofMillis(100);
         world = start(node(1, "world").listen(LOOPBACK));
@@ -1619,6 +1644,13 @@ class RpcNodeTest {
         assertEquals("ok world got fine from 2", next(answers));
         game.close();
         await(() -> metrics.count("managame.rpc.handler.failed", "node", "2") == 2);
+    }
+
+    @Test void aNullReplyConnectionReleasesTheResponse() {
+        RpcPeer peer = connect(1);
+        ByteBuf body = text("answer");
+        assertThrows(NullPointerException.class, () -> peer.reply(null, RpcResponse.of(1, body)));
+        assertEquals(0, body.refCnt());
     }
 
     @Test void misuseThrowsAndReleases() throws Exception {

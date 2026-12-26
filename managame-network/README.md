@@ -238,6 +238,8 @@ NetworkServer http = NetworkServer.start(8080, admin);
     `/admin/users?id=1` gives `/users` and `/admin` itself gives `/`;
   - `respond(...)` answers from any thread. A second answer returns false. With `Transfer-Encoding` the server
     removes `Content-Length`. Otherwise it adds the missing length from the content except for 204 and 304.
+    If preparing these headers fails, the server releases the response and sends an empty 500 in its place.
+    This counts as the first answer, even for an asynchronous response.
   - `remoteAddress()`: the peer's address.
 - `contextPath` is the root by default, and a trailing `/` is ignored. Requests outside it get 404 without
   reaching the `HttpHandler`. Handlers in the `addLast` section are not limited by it and see every request.

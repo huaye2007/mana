@@ -182,6 +182,7 @@ NetworkServer http = NetworkServer.start(8080, admin);
   - `request()`：聚合后的完整请求（`FullHttpRequest`），`handle` 返回后被释放，异步使用前要 `retain()` 或先取出数据；
   - `path()`：去掉 contextPath 和查询串后的路径，保持原始编码，例如 contextPath 为 `/admin` 时，`/admin/users?id=1` 得到 `/users`，`/admin` 本身得到 `/`；
   - `respond(...)` 可在任意线程应答，重复应答返回 false。响应带有 `Transfer-Encoding` 时移除 `Content-Length`，否则按内容长度补上缺失的 `Content-Length`（204/304 除外）。
+    如果处理这些响应头时发生异常，服务端会释放原响应并发送空的 500 响应。这次应答仍算首次应答，异步应答也遵循同一规则。
   - `remoteAddress()`：对端地址。
 - `contextPath` 默认为根路径；末尾的 `/` 会被忽略。不在其下的请求直接返回 404，不会进入 `HttpHandler`。`addLast` 段的 handler 不受它限制，能看到所有请求。
 - 每个请求必须恰好应答一次；`handle` 抛异常时返回 500。

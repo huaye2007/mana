@@ -69,11 +69,10 @@ public final class GameTimer implements AutoCloseable {
     private static final System.Logger LOG = System.getLogger("cn.managame.runtime.timer");
     private static final long WARNING_INTERVAL = TimeUnit.SECONDS.toNanos(5);
     private final GameRuntime runtime;
-    private final HashedWheelTimer wheel;
+    private volatile HashedWheelTimer wheel;
     private final Set<Firing<?>> pending = ConcurrentHashMap.newKeySet();
     private final Runnable unsubscribe;
     private final AtomicBoolean refreshQueued = new AtomicBoolean();
-    private volatile boolean closed;
     /** Only the wheel thread reports skipped and refused firings. */
     private long lastWarning = System.nanoTime() - WARNING_INTERVAL;
 
@@ -197,23 +196,27 @@ public final class GameTimer implements AutoCloseable {
      * as it is made and never fires, so a task still finishing while the application shuts down sets its timers as ever.
      */
     @Override public void close() {
-        closed = true;
+        HashedWheelTimer current = wheel;
+        if (current == null) return;
+        wheel = null;
         unsubscribe.run();
-        for (Timeout timeout : wheel.stop())
+        // Netty retains unprocessed timeouts after stop. Cancel deadlines first and detach the wheel
+        // even for zero-delay tasks, which bypass pending.
+        for (Firing<?> firing : pending) firing.cancel();
+        for (Timeout timeout : current.stop())
             if (timeout.task() instanceof Firing<?> firing) firing.state = Firing.CANCELLED;
-        for (Firing<?> firing : pending) firing.state = Firing.CANCELLED;
-        pending.clear();
     }
 
     /** Clock setters only signal the wheel. Only its thread replaces timeouts or hands off due work. */
     private void clockChanged() {
-        if (pending.isEmpty() || !refreshQueued.compareAndSet(false, true)) return;
+        HashedWheelTimer current = wheel;
+        if (current == null || pending.isEmpty() || !refreshQueued.compareAndSet(false, true)) return;
         try {
-            wheel.newTimeout(ignored -> {
+            current.newTimeout(ignored -> {
                 refreshQueued.set(false);
                 Clock clock = GameTime.clock();
                 for (Firing<?> firing : pending) {
-                    if (closed || clock != GameTime.clock()) break;
+                    if (wheel == null || clock != GameTime.clock()) break;
                     firing.reschedule(clock);
                 }
             }, 0, TimeUnit.NANOSECONDS);
@@ -311,9 +314,8 @@ public final class GameTimer implements AutoCloseable {
         synchronized void start(Instant deadline) {
             due = deadline;
             pending.add(this);
-            if (closed) {
-                pending.remove(this);
-                state = CANCELLED;
+            if (wheel == null) {
+                cancel();
                 return;
             }
             try {
@@ -342,8 +344,13 @@ public final class GameTimer implements AutoCloseable {
         }
 
         void arm(long delayNanos) {
+            HashedWheelTimer current = wheel;
+            if (current == null) {
+                cancel();
+                return;
+            }
             try {
-                timeout = wheel.newTimeout(this, delayNanos, TimeUnit.NANOSECONDS);
+                timeout = current.newTimeout(this, delayNanos, TimeUnit.NANOSECONDS);
             } catch (IllegalStateException closed) { // the wheel takes none once stopped
                 cancel();
                 return;
@@ -413,6 +420,8 @@ public final class GameTimer implements AutoCloseable {
                 if (once()) runtime.handOn(context, this);
                 else runtime.execute(firingContext(), this);
             } catch (GameRuntimeException refused) {
+                if (refused.getSuppressed().length != 0)
+                    LOG.log(Level.ERROR, "Failed to handle a refused timer firing in domain " + context.domain(), refused);
                 if (refused.errorCode() == RUNTIME_CLOSED) {
                     cancel();
                     return;
@@ -444,7 +453,7 @@ public final class GameTimer implements AutoCloseable {
 
         @Override public boolean cancel() {
             if (!STATE.compareAndSet(this, ACTIVE, CANCELLED)) return false;
-            if (due != null) pending.remove(this);
+            if (due != null || cron != null) pending.remove(this);
             Timeout current = timeout;
             if (current != null) current.cancel();
             return true;

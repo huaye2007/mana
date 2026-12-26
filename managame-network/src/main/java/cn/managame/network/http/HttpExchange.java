@@ -24,6 +24,7 @@ public interface HttpExchange {
     /**
      * Sends the final response and takes ownership of it. Transfer-Encoding removes Content-Length.
      * Otherwise a missing Content-Length is set from the content except for 204 and 304.
+     * If preparing the headers fails, releases the response and sends an empty 500 in its place.
      * Returns false, releasing the response, when the request was already answered. A 1xx status is rejected
      * with IllegalArgumentException.
      */

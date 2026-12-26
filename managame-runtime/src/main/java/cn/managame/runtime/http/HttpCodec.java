@@ -59,7 +59,8 @@ public interface HttpCodec {
      * Reads a parameter of type String as the UTF-8 body and byte[] as the body's bytes. Writes text as UTF-8
      * text/plain, byte[] and ByteBuf as application/octet-stream, and an {@link HttpResult} as its data, or, when it
      * failed, with the statuses of {@link #encodeFailure} and its msg as text. A failure discards its data and
-     * releases any reference-counted payload. HttpRoutes using this codec reject unsupported argument types at build.
+     * releases any reference-counted payload. An unsupported result is released before encoding fails.
+     * HttpRoutes using this codec reject unsupported argument types at build.
      */
     static HttpCodec basic() { return BasicHttpCodec.INSTANCE; }
 }

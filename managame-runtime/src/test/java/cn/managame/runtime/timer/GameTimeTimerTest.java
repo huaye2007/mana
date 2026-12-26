@@ -63,6 +63,25 @@ class GameTimeTimerTest {
         assertEquals(zone, GameTime.zone());
     }
 
+    @Test void unchangedTimeAndZoneLeaveTheWheelsAlone() {
+        GameTime.advance(Duration.ofSeconds(10));
+        Clock snapshot = GameTime.clock();
+        AtomicInteger changes = new AtomicInteger();
+        Runnable unsubscribe = GameTime.onChange(changes::incrementAndGet);
+        try {
+            GameTime.advance(Duration.ZERO);
+            GameTime.setZone(GameTime.zone());
+            assertEquals(0, changes.get());
+            assertSame(snapshot, GameTime.clock());
+            GameTime.setZone(ZoneId.of("Asia/Shanghai"));
+            GameTime.advance(Duration.ofSeconds(1));
+            assertEquals(2, changes.get());
+            assertEquals(START.plusSeconds(11), GameTime.clock().instant());
+        } finally {
+            unsubscribe.run();
+        }
+    }
+
     @Test void aFrozenClockAndARewindPostponeTheOriginalDeadline() throws Exception {
         Scheduled once = timer.after(world, Duration.ofMillis(10), context -> fired.add("after"));
         assertNull(fired.poll(60, TimeUnit.MILLISECONDS));

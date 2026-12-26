@@ -107,7 +107,8 @@ public final class HttpRoutes implements HttpHandler {
         try {
             runtime.execute(context, new EndpointTask(endpoint.method(), argument, request));
         } catch (GameRuntimeException refused) {
-            // execute answered the request with the refusal's code
+            if (refused.getSuppressed().length != 0)
+                LOG.log(Level.ERROR, "Failed to answer or release a refused HTTP request for " + endpoint.method(), refused);
         } catch (RuntimeException e) {
             LOG.log(Level.ERROR, "Cannot run HTTP request " + request.uri(), e);
             context.fail(RUNTIME_EXECUTION_ERROR);

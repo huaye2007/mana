@@ -378,6 +378,23 @@ class HttpRoutesTest {
         }
     }
 
+    @Test void basicCodecReleasesTheUnsupportedPayloadOfASuccess() throws Exception {
+        FullHttpResponse payload = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK,
+                Unpooled.directBuffer(8).writeLong(1));
+        @Domain(value = WORLD, routeKey = 1) class Shop {
+            @HttpMethod("/buy") HttpResult buy(String item) { return HttpResult.ok(payload.retain()); }
+        }
+        try {
+            serve(HttpRoutes.builder(runtime).register(List.of(new Shop())).build());
+            HttpResponse<String> response = send("POST", "/buy", "item");
+            assertEquals(500, response.statusCode());
+            assertEquals(FrameworkErrorCodes.describe(RUNTIME_EXECUTION_ERROR), response.body());
+            assertEquals(1, payload.refCnt());
+        } finally {
+            if (payload.refCnt() > 0) payload.release(payload.refCnt());
+        }
+    }
+
     @Test void onlyAVoidEndpointAnswersLater() throws Exception {
         @Domain(value = WORLD, routeKey = 1) class Forgetful { @HttpMethod("/forgets") String forgets(String body) { return null; } }
         serve(HttpRoutes.builder(runtime).register(List.of(new Forgetful())).build());

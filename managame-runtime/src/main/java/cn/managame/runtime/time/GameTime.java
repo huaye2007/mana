@@ -60,12 +60,14 @@ public final class GameTime {
      * the clock runs or is fixed. Changes accumulate until setClock or resetClock. Timers adjust asynchronously.
      */
     public static synchronized void advance(Duration amount) {
-        update(base, offset.plus(Objects.requireNonNull(amount, "amount")));
+        if (Objects.requireNonNull(amount, "amount").isZero()) return;
+        update(base, offset.plus(amount));
     }
 
     /** Sets the game's time zone, once at startup as a rule, keeping the clock's time. */
     public static synchronized void setZone(ZoneId zone) {
-        update(base.withZone(Objects.requireNonNull(zone, "zone")), offset);
+        if (Objects.requireNonNull(zone, "zone").equals(clock.getZone())) return;
+        update(base.withZone(zone), offset);
     }
 
     /** Restores the system clock, keeping the game's zone. */

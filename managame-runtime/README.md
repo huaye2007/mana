@@ -504,8 +504,8 @@ timer.close();
 - A firing refused by a task interceptor calls `GameTask.refused` on its route. If the runtime refuses submission,
   the callback runs on the timer thread and must only do non-blocking cleanup. A periodic timer can fire again.
   Cancellation, overlap and periods missed by the wheel call neither `run` nor `refused`.
-- After `close()` a timer can still be set: it comes back cancelled and never fires, so a task still finishing while
-  the application shuts down is not failed by a timer closed before it.
+- `GameTimer.close()` cancels pending deadlines and releases the wheel. A firing already handed to the runtime
+  may still run. Timers set after close come back cancelled and never fire.
 - A timer cancelled on its own route does not run afterwards. A firing cancelled while queued also skips task
   interceptors, so a cancelled timeout cannot answer its request through an interceptor. From another thread,
   a firing may be beginning as `cancel` returns.
@@ -640,7 +640,9 @@ gets the request itself and a `FullHttpResponse` result is sent as is: neither g
 is. `HttpCodec.basic()`, the default, reads a `String` parameter as the UTF-8 body and `byte[]` as its bytes, and
 writes text as UTF-8 `text/plain`, `byte[]` / `ByteBuf` as `application/octet-stream`, and an `HttpResult` as its
 data on success. On failure the basic codec writes `msg` as text and releases its reference to any discarded
-reference-counted data such as a `ByteBuf`. With this codec, `build()` rejects unsupported argument types.
+reference-counted data such as a `ByteBuf`. The basic codec also releases unsupported reference-counted results
+before reporting an encoding failure. Return a `FullHttpResponse` directly, outside `HttpResult`.
+With this codec, `build()` rejects unsupported argument types.
 For JSON, the application can implement the codec with its own library.
 
 ```java
@@ -689,6 +691,8 @@ public FullHttpResponse encodeFailure(int errorCode, String[] args) throws IOExc
   before it, or when the runtime did not accept it. A task that holds something, as the one `HttpRoutes` gives the
   runtime holds the request's buffer, gives it back at the end of `run` and in `refused`. If cleanup throws during
   submission, the caller still receives the original refusal and can inspect `getSuppressed()` for the cleanup failure.
+  When `Dispatcher`, `HttpRoutes` or `GameTimer` handles a refusal, it logs any failure to answer or clean up
+  at ERROR. The refusal itself does not trigger an ERROR log.
 - What a task throws goes to the error handler, which logs by default (`builder.errorHandler((context, cause) -> ...)`).
   When a task throws, its automatic failure reply and the error handler run on the worker after the task context is unbound.
   Calling `close()` there throws `IllegalStateException`. Use `shutdown()` and wait from another thread.
@@ -739,6 +743,7 @@ GameTime.resetClock();                           // back to the system clock, ke
 wait for a clock notification without polling. A running clock keeps running.
 `resetClock` clears all shifts and restores real time in the game's current zone.
 
+- `advance(Duration.ZERO)` and setting the current zone again leave pending deadlines alone.
 - Changes through `GameTime` take effect for readers immediately. Each wheel revisits its pending deadlines
   asynchronously using the latest clock. Rapid changes can coalesce. Wait for the expected task before
   resetting time in a test. A change does not recall work already handed to the runtime.

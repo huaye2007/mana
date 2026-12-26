@@ -42,8 +42,11 @@ final class BasicHttpCodec implements HttpCodec {
             case CharSequence text -> text(HttpResponseStatus.OK, text.toString());
             case byte[] bytes -> bytes(Unpooled.wrappedBuffer(bytes));
             case ByteBuf bytes -> bytes(bytes);
-            default -> throw new IllegalArgumentException("No HTTP encoding for " + result.getClass().getName()
-                    + "; configure an HttpCodec");
+            default -> {
+                HttpResult.release(result);
+                throw new IllegalArgumentException("No HTTP encoding for " + result.getClass().getName()
+                        + "; configure an HttpCodec");
+            }
         };
     }
 

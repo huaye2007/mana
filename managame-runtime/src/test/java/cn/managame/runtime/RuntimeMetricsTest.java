@@ -6,6 +6,7 @@ import static cn.managame.FrameworkErrorCodes.RUNTIME_EXECUTION_ERROR;
 import static cn.managame.FrameworkErrorCodes.SUCCESS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -48,6 +49,7 @@ import java.util.function.Consumer;
 import java.util.function.DoubleSupplier;
 import java.util.function.LongSupplier;
 import java.util.logging.Handler;
+import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 import org.junit.jupiter.api.Test;
@@ -424,6 +426,64 @@ class RuntimeMetricsTest {
 
         assertEquals(2, executed(PLAYER));
         assertEquals(0, backend.count("managame.runtime.tasks.failed", "domain", "1"));
+    }
+
+    @Test void entriesLogBrokenRefusalCallbacksButNotOrdinaryRefusals() throws Exception {
+        Logger logger = Logger.getLogger("cn.managame.runtime");
+        BlockingQueue<GameRuntimeException> errors = new LinkedBlockingQueue<>();
+        Handler capture = new Handler() {
+            @Override public void publish(LogRecord record) {
+                if (record.getLevel() == Level.SEVERE && record.getThrown() instanceof GameRuntimeException refused)
+                    errors.add(refused);
+            }
+            @Override public void flush() {}
+            @Override public void close() {}
+        };
+        logger.addHandler(capture);
+        try (GameRuntime runtime = observed(); GameTimer timer = new GameTimer(runtime)) {
+            Dispatcher dispatcher = Dispatcher.builder(runtime).register(List.of(new Shop())).build();
+            HttpRoutes routes = HttpRoutes.builder(runtime).register(List.of(new Admin())).build();
+            runtime.shutdown();
+            dispatcher.dispatch(PLAYER_ONE, new Buy(1), result -> {});
+            assertTrue(errors.isEmpty());
+
+            var reply = new IllegalStateException("reply failed");
+            dispatcher.dispatch(PLAYER_ONE, new Buy(1), result -> { throw reply; });
+            assertEquals(1, errors.size());
+            assertEquals(List.of(reply), List.of(errors.remove().getSuppressed()));
+
+            var send = new IllegalStateException("send failed");
+            FullHttpRequest request = new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, io.netty.handler.codec.http.HttpMethod.POST, "/ok");
+            try {
+                routes.handle(new HttpExchange() {
+                    @Override public FullHttpRequest request() { return request; }
+                    @Override public String path() { return "/ok"; }
+                    @Override public SocketAddress remoteAddress() { return null; }
+                    @Override public boolean respond(FullHttpResponse response) {
+                        response.release();
+                        throw send;
+                    }
+                });
+                assertEquals(1, request.refCnt());
+                assertEquals(1, errors.size());
+                assertEquals(List.of(send), List.of(errors.remove().getSuppressed()));
+            } finally {
+                request.release();
+            }
+
+            var cleanup = new IllegalStateException("cleanup failed");
+            timer.after(PLAYER_ONE, Duration.ZERO, new GameTask<GameContext>() {
+                @Override public void run(GameContext context) { throw new AssertionError(); }
+                @Override public void refused(GameContext context) { throw cleanup; }
+            });
+            GameRuntimeException refused = errors.poll(5, TimeUnit.SECONDS);
+            assertNotNull(refused);
+            assertEquals(RUNTIME_CLOSED, refused.errorCode());
+            assertEquals(List.of(cleanup), List.of(refused.getSuppressed()));
+            assertTrue(errors.isEmpty());
+        } finally {
+            logger.removeHandler(capture);
+        }
     }
 
     private static Handler capture(List<String> logged) {

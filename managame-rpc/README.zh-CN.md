@@ -119,6 +119,7 @@ RpcHandler handler = (rpcPeer, connection, msg) -> {
 
 - `rpcPeer` 是发送消息的节点，可以用它回调对方；`connection` 是消息到达的那条 network `Connection`。应答请求时，用请求的 `requestId` 构造 `RpcResponse`，连同这条连接交给 `rpcPeer.reply`，可以立即写，也可以之后在任意线程写。只有第一个应答有效，调用方会丢弃后面的应答。
 - **`rpcPeer.reply(connection, response)`** 在连接繁忙时也会写出应答，成功提交返回 `ACCEPTED`。原连接断开后，只要同一个运行实例始终有连接可用，应答就能改走另一条连接。最后一条连接断开时，等待中的调用以 `RPC_UNAVAILABLE` 失败。此后即使对端已重连，对旧连接的迟到应答仍会返回 `INACTIVE` 并释放应答。应答超过本节点的最大帧长度时，改为发出 `RPC_PROTOCOL_ERROR`。
+  如果传入的连接为 `null`，会先释放应答，再抛出 `NullPointerException`。
 - 握手、心跳和本节点自己调用的应答都不会交给处理器：节点自己处理它们，每个应答交给对应调用的回调。
 - 处理器在该连接的 EventLoop 上按消息到达顺序执行，不能阻塞。
 - 处理器抛出异常时：对于请求，如果还没应答过，就以 `RPC_HANDLER_ERROR` 失败；对于通知，只记日志。没有设置处理器的节点，对请求回复 `HANDLER_NOT_FOUND`，通知直接丢弃。
@@ -282,6 +283,7 @@ RpcPeer peer = node.createPeer(1, address);
 - **握手。** 双方各发一个握手帧，内容是自己的协议版本、node id、实例号和 metadata；主动连接的一方先发，并且还带上这条连接的槽号和它总共开几条连接。握手完成前只接受握手帧，收到其他帧就关闭连接。以下情况会拒绝并关闭连接，同时记一条警告日志：
   - 双方的协议版本不同；
   - 应答的节点不是 `createPeer` 指定的那个（之后会重连）；
+  - 握手应答中的槽号或连接总数与主动方发出的值不一致；
   - 连进来的节点自称是本节点的 id、给出的槽号超出它的连接数，或者本节点也在主动连它；
   - 本节点已关闭；
   - 准入检查拒绝；
