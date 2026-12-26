@@ -42,7 +42,8 @@ final class RpcConnectionHandler implements ConnectionHandler {
     @Override public void onRead(Connection connection, Object frame) {
         RpcPeer peer = RpcPeer.of(connection);
         if (frame instanceof Handshake theirs) {
-            handshake(connection, peer, theirs);
+            Refusal refusal = handshake(connection, peer, theirs);
+            if (refusal != null) refuse(connection, refusal);
         } else if (peer == null) {
             refuse(connection, new Refusal(Reason.PROTOCOL, "a frame came before the handshake"));
         } else if (peer.current(connection)) {
@@ -69,27 +70,31 @@ final class RpcConnectionHandler implements ConnectionHandler {
      * The dialed node must be the one this node meant to reach. A node dialing in must not be this node or one this
      * node dials itself, since two nodes must not dial each other, and must name a slot among its connections; it is
      * answered once accepted and before it joins, so this node's handshake precedes anything sent once it has
-     * joined.
+     * joined. Returns the reason for refusal, or null on success.
      */
-    private void handshake(Connection connection, RpcPeer joined, Handshake theirs) {
+    private Refusal handshake(Connection connection, RpcPeer joined, Handshake theirs) {
+        if (joined != null) return new Refusal(Reason.PROTOCOL, "a second handshake");
         int id = theirs.nodeId();
+        if (theirs.version() != RpcCodec.VERSION)
+            return new Refusal(Reason.VERSION, "node " + id + " speaks protocol version " + theirs.version() + ", this node " + RpcCodec.VERSION);
+
         RpcPeer dialed = connection.get(DIALED);
-        Refusal refusal = joined != null ? new Refusal(Reason.PROTOCOL, "a second handshake")
-                : theirs.version() != RpcCodec.VERSION ? new Refusal(Reason.VERSION, "node " + id + " speaks protocol version " + theirs.version() + ", this node " + RpcCodec.VERSION)
-                : dialed != null && id != dialed.nodeId() ? new Refusal(Reason.IDENTITY, "node " + id + " answered instead of node " + dialed.nodeId())
-                : dialed == null && id == node.nodeId() ? new Refusal(Reason.IDENTITY, "the other side claims this node's id " + id)
-                : dialed == null && theirs.slot() >= theirs.slots() ? new Refusal(Reason.PROTOCOL, "node " + id + " names slot " + theirs.slot() + " of " + theirs.slots())
-                : node.isClosed() ? new Refusal(Reason.CLOSED, "this node is closed")
-                : !authenticate(connection, theirs) ? new Refusal(Reason.ADMISSION, "node " + id + " was not admitted")
-                : null;
-        if (refusal == null) {
-            RpcPeer peer = dialed != null ? dialed : node.inboundPeer(id);
-            refusal = peer.isOutbound() && dialed == null
-                    ? new Refusal(Reason.IDENTITY, "node " + id + " dials in, but this node dials it; only one of two nodes may dial the other")
-                    : dialed != null ? peer.addConnection(connection, theirs, connection.get(SLOT), () -> {})
-                    : peer.addConnection(connection, theirs, theirs.slot(), () -> sendHandshake(connection, theirs.slot(), theirs.slots()));
+        if (dialed == null) {
+            if (id == node.nodeId()) return new Refusal(Reason.IDENTITY, "the other side claims this node's id " + id);
+            if (theirs.slot() >= theirs.slots())
+                return new Refusal(Reason.PROTOCOL, "node " + id + " names slot " + theirs.slot() + " of " + theirs.slots());
+        } else if (id != dialed.nodeId()) {
+            return new Refusal(Reason.IDENTITY, "node " + id + " answered instead of node " + dialed.nodeId());
         }
-        if (refusal != null) refuse(connection, refusal);
+        if (node.isClosed()) return new Refusal(Reason.CLOSED, "this node is closed");
+        if (!authenticate(connection, theirs)) return new Refusal(Reason.ADMISSION, "node " + id + " was not admitted");
+        if (dialed != null) return dialed.addConnection(connection, theirs, connection.get(SLOT), () -> {});
+
+        RpcPeer peer = node.inboundPeer(id);
+        if (peer == null) return new Refusal(Reason.CLOSED, "this node is closed");
+        if (peer.isOutbound())
+            return new Refusal(Reason.IDENTITY, "node " + id + " dials in, but this node dials it; only one of two nodes may dial the other");
+        return peer.addConnection(connection, theirs, theirs.slot(), () -> sendHandshake(connection, theirs.slot(), theirs.slots()));
     }
 
     private boolean authenticate(Connection connection, Handshake theirs) {

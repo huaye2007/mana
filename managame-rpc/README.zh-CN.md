@@ -51,7 +51,7 @@ worldPeer.call(RpcRequest.of(RANK_OF, playerId, body), (request, response) -> {
 
 | 方法 | 结果 |
 | --- | --- |
-| `peer.call(request, callback)` | 在节点的超时时间内执行 `callback.onResponse(request, response)`，恰好一次 |
+| `peer.call(request, callback)` | 采用节点的默认超时时间，恰好调用一次 `callback.onResponse(request, response)` |
 | `peer.call(request, timeout, callback)` | 同上，超时时间为 `timeout` |
 | `peer.notify(notify)` | 没有应答；返回 network 的 `WriteStatus`：`ACCEPTED`；连接繁忙时为 `NOT_WRITABLE`；没有可用连接、对端已被移除或本节点已关闭时为 `INACTIVE` |
 | `node.broadcast(peers, notify)` | 给每个对端各发一个通知，共用同一个 body；返回被接收的个数 |
@@ -80,7 +80,7 @@ worldPeer.call(RpcRequest.of(RANK_OF, playerId, body), (request, response) -> {
   业务通常把这样的适配器写一次，每次调用都传它；它在调用开始时创建，也正好是统计调用耗时的地方。
 - 回调永远不会在 `call` 内部、在调用线程上执行，调用在发出前就失败时也一样：这种情况下，回调在节点主动连接所用的某个 EventLoop 上执行，按 route key 选。回调不能阻塞，抛出的异常只记日志。
 - **等待中的调用归对端所有**，用对端自己的请求 id，不属于任何一条连接。应答从这个实例的哪条连接回来，都能结束对应的调用，所以调用比它发出时用的那条连接活得久：那条连接断开而其他连接还在时，被调用方的应答会改走其中一条。**对端的最后一条连接断开时**，比如它的进程崩溃或停止了，等待中的调用立即以 `RPC_UNAVAILABLE` 失败，不再等到超时：没有连接期间写出的应答反正都会丢失。以下任一情况会结束一个调用：应答到达、超时、对端的最后一条连接断开、对端的新实例替换了被调用的实例、对端被移除、本节点关闭。
-- 超时由节点的时间轮触发，时间轮每 10 毫秒走一格，所以调用最多晚一格超时。
+- 调用端处理应答时用单调时钟检查截止时间。到达或超过截止时间，即使时间轮尚未扫描到这个调用，也以 `RPC_TIMEOUT` 结束。时间轮每 10 毫秒检查仍在等待的调用。线程调度可能推迟回调。迟到的应答计入 `replies.unmatched`，不计入延迟样本。
 - 网络问题不会抛异常。回调收到的是被调用方的应答（可能带有被调用方自己的失败码），或者下列失败码之一：
 
 | 错误码 | 何时出现 |
@@ -230,6 +230,7 @@ Map<Integer, Set<RpcPeer>> byService = new ConcurrentHashMap<>();
 协议里没有告别。计划内下线的节点自己通知对端：用业务自己的通知或服务发现告诉对端，让它们不再发来新的工作；然后把手头的工作做完、该应答的应答完，再调用 `node.close()`。
 
 - **`node.close()`** 停止监听和重连，让所有等待中的调用以 `RPC_UNAVAILABLE` 失败，关闭所有连接，对端随即看到它离开。之后发起的调用同样失败，之后才到的应答不会再送达调用方。之前已经写出的数据（比如最后几个应答）会在每条连接关闭时发出去；只有繁忙的连接在那一刻 socket 接收不下的部分会丢失。它会阻塞到关闭完成，重复调用没有副作用。
+  节点开始关闭后，即使先前的认证刚刚通过，也不会再注册新对端及其指标。
 
 ## 准入
 
@@ -253,6 +254,7 @@ RpcNode.builder()
   对端的这条连接随之写满、变为繁忙：它的通知返回 `NOT_WRITABLE`，调用以 `RPC_OVERLOADED` 失败。只能短暂停顿：任何一方连续三个心跳间隔读不到数据，就会关闭连接。
   暂停读取还会延迟该连接上的应答和心跳。
 - 每个对端同时等待应答的调用最多 `maxPendingCalls` 个（默认 4096），超出的调用以 `RPC_OVERLOADED` 失败，直到有调用结束。等待表预留空槽以减少高负载时的冲突。每个对端默认有 8192 个引用，按每个引用 4 字节计算约 32 KiB。
+- 本地拒绝的调用仍会排队执行回调，这些回调不占等待表。如果 `calls.pending` 稳定而 `eventloop.pending_tasks` 持续增长，应用应在编码前限流，在回调的 `finally` 中归还许可，同步提交抛异常时也要归还。避免每次拒绝后立即重试。
 - 握手帧需要 24 字节加上编码后的节点元数据。若超过本节点的帧长上限，启动时就会报错。
 - 每个节点只发送和接收不超过自己 `maxFrameLength` 的帧，集群里各节点用同一个值：收到更长的帧就关闭连接。调用或通知超过上限时，先释放消息，再抛 `IllegalArgumentException`；应答超过上限时，改为发出 `RPC_PROTOCOL_ERROR`。
 
@@ -268,6 +270,7 @@ RpcPeer peer = node.createPeer(1, address);
 
 上限由所有命令共用。如果只想限制应答大的请求，应用可以在编码前用 `Semaphore.tryAcquire()` 申请许可，
 见 [`limitOnlyCallsWithLargeReplies`](src/test/java/cn/managame/rpc/RpcNodeTest.java)。
+应答大小差异较大时，可按预计字节数向上取整申请许可。例如每份许可代表 16 KiB，预计 64 KiB 的应答申请四份。
 超时无法撤回远端工作，重试也要限量。两种并发限制都无法保证写队列的字节数上限。
 
 ## 握手与心跳
@@ -290,7 +293,7 @@ RpcPeer peer = node.createPeer(1, address);
 - `peer.pendingCount()`：发往该对端、还在等待应答的调用数。
 - `peer.connectionCount()`、`peer.isConnected()`、`peer.incarnation()`，以及处理器得知的连接和断开。
 - 每个调用的结果都会和它的请求一起交给回调；业务在自己的回调适配器里按对端和 command 统计延迟、超时和失败，对接自己使用的任何监控系统。
-- `metrics(Metrics)` 上报经过节点的消息、失败的情况和节点持有的状态。默认的 `Metrics.noop()` 下，每个事件只多一次空方法调用，不读时钟；接了后端时，调用在应答到达时多读一次时钟。
+- `metrics(Metrics)` 上报经过节点的消息、失败的情况和节点持有的状态。延迟指标复用检查截止时间时读取的时钟值。默认的 `Metrics.noop()` 不会为指标额外读取时钟。
 
 按对端上报，标签 `node` 是对端的 id：
 
@@ -331,7 +334,7 @@ managame-network 的 `NetworkMetrics.directMemory(metrics)` 上报 Netty 的直�
 | --- | --- |
 | `RpcHandler.handleMessage`、`RpcAuthenticator` | 该连接的 EventLoop，按到达顺序 |
 | `RpcHandler.onConnected`、`onDisconnected` | 发生变化的那条连接的 EventLoop |
-| `RpcCallback` | 应答到达的那条连接的 EventLoop；超时时：节点的时间轮线程；调用发出前就失败时：节点主动连接所用的某个 EventLoop，按 route key 选；对端的最后一条连接断开时：那条连接的 EventLoop；对端的新实例替换旧实例时：带来新实例的那条连接的 EventLoop；移除对端或关闭节点时：执行该操作的线程。永远不会在 `call` 内部、在调用线程上执行 |
+| `RpcCallback` | 收到应答的 EventLoop 执行回调，包括它发现应答已过期时。时间轮发现超时则由时间轮线程执行。发送前失败由 route key 选定的主动连接 EventLoop 执行。最后一条连接断开或新实例接入时由相应连接的 EventLoop 执行。移除对端或关闭节点时由执行该操作的线程执行。`call` 不会在调用栈内直接执行回调 |
 | `call`、`notify`、`broadcast`、`reply`、`createPeer` | 任意线程 |
 | `removePeer`、`close` | 节点的 EventLoop 以外的任意线程，`close` 还不能在时间轮线程上调用（它们会阻塞到连接关闭；在那些线程上调用会抛 `IllegalStateException`） |
 
@@ -348,7 +351,7 @@ managame-network 的 `NetworkMetrics.directMemory(metrics)` 上报 Netty 的直�
 | `authenticator(RpcAuthenticator)` | 全部放行 | 决定谁能加入 |
 | `bootstrap(Bootstrap)` / `serverBootstrap(ServerBootstrap)` | 节点自己的 EventLoop | 用于主动连接和监听的 Netty bootstrap，可设置 EventLoop、channel 类型和 socket 选项。handler 由节点设置；没设置的项，节点会在副本上补全 |
 | `redialDelay(min, max)` | 100 毫秒、10 秒 | 主动建立的连接断开后，等多久再重连 |
-| `timeout(Duration)` | 5 秒 | 调用没有单独指定超时时，等待应答的时长，最多再晚 10 毫秒的一格 |
+| `timeout(Duration)` | 5 秒 | 默认的应答期限，从发起调用算到调用端处理应答 |
 | `heartbeatInterval(Duration)` | 5 秒 | 主动建立的连接多久发一次心跳；连续三个间隔收不到数据就关闭连接。集群里各节点用同一个值 |
 | `maxFrameLength(int)` | 8 MiB | 本节点发送和接收的最大帧长度，包括长度字段。集群里各节点用同一个值 |
 | `maxPendingCalls(int)` | 4096 | 每个对端同时等待应答的调用最多有几个 |

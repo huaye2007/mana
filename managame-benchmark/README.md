@@ -104,10 +104,13 @@ connections. Use `--include=TransportLatency` to run these comparisons.
 
 The single-caller `CallLatency` and `CallPressure.roundTrip` trials reuse a callback and a semaphore.
 Their allocation figures include the caller's wait, so compare them across builds with the same benchmark code.
+`CallPressureBenchmark.rejectedBurst` fills the peer's waiting table and times a batch of 256 local
+refusals through the last callback. Every callback must report `RPC_OVERLOADED`.
 
 In `--include=CallBurst`, `callers16` and `callers32` each measure one call with a 64-byte reply under concurrent
 load. The other methods measure the entire batch, including all callbacks. `largeReplies` submits 128 calls
 with 64 KiB answers (8 MiB total). `slowReader` pauses the caller's reads until 10 ms after submission.
+`mixedReplies` puts a 64-byte reply behind eight 64 KiB replies on the same connection and times all nine.
 `timeouts` sends 1,024 calls with a 40 ms timeout to a handler that leaves them unanswered. A wrong response
 code, missing callback or wrong payload length fails the trial.
 

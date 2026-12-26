@@ -12,12 +12,13 @@ public final class NetworkHandlers {
 
     /**
      * Stream framing for TCP: each message is preceded by a 4-byte big-endian length that excludes itself.
-     * Handlers after it read and write one whole message ByteBuf at a time. Frames above
-     * {@code maxFrameLength} raise TooLongFrameException. Names: {@code frame-decoder}, {@code frame-encoder}.
+     * Handlers after it read and write one whole message ByteBuf at a time. The inbound limit includes the
+     * 4-byte prefix. Larger frames raise TooLongFrameException. Outbound framing only prepends the length.
+     * Names: {@code frame-decoder}, {@code frame-encoder}.
      * WebSocket already delivers whole messages and does not need it.
      */
     public static HandlerChain lengthFieldFraming(int maxFrameLength) {
-        if (maxFrameLength <= 0) throw new IllegalArgumentException("maxFrameLength must be positive");
+        if (maxFrameLength < 4) throw new IllegalArgumentException("maxFrameLength must include the 4-byte length field");
         LengthFieldPrepender prepender = new LengthFieldPrepender(4);
         return HandlerChain.builder()
                 .addLast("frame-decoder", () -> new LengthFieldBasedFrameDecoder(maxFrameLength, 0, 4, 0, 4))

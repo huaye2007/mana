@@ -19,13 +19,17 @@ import cn.managame.network.netty.TestSupport.TestClient;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelOption;
+import io.netty.channel.SimpleChannelInboundHandler;
 import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.http.DefaultFullHttpRequest;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpClientCodec;
+import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpObjectAggregator;
 import io.netty.handler.codec.http.HttpResponseStatus;
@@ -239,6 +243,27 @@ class ListenerMetricsTest {
                 assertEquals("http:413", client.next());
                 assertEquals(2, metrics.count("managame.network.http.responses", "listener", "admin", "status", "4xx"));
             }
+        }
+    }
+
+    @Test void finalResponsesFromCustomHandlersAndExpectRejectionsAreCounted() throws Exception {
+        Backend metrics = new Backend();
+        HttpInitializer http = HttpInitializer.http().maxContentLength(8).metrics(metrics, "admin")
+                .addLast("health", () -> new SimpleChannelInboundHandler<FullHttpRequest>() {
+                    @Override protected void channelRead0(ChannelHandlerContext ctx, FullHttpRequest request) {
+                        ctx.writeAndFlush(new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.NO_CONTENT));
+                    }
+                }).handler(exchange -> exchange.respond(HttpResponseStatus.NOT_FOUND)).build();
+        try (NetworkServer server = NetworkServer.start(LOCAL, http);
+             TestClient client = new TestClient(server.port(), p -> p.addLast(new HttpClientCodec(), new HttpObjectAggregator(65536)))) {
+            client.send(request(HttpMethod.GET, "/health", ""));
+            assertEquals("http:204", client.next());
+            FullHttpRequest large = request(HttpMethod.POST, "/", "longer than eight");
+            large.headers().set(HttpHeaderNames.EXPECT, HttpHeaderValues.CONTINUE);
+            client.send(large);
+            assertEquals("http:413", client.next());
+            assertEquals(1, metrics.count("managame.network.http.responses", "listener", "admin", "status", "2xx"));
+            assertEquals(1, metrics.count("managame.network.http.responses", "listener", "admin", "status", "4xx"));
         }
     }
 

@@ -71,7 +71,11 @@ final class ConnectionBridge extends ChannelInboundHandlerAdapter {
             if (connection == null) throw new NullPointerException("ConnectionMapper.create returned null");
         } catch (Throwable cause) {
             LOG.log(Level.ERROR, "ConnectionMapper.create failed; peer=" + ctx.channel().remoteAddress(), cause);
-            ctx.close();
+            try {
+                if (mapper.get(ctx.channel()) != null) removeMapping(ctx);
+            } finally {
+                ctx.close();
+            }
             return;
         }
         LOG.log(Level.DEBUG, () -> "Connection established; peer=" + ctx.channel().remoteAddress());
@@ -115,11 +119,15 @@ final class ConnectionBridge extends ChannelInboundHandlerAdapter {
             } catch (Throwable cause) {
                 report(ctx, cause);
             } finally {
-                try { mapper.remove(ctx.channel()); }
-                catch (Throwable cause) { LOG.log(Level.ERROR, "ConnectionMapper.remove failed; peer=" + ctx.channel().remoteAddress(), cause); }
+                removeMapping(ctx);
             }
         }
         ctx.fireChannelInactive();
+    }
+
+    private void removeMapping(ChannelHandlerContext ctx) {
+        try { mapper.remove(ctx.channel()); }
+        catch (Throwable cause) { LOG.log(Level.ERROR, "ConnectionMapper.remove failed; peer=" + ctx.channel().remoteAddress(), cause); }
     }
 
     /** To onException of the mapped connection; logged when there is none or onException itself fails. */

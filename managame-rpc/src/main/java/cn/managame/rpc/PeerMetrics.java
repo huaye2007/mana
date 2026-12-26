@@ -29,7 +29,7 @@ final class PeerMetrics {
     private final Counter notifiesSent, notifiesBusy, notifiesInactive;
     private final Map<Integer, Counter> failures;
     private final List<Meter> meters = new ArrayList<>();
-    /** Null with no backend, so that an answer reads no clock. */
+    /** Null with no backend, so no latency buckets are allocated. */
     private final LatencyBuckets latency;
     private final LongAdder callsSent;
 
@@ -58,9 +58,9 @@ final class PeerMetrics {
         meters.add(metrics.gauge("managame.rpc.peer.write_queue_bytes", writeQueue, "node", id));
     }
 
-    /** A call made at {@code start}, on {@link System#nanoTime()}, was answered by the peer. */
-    void answered(long start) {
-        if (latency != null) latency.record(System.nanoTime() - start);
+    /** Reuse the elapsed time from the deadline check. */
+    void answered(long elapsedNanos) {
+        if (latency != null) latency.record(elapsedNanos);
     }
 
     void failed(int code) {

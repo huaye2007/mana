@@ -12,7 +12,6 @@ import cn.managame.rpc.RpcCodec.Handshake;
 import io.netty.util.AttributeKey;
 import java.lang.System.Logger.Level;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -137,7 +136,8 @@ public final class RpcPeer {
     /**
      * Sends {@code request} under a new request id and a deadline {@code timeout} away, on the connection its route
      * key picks, and hands the outcome to {@code callback}, exactly once and never on the calling thread.
-     * If the deadline passes before encoding, the request is released without sending it. A timeout cannot
+     * If the deadline passes before encoding, the request is released without sending it. An answer processed
+     * at or after the deadline times out the call even if the time wheel has not yet run. A timeout cannot
      * recall a request already sent. Nothing
      * about the network throws: the callback receives the callee's answer, which may be a failure code of the
      * callee's, or one of
@@ -280,7 +280,13 @@ public final class RpcPeer {
             meters.unmatched.increment();
             return;
         }
-        meters.answered(call.start);
+        long now = System.nanoTime();
+        if (now - call.deadline >= 0) {
+            meters.unmatched.increment();
+            call.timedOut();
+            return;
+        }
+        meters.answered(now - call.start);
         if (!response.isSuccess()) failed(response.code());
         call.complete(response);
     }
@@ -305,25 +311,25 @@ public final class RpcPeer {
             if (removed || node.isClosed()) return new Refusal(Reason.CLOSED, "node " + nodeId + " was removed, or this node closed");
             Instance current = instance;
             if (theirs.incarnation() != current.incarnation()) {
-                List<Connection> old = new ArrayList<>(0);
-                for (Connection up : current.slots()) if (up != null) old.add(up);
-                if (!old.isEmpty() && theirs.incarnation() < current.incarnation())
+                Connection[] old = current.slots();
+                boolean connected = connectionCount(old) > 0;
+                if (connected && theirs.incarnation() < current.incarnation())
                     return new Refusal(Reason.INSTANCE, "an older instance of node " + nodeId + " dials while a newer one is connected");
                 boolean replaced = current.incarnation() != 0;
                 if (replaced) {
-                    if (!old.isEmpty()) LOG.log(Level.WARNING, "A new instance of node " + nodeId + " replaces the connected one");
+                    if (connected) LOG.log(Level.WARNING, "A new instance of node " + nodeId + " replaces the connected one");
                     meters.restarts.increment();
                 }
-                if (!old.isEmpty()) {
+                if (connected) {
                     // The departing instance is already offline, but still owns the disconnect event.
-                    instance = new Instance(current.incarnation(), current.slots().length);
+                    instance = new Instance(current.incarnation(), old.length);
                     node.fireDisconnected(this);
                 }
-                current = new Instance(theirs.incarnation(), outbound ? current.slots().length : theirs.slots());
+                current = new Instance(theirs.incarnation(), outbound ? old.length : theirs.slots());
                 instance = current;
                 // The old instance's connections and calls end here, while the new one has no connection yet: a call
                 // made from now on, as by the handler hearing it connect, is the new instance's and stays.
-                for (Connection up : old) up.close();
+                for (Connection up : old) if (up != null) up.close();
                 if (replaced) pending.failAll(RPC_UNAVAILABLE);
             } else if (!outbound && theirs.slots() != current.slots().length) {
                 return new Refusal(Reason.INSTANCE, "node " + nodeId + " opens " + theirs.slots() + " connections, after " + current.slots().length);

@@ -129,6 +129,26 @@ class ConnectionMapperTest {
         }
     }
 
+    @Test void aMappingPublishedBeforeCreateFailsIsRemovedWithoutCallbacks() throws Exception {
+        for (boolean throwsException : new boolean[] {true, false}) {
+            SessionTable mapper = new SessionTable() {
+                @Override public Connection create(Channel channel) {
+                    super.create(channel);
+                    if (throwsException) throw new IllegalStateException("after mapping");
+                    return null;
+                }
+            };
+            RecordingHandler handler = new RecordingHandler();
+            try (NetworkServer server = serve(ConnectionInitializer.tcp().connectionMapper(mapper).handler(handler));
+                 TestClient client = new TestClient(server.port(), p -> {})) {
+                assertTrue(client.awaitClosed());
+            }
+            assertEquals(1, mapper.removed.get());
+            assertTrue(mapper.sessions.isEmpty());
+            assertTrue(handler.events.isEmpty(), handler.events::toString);
+        }
+    }
+
     @Test void failedOrNullCreationClosesWithoutOnActive() throws Exception {
         for (ConnectionMapper broken : new ConnectionMapper[] {
                 new SessionTable() { @Override public Connection create(Channel channel) { throw new IllegalStateException("broken"); } },

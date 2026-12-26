@@ -115,13 +115,13 @@ public final class NetworkServer implements AutoCloseable {
     public EventLoopGroup eventLoops() { return workers; }
 
     /**
-     * Idempotent; see the class description. Must not run on the server's EventLoops: Netty refuses to wait
-     * on the listener's own, and the server cannot wait for EventLoops it owns to stop from one of them.
+     * Idempotent. Throws IllegalStateException on the listener's EventLoop or a worker, including on
+     * application-supplied EventLoops, before changing the server's state.
      */
     @Override public void close() {
-        for (EventLoopGroup group : ownedGroups)
-            for (EventExecutor executor : group)
-                if (executor.inEventLoop()) throw new IllegalStateException("Cannot close a server on its own EventLoop");
+        if (listener.eventLoop().inEventLoop()) throw new IllegalStateException("Cannot close a server on its listener EventLoop");
+        for (EventExecutor worker : workers)
+            if (worker.inEventLoop()) throw new IllegalStateException("Cannot close a server on its worker EventLoop");
         boolean open = listener.isOpen();
         try {
             listener.close().awaitUninterruptibly();

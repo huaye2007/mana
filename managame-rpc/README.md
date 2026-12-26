@@ -64,8 +64,8 @@ Node 1 can call node 2 back over the connections node 2 dialed: `world.peer(2).n
 
 | Method | Outcome |
 | --- | --- |
-| `peer.call(request, callback)` | `callback.onResponse(request, response)` exactly once, within the node's timeout |
-| `peer.call(request, timeout, callback)` | the same, within `timeout` |
+| `peer.call(request, callback)` | `callback.onResponse(request, response)` exactly once, using the node's timeout |
+| `peer.call(request, timeout, callback)` | the same, using the supplied `timeout` |
 | `peer.notify(notify)` | no answer; returns network's `WriteStatus`: `ACCEPTED`, `NOT_WRITABLE` when the connection is busy, `INACTIVE` when no connection is up, the peer was removed or the node closed |
 | `node.broadcast(peers, notify)` | one notify to each peer, all sharing one body; returns how many accepted it |
 
@@ -112,7 +112,9 @@ fails with `RPC_OVERLOADED` and a notify returns `NOT_WRITABLE`.
   `RPC_UNAVAILABLE` rather than wait out their timeouts: answers written while no connection is up are lost
   anyway. A call ends when its answer arrives, when it times out, when the peer's last connection closes, when a
   new instance of the peer replaces the one asked, or when the peer is removed or this node closed.
-- Timeouts fire on the node's time wheel, which ticks every 10 ms, so a call times out up to a tick late.
+- The caller checks its monotonic deadline when it processes an answer. If the deadline has passed, the
+  call fails with `RPC_TIMEOUT` even if the time wheel has yet to run. The 10 ms wheel expires calls still
+  waiting. Thread scheduling can delay the callback. A late answer counts as unmatched and contributes no latency sample.
 - Nothing about the network throws. The callback receives the callee's answer, which may carry a failure code of
   the callee's, or one of these:
 
@@ -312,6 +314,7 @@ answers what it was asked, and then calls `node.close()`.
   longer reach their callers. What was written before, such as the last answers, is flushed as each connection
   closes; only what a busy connection's socket cannot take at that moment is lost. It blocks until done; calling it
   again does nothing.
+  Once closing starts, a handshake still in authentication cannot register a new peer or its meters.
 
 ## Admission
 
@@ -349,6 +352,9 @@ RpcNode.builder()
 - At most `maxPendingCalls` calls to one peer wait for their answer at a time (4096 by default); more fail with
   `RPC_OVERLOADED` until some end. The table reserves spare slots to keep lookups short under load.
   By default it holds 8192 references per peer, about 32 KiB with four-byte references.
+  Local refusals still schedule callbacks outside this table. If `eventloop.pending_tasks` rises while
+  `calls.pending` stays flat, slow down before encoding new calls. Release admission permits in the callback's
+  `finally` block and on synchronous submission errors. Avoid retrying each refusal immediately.
 - Startup rejects a handshake that would exceed the node's frame limit. Allow 24 bytes plus the encoded metadata.
 - Each node sends and receives frames up to its `maxFrameLength`, and the nodes of a cluster use the same value: a
   larger frame arriving closes the connection. A call or notify larger throws `IllegalArgumentException`, after its
@@ -368,7 +374,8 @@ RpcPeer peer = node.createPeer(1, address);
 The limit covers all commands. To limit only requests with large replies, the application can use
 [`Semaphore.tryAcquire()` before encoding](src/test/java/cn/managame/rpc/RpcNodeTest.java) as in
 `limitOnlyCallsWithLargeReplies`. A timeout cannot recall remote work. Bound retries too.
-Neither limit puts a hard byte cap on the write queue.
+For different response sizes, charge permits in units of expected reply bytes, rounding up.
+For example, a 64 KiB reply costs four 16 KiB permits. Neither limit puts a hard byte cap on the write queue.
 
 ## Handshake and heartbeat
 
@@ -398,9 +405,9 @@ heartbeat. The heartbeat itself runs on the connection's EventLoop.
 - `peer.connectionCount()`, `peer.isConnected()`, `peer.incarnation()`, and the peers the handler hears connect and disconnect.
 - Every call's outcome reaches its callback with the request it answers; an application measures latency, timeouts
   and failures by peer and command in its own callback adapter, for whatever monitoring it uses.
-- `metrics(Metrics)` reports what goes through the node, what fails and what it holds. By default, `Metrics.noop()`,
-  a message pays an empty method per event and no clock is read; with a backend, a call also reads the clock once
-  more when its answer arrives. Runtime exceptions from registering, updating or closing meters do not
+- `metrics(Metrics)` reports what goes through the node, what fails and what it holds. Latency metrics reuse
+  the clock reading from the deadline check. The default `Metrics.noop()` adds no clock reads.
+  Runtime exceptions from registering, updating or closing meters do not
   interrupt delivery, callbacks or shutdown. The node logs the first such failure.
 
 By peer, with the tag `node` for the peer's id:
@@ -443,7 +450,7 @@ for the whole process.
 | --- | --- |
 | `RpcHandler.handleMessage`, `RpcAuthenticator` | the connection's EventLoop, in arrival order |
 | `RpcHandler.onConnected`, `onDisconnected` | the EventLoop of the connection that changed |
-| `RpcCallback` | the EventLoop of the connection the answer came on; the node's time wheel thread when the call timed out; a dialing EventLoop of the node, picked by the route key, when the call failed before it was sent; the EventLoop of the peer's last connection when that closed; the EventLoop of the connection that brought a new instance of the peer; the thread that removed the peer or closed the node. Never the calling thread inside `call` |
+| `RpcCallback` | The receiving EventLoop handles answers, including those it finds expired. The time wheel handles timeouts it detects. A dialing EventLoop chosen by route key handles failures before sending. The affected connection's EventLoop handles a last disconnect or a replacement by a new instance. The thread removing a peer or closing the node handles those failures. Never inline inside `call` |
 | `call`, `notify`, `broadcast`, `reply`, `createPeer` | any thread |
 | `removePeer`, `close` | any thread but the node's EventLoops, and for `close` its time wheel (they block until connections close; there they throw `IllegalStateException`) |
 
@@ -460,7 +467,7 @@ None of them may block: business logic belongs on the application's own threads,
 | `authenticator(RpcAuthenticator)` | admit all | Decides who may join |
 | `bootstrap(Bootstrap)` / `serverBootstrap(ServerBootstrap)` | the node's own EventLoops | Netty bootstraps for dialing and listening: EventLoops, channel type, socket options. The handler is the node's; what is unset is filled in on a copy |
 | `redialDelay(min, max)` | 100 ms, 10 s | How long a dialed connection waits before dialing again |
-| `timeout(Duration)` | 5 seconds | How long a call waits for its answer unless it says otherwise, up to a 10 ms tick more |
+| `timeout(Duration)` | 5 seconds | Default time from starting a call until the caller must process the answer |
 | `heartbeatInterval(Duration)` | 5 seconds | How often a dialed connection sends a heartbeat; three intervals without data close a connection. The same on every node of a cluster |
 | `maxFrameLength(int)` | 8 MiB | The largest frame this node sends and receives, its length field included. The same on every node of a cluster |
 | `maxPendingCalls(int)` | 4096 | How many calls to one peer may wait for their answer at a time |

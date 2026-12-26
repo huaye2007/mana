@@ -37,7 +37,10 @@ final class Call implements ReferenceCounted, TimerTask {
 
     /** The time wheel: no answer in time. */
     @Override public void run(Timeout timeout) {
-        if (!calls.remove(this)) return;
+        if (calls.remove(this)) timedOut();
+    }
+
+    void timedOut() {
         LOG.log(Level.DEBUG, () -> this + " timed out");
         fail(RPC_TIMEOUT);
     }

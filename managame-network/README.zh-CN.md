@@ -83,8 +83,8 @@ protocol.addTo(clientChannel.pipeline());               // 客户端复用同一
 
 内置的可复用链（`NetworkHandlers`）：
 
-- `lengthFieldFraming(maxFrameLength)`：4 字节大端长度头（不含自身）的拆包/封包，名称 `frame-decoder` / `frame-encoder`。
-- `readTimeout(Duration)`：一段时间收不到任何数据就关闭连接（心跳超时），名称 `read-timeout`。
+- `lengthFieldFraming(maxFrameLength)` 使用 4 字节大端长度头，头中只写正文长度。接收上限包含长度头，最小为 4。要接收 1 MiB 正文，应设为 `(1 << 20) + 4`。发送时只补长度头，应用应在发送前检查对端的接收上限。两个 handler 名为 `frame-decoder` 和 `frame-encoder`。
+- `readTimeout(Duration)` 在名为 `read-timeout` 的 handler 持续收不到输入时关闭连接。WebSocket 使用 `addFront` 时，原始流量包括 Ping 都能刷新超时。使用 `addLast` 时要求收到业务消息，Ping 已由前面的协议处理器应答。
 
 handler 名称在同一个 `ConnectionInitializer` 内必须唯一，`PipelineNames` 中的内置名称不可占用。
 
@@ -115,7 +115,7 @@ Connection 怎么创建、怎么获取，都由 `ConnectionMapper` 决定，框�
 
 - `create(channel)`：每个 channel 建连完成时调用一次，返回值交给 `onActive`。可以新建，也可以返回已有对象（如断线重连时恢复会话）。抛异常或返回 null 时关闭连接，不触发 `onActive`。
 - `get(channel)`：之后的每次回调（`onRead`/`onEvent`/`onException`/`onInActive`）都通过它取 Connection，所以连接存续期间映射可以随时改变；返回 null 时跳过该次回调并释放消息，连接保持打开。
-- `remove(channel)`：`onInActive` 之后立即调用，必须实现。之后 `get` 应返回 null，这样 `onInActive` 之后不会再有任何回调。
+- `remove(channel)` 在 `onInActive` 之后立即调用。如果 `create` 保存映射后抛异常或返回 null，关闭前也会调用 `remove` 回滚映射，此时不触发上线和下线回调。移除后 `get` 应返回 null。
 
 三个方法都在该 channel 的 EventLoop 上被调用。框架本身不保存任何连接状态，"是否已建连、是否已断开"都以 `get` 的结果为准：`create` 之前和 `remove` 之后取不到，就没有回调；此时发生的异常会直接关闭 channel。
 
@@ -185,7 +185,7 @@ NetworkServer http = NetworkServer.start(8080, admin);
 - `contextPath` 默认为根路径；末尾的 `/` 会被忽略。不在其下的请求直接返回 404，不会进入 `HttpHandler`。`addLast` 段的 handler 不受它限制，能看到所有请求。
 - 每个请求必须恰好应答一次；`handle` 抛异常时返回 500。
 - 响应严格按请求顺序发出：一个请求读完后，连接暂停读取，直到它的最终响应写出（100 Continue 这类临时响应不算）。因此异步应答、客户端流水线发送多个请求都不会乱序。
-- keep-alive 由 Netty 的 `HttpServerKeepAliveHandler` 按请求和响应的 `Connection` 头处理；HTTP/1.0 同样支持。
+- Netty 的 `HttpServerKeepAliveHandler` 处理 HTTP/1.1 和 HTTP/1.0 的连接复用。请求或响应带有 `Connection: close` 时，已经收到的后续流水线请求也不会交给处理器。
 - `addLast` 段的 handler 看到的是 `FullHttpRequest`，可以自己直接应答（例如健康检查），但对自己消费掉的每个请求都必须写出一个最终响应，否则该连接不会再读取后续请求。
 - HTTP/2 暂不支持：内部服务很少能从多路复用中获益，而 h2c 两种建连方式加上 TLS 的 ALPN 协商会让协议入口从一条变成三条。请求处理接口与协议无关，以后需要时可以加上，业务代码不用改。
 
@@ -265,7 +265,7 @@ client.close();         // 停止重连并关闭当前连接
   `NetworkServer.start(port, initializer)` 等同于用一个只设置了 child handler 的 bootstrap，所有设置都取默认值。
 - 使用框架自建的线程组时，`close()` 会关闭仍在使用的连接，等待它们的 `onInActive` 执行完毕后返回。即使开始关服时工作线程正在执行任务，也遵守这个顺序。使用业务提供的线程组时，`server.close()` 只关闭监听端口，连接和线程组由业务关闭。
 - `NetworkServer` 返回时已绑定完成，没有"未启动"状态。绑定失败抛 `NetworkException`（框架自建的线程组随之关闭）。
-- `close()` 不能在该服务器的 EventLoop 线程中调用：在监听端口自己的线程上等待时 Netty 会直接报错，在自带的线程组里等待自身停止则会死锁，所以框架会拒绝。
+- 在监听端口的 EventLoop 或任一工作线程上调用 `close()` 会抛出 `IllegalStateException`，服务器状态保持不变。应用提供的线程组也遵守此约定。
 
 ## 当前范围
 
@@ -298,7 +298,7 @@ Meter memory = NetworkMetrics.directMemory(metrics);
 | `managame.network.bytes.read`、`managame.network.bytes.written` | counter | 线上的字节数，包含 TLS |
 | `managame.network.handshakes.failed` | counter | 失败的 TLS 握手、超时的 WebSocket 握手 |
 | `managame.network.exceptions` | counter | 打开的连接上发生的异常，带 `kind` 标签：`io`、`decode` 或 `other`（包含 handler 抛出的异常） |
-| `managame.network.http.responses` | counter | HTTP 响应，带 `status` 标签：`2xx`、`3xx`、`4xx` 或 `5xx` |
+| `managame.network.http.responses` | counter | 提交写出的最终响应数，包含 `addLast` 处理器和聚合器的应答，按 `status`（`2xx` 至 `5xx`）分类，排除 1xx 临时响应 |
 | `managame.network.eventloop.pending_tasks` | gauge | 一组 EventLoop 里积压最多的那个的待执行任务数，带 `group` 标签：长时间大于零，说明线程跟不上 |
 | `managame.network.memory.direct_used` | gauge | Netty 默认分配器使用的直接内存字节数 |
 

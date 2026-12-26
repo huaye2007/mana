@@ -12,8 +12,9 @@ package cn.managame.rpc;
  * });
  * }</pre>
  *
- * <p>It runs on the EventLoop of the connection the answer came on; on the node's time wheel thread when the call
- * timed out; on a dialing EventLoop of the node, picked by the route key, when the call failed before it was sent;
+ * <p>It runs on the EventLoop of the connection the answer came on, including a late answer that times out
+ * the call before the time wheel does. The time wheel runs callbacks for calls it times out. A dialing EventLoop
+ * picked by the route key runs callbacks for calls that fail before they are sent. Otherwise it runs
  * on the EventLoop of the peer's last connection when that closed; on the EventLoop of the connection that brought
  * a new instance of the peer, which cannot answer what the old one was asked; on the thread that removed the peer
  * or closed the node. Never on the calling thread inside

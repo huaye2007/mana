@@ -1,6 +1,5 @@
 package cn.managame.network.http;
 
-import cn.managame.metrics.Counter;
 import cn.managame.network.netty.ListenerMetrics;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandler.Sharable;
@@ -30,15 +29,12 @@ final class HttpDispatchHandler extends SimpleChannelInboundHandler<FullHttpRequ
     private final HttpHandler handler;
     private final String contextPath;
     private final ListenerMetrics metrics;
-    /** Responses by status class, from 2xx to 5xx. */
-    private final Counter[] responses;
 
     /** @param contextPath empty for the root, otherwise like {@code /admin} */
-    HttpDispatchHandler(HttpHandler handler, String contextPath, ListenerMetrics metrics, Counter[] responses) {
+    HttpDispatchHandler(HttpHandler handler, String contextPath, ListenerMetrics metrics) {
         this.handler = handler;
         this.contextPath = contextPath;
         this.metrics = metrics;
-        this.responses = responses;
     }
 
     @Override public void userEventTriggered(ChannelHandlerContext ctx, Object event) {
@@ -48,7 +44,7 @@ final class HttpDispatchHandler extends SimpleChannelInboundHandler<FullHttpRequ
 
     @Override protected void channelRead0(ChannelHandlerContext ctx, FullHttpRequest request) {
         String path = request.decoderResult().isSuccess() ? pathBelowContext(request.uri()) : null;
-        Exchange exchange = new Exchange(ctx, request, path, responses);
+        Exchange exchange = new Exchange(ctx, request, path);
         if (!request.decoderResult().isSuccess()) {
             FullHttpResponse response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.BAD_REQUEST);
             HttpUtil.setKeepAlive(response, false);
@@ -98,14 +94,12 @@ final class HttpDispatchHandler extends SimpleChannelInboundHandler<FullHttpRequ
         private final ChannelHandlerContext ctx;
         private final FullHttpRequest request;
         private final String path;
-        private final Counter[] responses;
         private final AtomicBoolean responded = new AtomicBoolean();
 
-        Exchange(ChannelHandlerContext ctx, FullHttpRequest request, String path, Counter[] responses) {
+        Exchange(ChannelHandlerContext ctx, FullHttpRequest request, String path) {
             this.ctx = ctx;
             this.request = request;
             this.path = path;
-            this.responses = responses;
         }
 
         @Override public FullHttpRequest request() { return request; }
@@ -122,8 +116,6 @@ final class HttpDispatchHandler extends SimpleChannelInboundHandler<FullHttpRequ
                 return false;
             }
             int code = response.status().code();
-            int statusClass = code / 100 - 2;
-            if (statusClass >= 0 && statusClass < responses.length) responses[statusClass].increment();
             if (response.headers().contains(HttpHeaderNames.TRANSFER_ENCODING))
                 response.headers().remove(HttpHeaderNames.CONTENT_LENGTH);
             else if (code != 204 && code != 304 && !HttpUtil.isContentLengthSet(response))

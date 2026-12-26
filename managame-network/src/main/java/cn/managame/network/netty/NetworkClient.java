@@ -8,11 +8,9 @@ import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
-import io.netty.util.concurrent.EventExecutor;
 import java.lang.System.Logger.Level;
 import java.net.SocketAddress;
 import java.time.Duration;
-import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ThreadLocalRandom;
@@ -39,7 +37,7 @@ public final class NetworkClient implements AutoCloseable {
     public static final Duration DEFAULT_MAX_RETRY = Duration.ofSeconds(10);
     private final Bootstrap bootstrap;
     private final SocketAddress remote;
-    private final List<EventLoopGroup> ownedGroups;
+    private final EventLoopGroup ownedGroup;
     private final EventLoop loop;
     private final long minRetryNanos, maxRetryNanos;
     private long retryNanos;
@@ -47,13 +45,13 @@ public final class NetworkClient implements AutoCloseable {
     private ScheduledFuture<?> retry;
     private volatile boolean closed;
 
-    private NetworkClient(Bootstrap bootstrap, SocketAddress remote, List<EventLoopGroup> ownedGroups,
+    private NetworkClient(Bootstrap bootstrap, SocketAddress remote, EventLoopGroup ownedGroup,
                           Duration minRetry, Duration maxRetry) {
         // Choose once. Taking a second turn for registration would skip every other worker.
         loop = bootstrap.config().group().next();
         this.bootstrap = bootstrap.clone(loop);
         this.remote = remote;
-        this.ownedGroups = ownedGroups;
+        this.ownedGroup = ownedGroup;
         minRetryNanos = minRetry.toNanos();
         maxRetryNanos = maxRetry.toNanos();
         retryNanos = minRetryNanos;
@@ -80,10 +78,10 @@ public final class NetworkClient implements AutoCloseable {
         BootstrapConfig config = bootstrap.config();
         if (config.handler() == null) throw new IllegalArgumentException("The bootstrap needs a handler");
         Bootstrap completed = bootstrap.clone();
-        List<EventLoopGroup> owned = List.of();
+        EventLoopGroup owned = null;
         if (config.group() == null) {
-            owned = List.of(NetworkTransports.newEventLoopGroup(1, "network-client"));
-            completed.group(owned.getFirst());
+            owned = NetworkTransports.newEventLoopGroup(1, "network-client");
+            completed.group(owned);
         }
         if (config.channelFactory() == null)
             completed.channelFactory(NetworkTransports.socketChannelFactory(completed.config().group()));
@@ -138,9 +136,7 @@ public final class NetworkClient implements AutoCloseable {
 
     /** Stops queued attempts and closes even a connecting channel. Never call on the client's own EventLoop. */
     @Override public void close() {
-        for (EventLoopGroup group : ownedGroups)
-            for (EventExecutor executor : group)
-                if (executor.inEventLoop()) throw new IllegalStateException("Cannot close a client on its own EventLoop");
+        if (ownedGroup != null && loop.inEventLoop()) throw new IllegalStateException("Cannot close a client on its own EventLoop");
         ChannelFuture current;
         synchronized (this) {
             closed = true;
@@ -153,7 +149,7 @@ public final class NetworkClient implements AutoCloseable {
                 current.channel().close().awaitUninterruptibly();
             }
         } finally {
-            for (EventLoopGroup group : ownedGroups) group.shutdownGracefully(0, 5, TimeUnit.SECONDS).awaitUninterruptibly();
+            if (ownedGroup != null) ownedGroup.shutdownGracefully(0, 5, TimeUnit.SECONDS).awaitUninterruptibly();
         }
     }
 

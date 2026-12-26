@@ -144,6 +144,7 @@ public final class RpcNode implements AutoCloseable {
             accepting.childOption(ChannelOption.WRITE_BUFFER_WATER_MARK, DEFAULT_WRITE_BUFFER_WATER_MARK);
         if (!accepting.config().childOptions().containsKey(ChannelOption.MESSAGE_SIZE_ESTIMATOR))
             accepting.childOption(ChannelOption.MESSAGE_SIZE_ESTIMATOR, RpcCodec.SIZES);
+        if (accepting.config().group() != accepting.config().childGroup()) loops.add(accepting.config().group());
         loops.add(accepting.config().childGroup());
         if (accepting.config().childGroup() != client.config().group()) meters.eventLoops(accepting.config().childGroup(), "rpc-accept");
         try {
@@ -205,10 +206,11 @@ public final class RpcNode implements AutoCloseable {
         if (connections < 1 || connections > 65535) throw new IllegalArgumentException("connections must be 1 to 65535");
         synchronized (lifecycle) {
             if (closed) throw new IllegalStateException("The node is closed");
-            RpcPeer[] created = new RpcPeer[1]; // a peer reports as it is made, so none is made for an id already known
-            RpcPeer peer = peers.computeIfAbsent(nodeId, id -> created[0] = new RpcPeer(this, id, true, connections));
-            if (created[0] == null)
-                throw new IllegalStateException("Node " + nodeId + " is a peer already, " + (peer.isOutbound() ? "dialed by this node" : "dialing in"));
+            RpcPeer existing = peers.get(nodeId);
+            if (existing != null)
+                throw new IllegalStateException("Node " + nodeId + " is a peer already, " + (existing.isOutbound() ? "dialed by this node" : "dialing in"));
+            RpcPeer peer = new RpcPeer(this, nodeId, true, connections);
+            peers.put(nodeId, peer);
             Bootstrap bootstrap = dialing.clone().attr(RpcConnectionHandler.DIALED, peer);
             List<NetworkClient> clients = new ArrayList<>(connections);
             for (int slot = 0; slot < connections; slot++)
@@ -306,8 +308,15 @@ public final class RpcNode implements AutoCloseable {
     /** Closed: it takes no new peers, and calls fail. */
     boolean isClosed() { return closed; }
 
-    /** The peer node {@code nodeId} joins when it dials in: the one known under its id, or a new one. */
-    RpcPeer inboundPeer(int nodeId) { return peers.computeIfAbsent(nodeId, created -> new RpcPeer(this, created, false, 0)); }
+    /** Publish new peers before close visits them, even when authentication overlapped shutdown. */
+    RpcPeer inboundPeer(int nodeId) {
+        RpcPeer known = peers.get(nodeId);
+        if (known != null) return known;
+        synchronized (lifecycle) {
+            if (closed) return null;
+            return peers.computeIfAbsent(nodeId, id -> new RpcPeer(this, id, false, 0));
+        }
+    }
 
     /**
      * Runs {@code task} soon on the dialing EventLoop {@code key} picks, or, once those have stopped, on a thread of
@@ -427,8 +436,8 @@ public final class RpcNode implements AutoCloseable {
         }
 
         /**
-         * How long a call waits for its answer unless the call says otherwise; 5 seconds by default. Timeouts fire
-         * on the node's time wheel, up to its 10 millisecond tick late.
+         * How long a call waits for its answer unless the call says otherwise, 5 seconds by default. A late
+         * answer also times out the call if the node's 10 millisecond time wheel has not reached it yet.
          */
         public Builder timeout(Duration timeout) {
             if (timeout.toMillis() < 1) throw new IllegalArgumentException("timeout must be at least one millisecond");
@@ -470,8 +479,8 @@ public final class RpcNode implements AutoCloseable {
 
         /**
          * Where the node reports, by peer and for the node, what goes through it, what fails and what it holds, and
-         * how long calls take; {@link Metrics#noop()} by default, which reads no clock and costs a message an empty
-         * method per event.
+         * how long calls take. Metrics reuse the deadline check's clock reading. The default
+         * {@link Metrics#noop()} costs a message an empty method per event.
          */
         public Builder metrics(Metrics metrics) {
             this.metrics = Objects.requireNonNull(metrics, "metrics");

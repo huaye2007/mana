@@ -52,14 +52,14 @@ final class PendingCalls {
     Call remove(int id) {
         int slot = slot(id);
         Call call = slots.get(slot);
-        if (call == null || call.id != id || !slots.compareAndSet(slot, call, null)) return null;
-        size.decrementAndGet();
-        return call;
+        return call != null && call.id == id && removeAt(slot, call) ? call : null;
     }
 
     /** Takes out {@code call}; false when it ended already. */
-    boolean remove(Call call) {
-        if (!slots.compareAndSet(slot(call.id), call, null)) return false;
+    boolean remove(Call call) { return removeAt(slot(call.id), call); }
+
+    private boolean removeAt(int slot, Call call) {
+        if (!slots.compareAndSet(slot, call, null)) return false;
         size.decrementAndGet();
         return true;
     }
@@ -71,10 +71,7 @@ final class PendingCalls {
         List<Call> batch = new ArrayList<>(count);
         for (int slot = 0; slot < slots.length() && size.get() > 0; slot++) {
             Call call = slots.get(slot);
-            if (call != null && slots.compareAndSet(slot, call, null)) {
-                size.decrementAndGet();
-                batch.add(call);
-            }
+            if (call != null && removeAt(slot, call)) batch.add(call);
         }
         return batch;
     }
