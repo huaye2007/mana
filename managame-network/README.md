@@ -104,8 +104,9 @@ Built-in reusable chains (`NetworkHandlers`):
   `read-timeout`. With WebSocket, use `addFront` to count raw traffic including Ping frames, or `addLast`
   to require application messages. The protocol handler answers Ping before it reaches `addLast`.
 
-Handler names are unique within one `ConnectionInitializer`, and the built-in names in `PipelineNames` are
-reserved.
+Handler names must be unique across `addFront` and `addLast` in each connection or HTTP initializer.
+The built-in names for that pipeline are reserved. When a builder rejects a handler or a whole
+`HandlerChain`, it adds nothing and reserves no names. You can correct the error and retry on the same builder.
 
 ## WebSocket
 

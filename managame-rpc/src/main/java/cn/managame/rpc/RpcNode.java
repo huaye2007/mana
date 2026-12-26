@@ -6,6 +6,7 @@ import cn.managame.Metadata;
 import cn.managame.metrics.Metrics;
 import cn.managame.network.internal.GuardedMetrics;
 import cn.managame.network.connection.WriteStatus;
+import cn.managame.network.netty.ClientBatch;
 import cn.managame.network.netty.ConnectionInitializer;
 import cn.managame.network.netty.NetworkClient;
 import cn.managame.network.netty.NetworkServer;
@@ -195,6 +196,7 @@ public final class RpcNode implements AutoCloseable {
      * returns its peer at once; calls to it fail with RPC_UNAVAILABLE until a connection completes its handshake.
      * Each connection is dialed again whenever it fails or closes, with the builder's redial delays. The node
      * answering must be {@code nodeId}, or the connection is closed and dialed again.
+     * If any initial dial cannot be scheduled, all are cancelled and the id remains available.
      *
      * @throws IllegalArgumentException for this node's own id, or connections outside 1 to 65535
      * @throws IllegalStateException    when the id is a peer already, dialed by this node or dialing in (two nodes
@@ -209,13 +211,17 @@ public final class RpcNode implements AutoCloseable {
             RpcPeer existing = peers.get(nodeId);
             if (existing != null)
                 throw new IllegalStateException("Node " + nodeId + " is a peer already, " + (existing.isOutbound() ? "dialed by this node" : "dialing in"));
+            boolean hasSequence = requestIds.containsKey(nodeId);
             RpcPeer peer = new RpcPeer(this, nodeId, true, connections);
+            try {
+                Bootstrap bootstrap = dialing.clone().attr(RpcConnectionHandler.DIALED, peer);
+                peer.dial(ClientBatch.connect(bootstrap, address, redialMin, redialMax, RpcConnectionHandler.SLOT, connections));
+            } catch (RuntimeException | Error failure) {
+                peer.meters().close();
+                if (!hasSequence) requestIds.remove(nodeId);
+                throw failure;
+            }
             peers.put(nodeId, peer);
-            Bootstrap bootstrap = dialing.clone().attr(RpcConnectionHandler.DIALED, peer);
-            List<NetworkClient> clients = new ArrayList<>(connections);
-            for (int slot = 0; slot < connections; slot++)
-                clients.add(NetworkClient.connect(bootstrap.clone().attr(RpcConnectionHandler.SLOT, slot), address, redialMin, redialMax));
-            peer.dial(clients);
             LOG.log(Level.INFO, () -> "Dialing node " + nodeId + " at " + address + " over " + connections + (connections == 1 ? " connection" : " connections"));
             return peer;
         }
@@ -231,7 +237,7 @@ public final class RpcNode implements AutoCloseable {
     public boolean removePeer(int nodeId) {
         checkNotOnEventLoop();
         RpcPeer peer;
-        synchronized (lifecycle) { peer = peers.get(nodeId); } // after a createPeer in progress has its dialers
+        synchronized (lifecycle) { peer = peers.get(nodeId); }
         if (peer == null || !peer.remove()) return false;
         peers.remove(nodeId, peer);
         LOG.log(Level.INFO, () -> "Removed node " + nodeId);
@@ -307,6 +313,12 @@ public final class RpcNode implements AutoCloseable {
 
     /** Closed: it takes no new peers, and calls fail. */
     boolean isClosed() { return closed; }
+
+    /** An early connection must not introduce a peer whose remaining dials failed to start. */
+    boolean isDialing(RpcPeer peer) {
+        if (peers.get(peer.nodeId()) == peer) return !closed;
+        synchronized (lifecycle) { return !closed && peers.get(peer.nodeId()) == peer; }
+    }
 
     /** Publish new peers before close visits them, even when authentication overlapped shutdown. */
     RpcPeer inboundPeer(int nodeId) {

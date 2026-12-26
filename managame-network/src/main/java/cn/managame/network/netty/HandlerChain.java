@@ -47,12 +47,17 @@ public final class HandlerChain {
 
     private record Entry(String name, Supplier<? extends ChannelHandler> factory) {}
 
-    /** Names must be unique within the chain. */
+    /** Names must be unique within the chain. A rejected addition leaves the builder unchanged. */
     public static final class Builder {
         private final List<Entry> entries = new ArrayList<>();
-        private final Set<String> names = new HashSet<>();
+        private final Set<String> reserved, names;
 
-        private Builder() {}
+        private Builder() { this(Set.of(), new HashSet<>()); }
+
+        Builder(Set<String> reserved, Set<String> names) {
+            this.reserved = reserved;
+            this.names = names;
+        }
 
         /** Adds a handler shared by every pipeline; it must be annotated {@code @Sharable}. */
         public Builder addLast(String name, ChannelHandler sharable) {
@@ -71,17 +76,26 @@ public final class HandlerChain {
         }
 
         public Builder addLast(HandlerChain chain) {
-            for (Entry entry : chain.entries) add(entry.name, entry.factory);
+            // The incoming chain already has distinct names. Check all conflicts before adding any.
+            for (Entry entry : chain.entries) checkName(entry.name);
+            for (Entry entry : chain.entries) names.add(entry.name);
+            entries.addAll(chain.entries);
             return this;
         }
 
         public HandlerChain build() { return entries.isEmpty() ? EMPTY : new HandlerChain(List.copyOf(entries)); }
 
         private Builder add(String name, Supplier<? extends ChannelHandler> factory) {
-            if (name == null || name.isBlank()) throw new IllegalArgumentException("Handler name must not be blank");
-            if (!names.add(name)) throw new IllegalArgumentException("Duplicate handler name: " + name);
+            checkName(name);
+            names.add(name);
             entries.add(new Entry(name, factory));
             return this;
+        }
+
+        private void checkName(String name) {
+            if (name == null || name.isBlank()) throw new IllegalArgumentException("Handler name must not be blank");
+            if (reserved.contains(name)) throw new IllegalArgumentException("Reserved handler name: " + name);
+            if (names.contains(name)) throw new IllegalArgumentException("Duplicate handler name: " + name);
         }
     }
 }

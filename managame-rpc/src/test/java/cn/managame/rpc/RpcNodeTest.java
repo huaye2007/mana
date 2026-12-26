@@ -34,6 +34,7 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
+import io.netty.channel.IoEventLoop;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.WriteBufferWaterMark;
 import io.netty.channel.nio.NioIoHandler;
@@ -61,6 +62,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -692,6 +694,78 @@ class RpcNodeTest {
             assertEquals(request.requestId(), response.getInt());
         } finally {
             release.countDown();
+        }
+    }
+
+    @Test void rejectedSecondDialLeavesNoPeerOrRetriesAndTheIdCanBeReused() throws Exception {
+        EventLoopGroup workers = new MultiThreadIoEventLoopGroup(2, NioIoHandler.newFactory());
+        closeables.add(() -> workers.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly());
+        Backend metrics = new Backend();
+        AtomicInteger dials = new AtomicInteger();
+        Bootstrap bootstrap = new Bootstrap().group(workers).channelFactory(() -> {
+            dials.incrementAndGet();
+            return new NioSocketChannel();
+        });
+        world = start(node(1, "world").listen(LOOPBACK));
+        game = start(node(2, "game").bootstrap(bootstrap).metrics(metrics));
+        Set<String> initial = Set.copyOf(metrics.gauges.keySet());
+        var first = workers.next();
+        workers.next().shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
+
+        // Keep the first dial queued on the caller's EventLoop until the second one is rejected.
+        first.submit(() -> assertThrows(RejectedExecutionException.class, () -> game.createPeer(1, at(world), 2))).sync();
+        assertNull(game.peer(1));
+        assertEquals(initial, metrics.gauges.keySet());
+        first.submit(() -> {}).sync();
+        assertEquals(0, dials.get());
+        RpcPeer peer = game.createPeer(1, at(world));
+        await(peer::isConnected);
+        assertEquals(1, dials.get());
+        peer.call(RpcRequest.of(HOLD, text("first")), recorder());
+        Held old = next(held);
+        assertTrue(game.removePeer(1));
+        assertEquals(initial, metrics.gauges.keySet());
+
+        // The next attempt hits the stopped worker. The following one must keep the previous sequence.
+        assertThrows(RejectedExecutionException.class, () -> game.createPeer(1, at(world)));
+        RpcPeer replacement = game.createPeer(1, at(world));
+        await(replacement::isConnected);
+        replacement.call(RpcRequest.of(HOLD, text("second")), recorder());
+        assertNotEquals(old.requestId(), next(held).requestId());
+        assertTrue(game.removePeer(1));
+        assertEquals(initial, metrics.gauges.keySet());
+    }
+
+    @Test void failedStartupClosesAnEarlyConnectionBeforeItSendsAHandshake() throws Exception {
+        AtomicReference<NioSocketChannel> first = new AtomicReference<>();
+        EventLoopGroup workers = new MultiThreadIoEventLoopGroup(2, NioIoHandler.newFactory()) {
+            private int selections;
+
+            @Override public IoEventLoop next() {
+                if (++selections == 2) {
+                    await(() -> first.get() != null && first.get().isActive());
+                    throw new RejectedExecutionException("second worker unavailable");
+                }
+                return super.next();
+            }
+        };
+        closeables.add(() -> workers.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly());
+        Bootstrap bootstrap = new Bootstrap().group(workers).channelFactory(() -> {
+            NioSocketChannel channel = new NioSocketChannel();
+            first.set(channel);
+            return channel;
+        });
+        game = start(node(2, "game").bootstrap(bootstrap));
+        try (ServerSocket listener = new ServerSocket(0, 1, LOOPBACK.getAddress())) {
+            listener.setSoTimeout(5000);
+            InetSocketAddress address = new InetSocketAddress(LOOPBACK.getAddress(), listener.getLocalPort());
+            assertThrows(RejectedExecutionException.class, () -> game.createPeer(1, address, 2));
+            try (Socket socket = listener.accept()) {
+                socket.setSoTimeout(5000);
+                assertEquals(-1, socket.getInputStream().read(), "the abandoned peer never introduced itself");
+            }
+            assertNull(game.peer(1));
+            assertTrue(events.isEmpty());
         }
     }
 

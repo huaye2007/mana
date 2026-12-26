@@ -48,8 +48,12 @@ public final class NetworkClient implements AutoCloseable {
     private NetworkClient(Bootstrap bootstrap, SocketAddress remote, EventLoopGroup ownedGroup,
                           Duration minRetry, Duration maxRetry) {
         // Choose once. Taking a second turn for registration would skip every other worker.
-        loop = bootstrap.config().group().next();
+        EventLoopGroup group = ownedGroup != null ? ownedGroup : bootstrap.config().group();
+        loop = group.next();
         this.bootstrap = bootstrap.clone(loop);
+        BootstrapConfig config = this.bootstrap.config();
+        if (config.channelFactory() == null) this.bootstrap.channelFactory(NetworkTransports.socketChannelFactory(group));
+        if (!config.options().containsKey(ChannelOption.TCP_NODELAY)) this.bootstrap.option(ChannelOption.TCP_NODELAY, true);
         this.remote = remote;
         this.ownedGroup = ownedGroup;
         minRetryNanos = minRetry.toNanos();
@@ -77,18 +81,15 @@ public final class NetworkClient implements AutoCloseable {
             throw new IllegalArgumentException("Retry delays must be at least one millisecond, the maximum no less than the minimum");
         BootstrapConfig config = bootstrap.config();
         if (config.handler() == null) throw new IllegalArgumentException("The bootstrap needs a handler");
-        Bootstrap completed = bootstrap.clone();
-        EventLoopGroup owned = null;
-        if (config.group() == null) {
-            owned = NetworkTransports.newEventLoopGroup(1, "network-client");
-            completed.group(owned);
+        EventLoopGroup owned = config.group() == null ? NetworkTransports.newEventLoopGroup(1, "network-client") : null;
+        try {
+            NetworkClient client = new NetworkClient(bootstrap, remote, owned, minRetry, maxRetry);
+            client.loop.execute(client::connectNow);
+            return client;
+        } catch (RuntimeException | Error failure) {
+            if (owned != null) owned.shutdownGracefully(0, 5, TimeUnit.SECONDS);
+            throw failure;
         }
-        if (config.channelFactory() == null)
-            completed.channelFactory(NetworkTransports.socketChannelFactory(completed.config().group()));
-        if (!config.options().containsKey(ChannelOption.TCP_NODELAY)) completed.option(ChannelOption.TCP_NODELAY, true);
-        NetworkClient client = new NetworkClient(completed, remote, owned, minRetry, maxRetry);
-        client.loop.execute(client::connectNow);
-        return client;
     }
 
     private synchronized void connectNow() {
@@ -134,20 +135,25 @@ public final class NetworkClient implements AutoCloseable {
 
     public SocketAddress remoteAddress() { return remote; }
 
-    /** Stops queued attempts and closes even a connecting channel. Never call on the client's own EventLoop. */
-    @Override public void close() {
-        if (ownedGroup != null && loop.inEventLoop()) throw new IllegalStateException("Cannot close a client on its own EventLoop");
+    /** Also used to roll back a group of dials without waiting on another EventLoop. */
+    ChannelFuture stop() {
         ChannelFuture current;
         synchronized (this) {
             closed = true;
             if (retry != null) retry.cancel(false);
             current = attempt;
         }
+        if (current == null) return null;
+        if (!current.isDone()) current.cancel(false);
+        return current.channel().close();
+    }
+
+    /** Stops queued attempts and closes even a connecting channel. Never call on the client's own EventLoop. */
+    @Override public void close() {
+        if (ownedGroup != null && loop.inEventLoop()) throw new IllegalStateException("Cannot close a client on its own EventLoop");
         try {
-            if (current != null) {
-                if (!current.isDone()) current.cancel(false);
-                current.channel().close().awaitUninterruptibly();
-            }
+            ChannelFuture closing = stop();
+            if (closing != null) closing.awaitUninterruptibly();
         } finally {
             if (ownedGroup != null) ownedGroup.shutdownGracefully(0, 5, TimeUnit.SECONDS).awaitUninterruptibly();
         }

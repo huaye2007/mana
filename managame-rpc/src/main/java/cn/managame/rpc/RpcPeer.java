@@ -296,7 +296,7 @@ public final class RpcPeer {
     /** The connections the dialing side opens: fixed for a peer this node dials. */
     int slotCount() { return instance.slots().length; }
 
-    void dial(List<NetworkClient> clients) { this.clients = List.copyOf(clients); }
+    void dial(List<NetworkClient> clients) { this.clients = clients; }
 
     /**
      * Adds a connection that completed its handshake with an instance of the peer, in {@code slot}, unless refused:

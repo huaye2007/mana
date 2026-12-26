@@ -36,7 +36,10 @@ final class RpcConnectionHandler implements ConnectionHandler {
 
     /** The dialing side speaks first, naming its slot and its connections. */
     @Override public void onActive(Connection connection) {
-        if (connection.get(DIALED) instanceof RpcPeer dialed) sendHandshake(connection, connection.get(SLOT), dialed.slotCount());
+        if (connection.get(DIALED) instanceof RpcPeer dialed) {
+            if (node.isDialing(dialed)) sendHandshake(connection, connection.get(SLOT), dialed.slotCount());
+            else connection.close();
+        }
     }
 
     @Override public void onRead(Connection connection, Object frame) {

@@ -5,6 +5,7 @@ import cn.managame.metrics.Metrics;
 import cn.managame.network.internal.GuardedMetrics;
 import cn.managame.network.netty.HandlerChain;
 import cn.managame.network.netty.ListenerMetrics;
+import cn.managame.network.netty.PipelineHandlers;
 import cn.managame.network.netty.PipelineNames;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
@@ -24,7 +25,6 @@ import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.flow.FlowControlHandler;
 import io.netty.handler.ssl.SslContext;
-import java.util.HashSet;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.Supplier;
@@ -61,8 +61,8 @@ public final class HttpInitializer extends ChannelInitializer<Channel> {
     private HttpInitializer(Builder b) {
         ssl = b.ssl;
         maxContentLength = b.maxContentLength;
-        front = b.front.build();
-        application = b.application.build();
+        front = b.handlers.front.build();
+        application = b.handlers.application.build();
         Metrics backend = GuardedMetrics.of(b.metrics, System.getLogger("cn.managame.network.http"));
         metrics = ListenerMetrics.of(backend, b.metricsName);
         for (int i = 0; i < responses.length; i++)
@@ -117,8 +117,7 @@ public final class HttpInitializer extends ChannelInitializer<Channel> {
         private HttpHandler handler;
         private String contextPath = "";
         private int maxContentLength = DEFAULT_MAX_CONTENT_LENGTH;
-        private final HandlerChain.Builder front = HandlerChain.builder(), application = HandlerChain.builder();
-        private final Set<String> names = new HashSet<>();
+        private final PipelineHandlers handlers = new PipelineHandlers(RESERVED);
         private Metrics metrics = Metrics.noop();
         private String metricsName = "none";
 
@@ -148,13 +147,13 @@ public final class HttpInitializer extends ChannelInitializer<Channel> {
             return this;
         }
 
-        public Builder addFront(String name, ChannelHandler sharable) { front.addLast(name(name), sharable); return this; }
-        public Builder addFront(String name, Supplier<? extends ChannelHandler> factory) { front.addLast(name(name), factory); return this; }
-        public Builder addFront(HandlerChain chain) { chain.names().forEach(this::name); front.addLast(chain); return this; }
+        public Builder addFront(String name, ChannelHandler sharable) { handlers.front.addLast(name, sharable); return this; }
+        public Builder addFront(String name, Supplier<? extends ChannelHandler> factory) { handlers.front.addLast(name, factory); return this; }
+        public Builder addFront(HandlerChain chain) { handlers.front.addLast(chain); return this; }
 
-        public Builder addLast(String name, ChannelHandler sharable) { application.addLast(name(name), sharable); return this; }
-        public Builder addLast(String name, Supplier<? extends ChannelHandler> factory) { application.addLast(name(name), factory); return this; }
-        public Builder addLast(HandlerChain chain) { chain.names().forEach(this::name); application.addLast(chain); return this; }
+        public Builder addLast(String name, ChannelHandler sharable) { handlers.application.addLast(name, sharable); return this; }
+        public Builder addLast(String name, Supplier<? extends ChannelHandler> factory) { handlers.application.addLast(name, factory); return this; }
+        public Builder addLast(HandlerChain chain) { handlers.application.addLast(chain); return this; }
 
         /**
          * Where this listener reports, its meters tagged {@code listener} with {@code name}, as
@@ -171,13 +170,6 @@ public final class HttpInitializer extends ChannelInitializer<Channel> {
         public HttpInitializer build() {
             if (handler == null) throw new IllegalStateException("handler is required");
             return new HttpInitializer(this);
-        }
-
-        private String name(String name) {
-            if (name == null || name.isBlank()) throw new IllegalArgumentException("Handler name must not be blank");
-            if (RESERVED.contains(name)) throw new IllegalArgumentException("Reserved handler name: " + name);
-            if (!names.add(name)) throw new IllegalArgumentException("Duplicate handler name: " + name);
-            return name;
         }
     }
 }
