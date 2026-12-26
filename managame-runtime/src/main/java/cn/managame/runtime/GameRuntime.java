@@ -73,6 +73,16 @@ public final class GameRuntime implements AutoCloseable {
     /** IllegalArgumentException for an unregistered domain; entries call it as they register a method, so it fails at startup. */
     public void checkDomain(int domain) { requireDomain(domain); }
 
+    /** Validates a task destination before scheduling it. An unknown domain or a zero key throws IllegalArgumentException. */
+    public void checkRoute(int domain, long routeKey) {
+        requireDomain(domain);
+        checkKey(routeKey);
+    }
+
+    private static void checkKey(long routeKey) {
+        if (routeKey == 0) throw new IllegalArgumentException("A task requires a nonzero routeKey");
+    }
+
     /** Whether handlers without an explicit key use the source's business id. An unknown domain is rejected. */
     public boolean routesByBusinessId(int domain) { return requireDomain(domain).byBusinessId; }
 
@@ -91,7 +101,7 @@ public final class GameRuntime implements AutoCloseable {
      * refuses a task given while it shuts down) or ROUTE_EXECUTOR_OVERLOADED when the domain's executor is full; the
      * task then never runs, its {@link GameTask#refused} does, and a RequestContext is first failed with that code, so a
      * request is answered whether its task was accepted or not. A request whose task throws is failed with
-     * RUNTIME_EXECUTION_ERROR. An unregistered domain throws IllegalArgumentException.
+     * RUNTIME_EXECUTION_ERROR. An unregistered domain or a zero route key throws IllegalArgumentException.
      * <p>
      * Refusing is for what comes in from outside. Called from a game task, this takes the work past every limit on load
      * and during shutdown, so that what was accepted finishes what it began, such as the second step of a trade. Any
@@ -147,12 +157,12 @@ public final class GameRuntime implements AutoCloseable {
      * Use {@link #call(Context, Callable, Consumer)} to supply a context with business identity or metadata.
      *
      * @throws IllegalStateException outside a game task
-     * @throws IllegalArgumentException for an unregistered domain
+     * @throws IllegalArgumentException for an unregistered domain or a zero key
      */
     public <R> RouteCall<R> call(int domain, long routeKey, LongFunction<R> task) {
         Objects.requireNonNull(task, "task");
         Context back = Context.current();
-        checkDomain(domain);
+        checkRoute(domain, routeKey);
         return new RouteCall<>(back, GameContext.of(domain, routeKey), task);
     }
 
@@ -203,6 +213,7 @@ public final class GameRuntime implements AutoCloseable {
      * exception is suppressed on the original cause. Each step counts in the domain where it runs.
      *
      * @throws IllegalStateException outside a game task
+     * @throws IllegalArgumentException for an unregistered target domain or a zero key
      */
     public <R> void call(Context target, Callable<R> task, Consumer<? super R> onResult) {
         Objects.requireNonNull(task, "task");
@@ -270,12 +281,14 @@ public final class GameRuntime implements AutoCloseable {
     private <C extends Context> void submit(C context, GameTask<? super C> task, boolean pastLimits) {
         Objects.requireNonNull(context, "context");
         RouteDomain domain = requireDomain(context.domain());
+        long key = context.routeKey();
+        checkKey(key);
         RouteExecutor executor = domain.executor;
         try {
             if (shutdown && !CURRENT.isBound()) throw new GameRuntimeException(RUNTIME_CLOSED, "the runtime is shut down");
             Runnable work = domain.bind(context, task);
-            if (pastLimits || CURRENT.isBound()) executor.handOn(context.routeKey(), work);
-            else executor.execute(context.routeKey(), work);
+            if (pastLimits || CURRENT.isBound()) executor.handOn(key, work);
+            else executor.execute(key, work);
             if (shutdown) movedDuringShutdown = true;
         } catch (GameRuntimeException refused) {
             throw refuse(domain, context, refused);

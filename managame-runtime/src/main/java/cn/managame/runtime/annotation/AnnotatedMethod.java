@@ -196,6 +196,17 @@ public final class AnnotatedMethod {
 
     public Object target() { return target; }
 
+    /** Rejects parameter types that can never be the exact runtime class of a message or event. */
+    public void requireExactMessageType() {
+        if (messageType.isPrimitive() || !messageType.isArray() && Modifier.isAbstract(messageType.getModifiers()))
+            throw invalid(method, "cannot match " + messageType.getTypeName() + " by exact class; use a concrete message type or array");
+    }
+
+    /** An entry without a business identity needs a message member or a fixed key. */
+    public void requireExplicitRouteKey() {
+        if (routeKey == null) throw invalid(method, "has no source business id; specify a routeKey on the handler or @Domain");
+    }
+
     /**
      * Checks at registration that the method can take the context a registry supplies, so a method declaring a
      * context of another source fails at startup rather than per call.

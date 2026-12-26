@@ -102,7 +102,7 @@ class GameTimeTimerTest {
 
     @Test void replacingTheClockAcrossSeveralDaysAttemptsBothKindsOfCronOnce() throws Exception {
         class Jobs {
-            @Cron(value = "0 0 5 * * *", domain = WORLD) void reset() { fired.add("annotation"); }
+            @Cron(value = "0 0 5 * * *", domain = WORLD, routeKey = 7) void reset() { fired.add("annotation"); }
         }
         timer.register(List.of(new Jobs()));
         timer.cron(world, "0 0 5 * * *", context -> fired.add("cron"));

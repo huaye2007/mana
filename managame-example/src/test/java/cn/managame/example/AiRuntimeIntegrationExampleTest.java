@@ -2,6 +2,7 @@ package cn.managame.example;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import cn.managame.FrameworkErrorCodes;
@@ -110,12 +111,37 @@ class AiRuntimeIntegrationExampleTest {
         }
     }
 
-    @Domain(DomainConstant.PLAYER)
+    @Domain(value = DomainConstant.PLAYER, routeKey = DomainConstant.GM_KEY)
     static class DelayedTool {
         final CompletableFuture<McpToolContext> pending = new CompletableFuture<>();
 
         @McpTool(description = "异步返回")
         public void delayed(McpToolContext context) { pending.complete(context); }
+    }
+
+    @Test void toolsRequireAFixedKeyOrANonzeroArgument() throws Exception {
+        @Domain(DomainConstant.PLAYER) class Missing {
+            @McpTool(description = "没有路由键") public int missing() { return 1; }
+        }
+        @Domain(value = DomainConstant.PLAYER, routeKey = DomainConstant.GM_KEY) class Queries {
+            @McpTool(description = "固定路由") public long total() { return Context.current().routeKey(); }
+            @McpTool(description = "按角色路由", routeKey = "roleId")
+            public long role(@McpParam("角色 ID") long roleId) { return Context.current().routeKey(); }
+        }
+        try (GameRuntime runtime = GameRuntime.builder().domain(DomainConstant.PLAYER, RouteExecutors.striped(1)).build();
+             McpTools tools = McpTools.builder().executor(AiConfig.runtimeToolExecutor(runtime)).register(List.of(new Queries())).build()) {
+            assertThrows(IllegalArgumentException.class, () -> McpTools.builder().executor(AiConfig.runtimeToolExecutor(runtime))
+                    .register(List.of(new Missing())).build());
+            var total = new CompletableFuture<McpToolResult>();
+            var role = new CompletableFuture<McpToolResult>();
+            var zero = new CompletableFuture<McpToolResult>();
+            tools.call("total", "{}", total::complete);
+            tools.call("role", "{\"roleId\":42}", role::complete);
+            tools.call("role", "{\"roleId\":0}", zero::complete);
+            assertEquals(DomainConstant.GM_KEY, total.get(5, TimeUnit.SECONDS).data());
+            assertEquals(42L, role.get(5, TimeUnit.SECONDS).data());
+            assertEquals(FrameworkErrorCodes.AI_TOOL_INVALID_ARGS, zero.get(5, TimeUnit.SECONDS).code());
+        }
     }
 
     @Test void aRefusedCompletionDeliversTheOriginalResultExactlyOnce() throws Exception {

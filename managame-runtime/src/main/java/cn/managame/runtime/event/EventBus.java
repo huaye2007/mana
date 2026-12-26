@@ -79,14 +79,13 @@ public final class EventBus {
 
         /**
          * Registers every {@link EventMethod} of each object. Subscribers to one event class are submitted in
-         * registration order. A subscriber taking a primitive event, one declaring an incompatible context, one in an
-         * unregistered domain, or one routing by a member its event lacks, throws IllegalArgumentException.
+         * registration order. An event must have a concrete class or array type. An invalid event type, incompatible
+         * context, unregistered domain or missing route key member throws IllegalArgumentException.
          */
         public Builder register(Collection<?> targets) {
             for (Object target : targets) {
                 for (AnnotatedMethod subscriber : AnnotatedMethod.scan(runtime, target, EventMethod.class, EventMethod::routeKey)) {
-                    if (subscriber.messageType().isPrimitive())
-                        throw new IllegalArgumentException(subscriber + " must take a reference type as its event");
+                    subscriber.requireExactMessageType();
                     subscriber.requireContext(GameContext.class);
                     subscribers.computeIfAbsent(subscriber.messageType(), type -> new ArrayList<>()).add(subscriber);
                 }

@@ -45,7 +45,7 @@ public class RouteLoadBenchmark {
     private final GameContext[] players = new GameContext[BATCH];
     private GameRuntime runtime;
     private GameTimer timer;
-    private final AtomicLong next = new AtomicLong();
+    private final AtomicLong next = new AtomicLong(1);
 
     @Setup public void start() {
         int threads = Runtime.getRuntime().availableProcessors();

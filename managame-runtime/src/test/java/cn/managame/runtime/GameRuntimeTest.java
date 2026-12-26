@@ -281,7 +281,7 @@ class GameRuntimeTest {
         }
         runtime[0] = GameRuntime.builder().domain(PLAYER, executor.get()).domain(WORLD, executor.get())
                 .errorHandler((context, cause) -> errors.add(cause)).build();
-        runtime[0].execute(GameContext.of(PLAYER, 0), context -> {
+        runtime[0].execute(GameContext.of(PLAYER, hops + 1), context -> {
             started.countDown();
             release.await();
             new Hop(hops).run(context);
@@ -302,6 +302,18 @@ class GameRuntimeTest {
     private record Holding(List<String> trace, String name) implements GameTask<Context> {
         @Override public void run(Context context) { trace.add(name + " ran"); }
         @Override public void refused(Context context) { trace.add(name + " refused"); }
+    }
+
+    @ParameterizedTest(name = "{0}") @MethodSource("executors")
+    void aZeroKeyIsOnlyValidOnAnUnroutedSource(String name, Supplier<RouteExecutor> executor) {
+        GameContext source = GameContext.of(PLAYER, 0, PLAYER_ID, 1001);
+        List<String> trace = new CopyOnWriteArrayList<>();
+        try (GameRuntime runtime = GameRuntime.builder().domain(PLAYER, executor.get()).build()) {
+            assertThrows(IllegalArgumentException.class, () -> runtime.execute(source, new Holding(trace, "entry")));
+            assertThrows(IllegalArgumentException.class, () -> runtime.handOn(source, new Holding(trace, "handoff")));
+            runtime.execute(GameContext.of(PLAYER, -1), new Holding(trace, "negative"));
+        }
+        assertEquals(List.of("entry refused", "handoff refused", "negative ran"), trace);
     }
 
     @Test void aTaskThatWillNotRunIsToldSo() {

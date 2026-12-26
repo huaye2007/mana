@@ -7,7 +7,7 @@ import java.lang.annotation.Target;
 
 /**
  * Marks a method an EventBus calls for events of its parameter's exact class: {@code (Event)}, or
- * {@code (Context, Event)} to receive the context. The event must be a reference type. The return value is ignored.
+ * {@code (Context, Event)} to receive the context. The event must be a concrete class or an array. The return value is ignored.
  */
 @Retention(RetentionPolicy.RUNTIME)
 @Target(ElementType.METHOD)

@@ -25,6 +25,11 @@ checks login before routing a request to enter the world. `WorldHandle` sets `Do
 a limit of 4,096 waiting tasks. The game server uses virtual threads for `LOGIN` and `PLAYER` because a cache
 miss can block on a database read.
 
+The example uses positive player IDs and reserves `DomainConstant.GM_KEY` (-1) in the player domain for
+`online_count` and GM callbacks started outside a task. A routed MCP tool uses the argument named by
+`@McpTool` or the fixed key of its `@Domain`. Registration rejects a missing rule. A zero argument fails the
+call with `AI_TOOL_INVALID_ARGS` before submission.
+
 Each game server uses one Spring-managed `SnowflakeIdGenerator` for new roles and all AI audit rows. Give each
 game server a distinct `rpc.node` in the range 0–1023 for `IdLayout.DEFAULT`. A returning user keeps the stored
 role ID for that server.

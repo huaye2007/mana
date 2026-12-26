@@ -142,7 +142,7 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   that the application keeps with a route's state in memory and uses from that route's tasks; `GameTimer` keeps none,
   and a group keeps no context: each timer takes one as it is set, the calling task's or one passed with it, as every
   task goes to the runtime with its own. Cancelling a group's returned `Scheduled` from any thread removes only its
-  own registration, even if the key has been reused. All timer types validate the domain before scheduling.
+  own registration, even if the key has been reused. All timer types validate the domain and nonzero key before scheduling.
   A late wheel attempts a periodic firing once, counts any further missed periods in one update and resumes
   at the first future time on the original schedule.
   A request is answered whether its task is accepted or refused. What runs around every task (a trace id in the logs,
@@ -166,10 +166,12 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   `@Domain`. A method's Domain replaces the class annotation. A handler with neither key must belong to a declared
   business id domain or registration fails. A selected key of zero or null fails routing without fallback.
   Read a named member through a no-argument method, getter or field compiled to a method handle at registration.
-  Preserve the source's business identity regardless of the route. Direct execution uses the supplied context.
+  Preserve the source's business identity regardless of the route. An unrouted source may carry zero.
+  GameRuntime requires a nonzero destination key for execute, handOn, both forms of call and all timers.
+  HTTP has no source business id. Require a member or fixed key when registering each endpoint.
 - **Handlers are annotated and registered in batches at startup:** `@HandleMethod`, `@EventMethod`,
   `@HttpMethod`, placed by `@Domain`. A handler takes one message parameter, optionally preceded by its context.
-  Dispatcher and EventBus match exact classes and reject primitive message parameters at registration.
+  Dispatcher and EventBus match exact classes. Require concrete classes or arrays at registration.
   During routing, Dispatcher answers INVALID_ROUTE_KEY for IllegalArgumentException and logs and answers
   RUNTIME_EXECUTION_ERROR for other runtime exceptions. No task has started at that point.
   A `@HandleMethod` returns its `HandleResult` (`ok(data)`, `fail(code, args...)`), or is void when the answer
@@ -177,11 +179,12 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   application one way; only a void method answers later, and null from any other is a bug, answered with
   `RUNTIME_EXECUTION_ERROR`. An `@HttpMethod` returns any result: an `HttpResult` (`code`, `data`, `msg`) for an API's
   common shape, a type of its own that the codec writes for a format the other side fixes, or a `FullHttpResponse`;
-  its failures go to the codec's `encodeFailure` whatever it returns. Game logic hands its failures up as it hands up
+  its failures go to the codec's `encodeFailure` whatever it returns. Only the first HTTP answer may encode a
+  response. Release reference-counted duplicates. Game logic hands its failures up as it hands up
   its results and never throws them; an exception is a bug, answered with `RUNTIME_EXECUTION_ERROR` and handed to the
   error handler.
   Registrations are immutable once built. `@Cron` methods (registered with `GameTimer.register`) are the exception:
-  they run at calendar times on a fixed route, so the annotation carries `domain` and `routeKey`, and they take no
+  they run at calendar times on a fixed route, so the annotation requires `domain` and a nonzero `routeKey`, and they take no
   message, only optionally their `GameContext`.
 - **One clock and time zone for the game.** Business code and all game timer deadlines use `GameTime`, whose zone
   is set once (`GameTime.setZone`), never per annotation or call. `after` measures a game duration and `at` takes

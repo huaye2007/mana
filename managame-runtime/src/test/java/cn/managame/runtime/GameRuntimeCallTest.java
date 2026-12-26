@@ -120,6 +120,8 @@ class GameRuntimeCallTest {
         start(RouteExecutors.striped(1), List.of());
         runtime.execute(ME, context -> {
             assertThrows(IllegalArgumentException.class, () -> runtime.call(99, 2, id -> id));
+            assertThrows(IllegalArgumentException.class, () -> runtime.call(PLAYER, 0, id -> id));
+            assertThrows(IllegalArgumentException.class, () -> runtime.call(GameContext.of(PLAYER, 0), () -> 1, value -> ran.add("invalid")));
             assertThrows(NullPointerException.class, () -> runtime.call(PLAYER, 2, null));
             runtime.call(PLAYER, 2, id -> ran.add("unused"));
             var call = runtime.call(PLAYER, 2, id -> ran.add("take"));
@@ -134,19 +136,19 @@ class GameRuntimeCallTest {
 
     @Test void overlappingCallsKeepTheirOwnKeyResultAndCaller() {
         start(RouteExecutors.striped(2), List.of());
-        for (long key : List.of(Long.MAX_VALUE, -9L, 0L)) {
+        for (long key : List.of(Long.MAX_VALUE, -9L, 3L)) {
             GameContext caller = GameContext.of(PLAYER, key + 1);
             runtime.execute(caller, context -> runtime.call(PLAYER, key, id -> {
                 assertEquals(key, id);
                 assertEquals(key, Context.current().routeKey());
-                return id == 0 ? null : Long.toString(id);
+                return id == 3 ? null : Long.toString(id);
             }).then(result -> {
                 assertSame(caller, Context.current());
                 ran.add(key + "=" + result);
             }));
         }
         runtime.close();
-        assertEquals(List.of("-9=-9", "0=null", Long.MAX_VALUE + "=" + Long.MAX_VALUE), ran.stream().sorted().toList());
+        assertEquals(List.of("-9=-9", "3=null", Long.MAX_VALUE + "=" + Long.MAX_VALUE), ran.stream().sorted().toList());
         assertTrue(errors.isEmpty(), errors.toString());
     }
 

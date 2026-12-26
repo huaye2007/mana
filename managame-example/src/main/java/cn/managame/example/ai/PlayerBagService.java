@@ -79,6 +79,7 @@ public class PlayerBagService {
         return HttpResult.ok(updated);
     }
 
+    @Domain(value = DomainConstant.PLAYER, routeKey = DomainConstant.GM_KEY)
     @McpTool(name = "online_count", description = "Query how many players currently have bags loaded",
             group = "gm", readOnly = true)
     public int onlineCount() {

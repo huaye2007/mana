@@ -286,7 +286,7 @@ public class NpcAiService {
         String traceId = Context.hasCurrent() ? Context.current().metadata().get(TRACE_ID) : "";
         AiRequest aiReq = AiRequest.of("/gm/ask", req);
         if (!Context.hasCurrent()) {
-            aiReq = aiReq.withContext(GameContext.of(DomainConstant.PLAYER, 0L));
+            aiReq = aiReq.withContext(GameContext.of(DomainConstant.PLAYER, DomainConstant.GM_KEY));
         }
         return clientRef.get().call(aiReq, GmAskRes.class, res -> {
             int tokens = res.isSuccess() && res.data() != null ? res.data().totalTokens() : 0;

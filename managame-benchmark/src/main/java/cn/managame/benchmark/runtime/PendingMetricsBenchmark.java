@@ -55,7 +55,7 @@ public class PendingMetricsBenchmark implements Metrics {
         for (int base = 0; base < keys; base += 1024) {
             int batch = Math.min(1024, keys - base);
             CountDownLatch done = new CountDownLatch(batch);
-            for (int i = 0; i < batch; i++) executor.execute(base + i, done::countDown);
+            for (int i = 0; i < batch; i++) executor.execute(base + i + 1, done::countDown);
             if (!done.await(10, TimeUnit.SECONDS)) throw new IllegalStateException("Tasks did not finish");
         }
         while (executor.pending() != 0) Thread.yield();

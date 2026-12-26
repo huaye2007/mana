@@ -30,7 +30,8 @@ public @interface HttpMethod {
 
     /**
      * The member of the argument whose value is the route key, as for
-     * {@link cn.managame.runtime.annotation.HandleMethod#routeKey()}.
+     * {@link cn.managame.runtime.annotation.HandleMethod#routeKey()}. Required unless the Domain supplies a
+     * nonzero fixed key. HTTP has no source business id.
      */
     String routeKey() default "";
 }

@@ -149,6 +149,16 @@ class EventBusTest {
         assertEquals("7", seen.poll(5, TimeUnit.SECONDS));
     }
 
+    @Test void exactClassPublicationRejectsInterfacesAndAbstractClassesButAcceptsArrays() throws Exception {
+        @Domain(PLAYER) class Contract { @EventMethod void on(CharSequence event) {} }
+        @Domain(PLAYER) class Abstract { @EventMethod void on(Number event) {} }
+        @Domain(value = PLAYER, routeKey = 1) class Batch { @EventMethod void on(String[] event) { seen.add(event[0]); } }
+        for (Object subscriber : List.of(new Contract(), new Abstract()))
+            assertThrows(IllegalArgumentException.class, () -> EventBus.builder(runtime).register(List.of(subscriber)));
+        EventBus.builder(runtime).register(List.of(new Batch())).build().publish(new String[] {"hit"});
+        assertEquals("hit", seen.poll(5, TimeUnit.SECONDS));
+    }
+
     @Test void subscribersReceiveOnlyTheirExactClassAndTakeOnlyAGameContext() throws Exception {
         @Domain(PLAYER) class Everything { @EventMethod void on(Object event) { seen.add("object"); } }
         EventBus.builder(runtime).register(List.of(new Everything())).build().publish(new LevelUp(1, 0, 1));

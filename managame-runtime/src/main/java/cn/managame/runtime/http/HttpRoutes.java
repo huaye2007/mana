@@ -149,12 +149,14 @@ public final class HttpRoutes implements HttpHandler {
         /**
          * Registers every {@link HttpMethod} of each object. Two endpoints for one method and path, a path not
          * starting with a slash, a context other than HttpRequestContext or its supertypes, an unregistered domain,
-         * or a routeKey member the argument lacks throw IllegalArgumentException.
+         * or an invalid route key throws IllegalArgumentException. HTTP has no source business id, so each endpoint
+         * needs a routeKey member on its argument or a fixed key on its Domain.
          */
         public Builder register(Collection<?> targets) {
             for (Object target : targets) {
                 for (AnnotatedMethod method : AnnotatedMethod.scan(runtime, target, HttpMethod.class, HttpMethod::routeKey)) {
                     method.requireContext(HttpRequestContext.class);
+                    method.requireExplicitRouteKey();
                     HttpMethod mapping = method.method().getAnnotation(HttpMethod.class);
                     String path = mapping.value(), verb = mapping.method().toUpperCase(Locale.ROOT);
                     if (!path.startsWith("/")) throw new IllegalArgumentException(method + ": path must start with /");

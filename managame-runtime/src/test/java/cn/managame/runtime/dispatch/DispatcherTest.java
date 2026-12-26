@@ -286,6 +286,16 @@ class DispatcherTest {
         assertEquals("ok:7", answer());
     }
 
+    @Test void exactClassDispatchRejectsInterfacesAndAbstractClassesButAcceptsArrays() throws Exception {
+        @Domain(PLAYER) class Contract { @HandleMethod void handle(CharSequence message) {} }
+        @Domain(PLAYER) class Abstract { @HandleMethod void handle(Number message) {} }
+        @Domain(PLAYER) class Bytes { @HandleMethod HandleResult handle(byte[] message) { return HandleResult.ok(message.length); } }
+        for (Object handler : List.of(new Contract(), new Abstract()))
+            assertThrows(IllegalArgumentException.class, () -> Dispatcher.builder(runtime).register(List.of(handler)));
+        dispatch(Dispatcher.builder(runtime).register(List.of(new Bytes())).build(), new byte[3]);
+        assertEquals("ok:3", answer());
+    }
+
     @Test void aBrokenFailureReplyCannotPreventCleanupOrHideTheRefusal() {
         AssertionError reply = new AssertionError("reply failed");
         IllegalStateException cleanup = new IllegalStateException("cleanup failed");

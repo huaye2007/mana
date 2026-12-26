@@ -15,7 +15,7 @@ import java.util.concurrent.Executor;
  *     public Executor capture(Object context) {
  *         if (context != null) {
  *             Context target = (Context) context;
- *             runtime.checkDomain(target.domain());
+ *             runtime.checkRoute(target.domain(), target.routeKey());
  *             return task -> runtime.handOn(target, _ -> task.run());
  *         }
  *         Continuation back = runtime.continuation();   // enforces Context.current() & captures player route

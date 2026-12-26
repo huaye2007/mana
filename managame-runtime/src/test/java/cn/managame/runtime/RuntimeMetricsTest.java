@@ -151,7 +151,7 @@ class RuntimeMetricsTest {
         try (GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.striped(1)).metrics(backend).build();
              GameTimer timer = new GameTimer(runtime)) {
             try {
-                for (int key = 0; key < 20; key++)
+                for (int key = 1; key <= 20; key++)
                     timer.every(GameContext.of(PLAYER, key), Duration.ofMillis(20), context -> release.await());
                 await(() -> backend.count("managame.runtime.timer.skipped", "domain", "1") >= 20);
                 assertEquals(1, warnings.size());
@@ -377,7 +377,7 @@ class RuntimeMetricsTest {
     static class Jobs {
         final CountDownLatch ran = new CountDownLatch(1);
 
-        @Cron(value = "* * * * * *", domain = PLAYER) void tick() { ran.countDown(); }
+        @Cron(value = "* * * * * *", domain = PLAYER, routeKey = 1) void tick() { ran.countDown(); }
     }
 
     @Test void subscribersAndTimersCountInTheirDomain() throws Exception {
