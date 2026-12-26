@@ -17,6 +17,7 @@ import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.DefaultHttpResponse;
 import io.netty.handler.codec.http.DefaultLastHttpContent;
+import io.netty.handler.codec.http.EmptyHttpHeaders;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpHeaderNames;
@@ -130,6 +131,32 @@ class HttpServerTest {
             assertEquals(204, once.statusCode());
             assertFalse(once.headers().firstValue("content-length").isPresent(), "204 carries no Content-Length");
             assertEquals(Boolean.FALSE, second.get());
+        }
+    }
+
+    @Test void aFailurePreparingAnAsyncResponseReleasesItAndLetsTheNextRequestThrough() throws Exception {
+        CompletableFuture<HttpExchange> first = new CompletableFuture<>();
+        HttpInitializer http = HttpInitializer.http().handler(exchange -> {
+            if (exchange.path().equals("/first")) first.complete(exchange);
+            else exchange.respond(text(HttpResponseStatus.OK, "next"));
+        }).build();
+        try (NetworkServer server = NetworkServer.start(LOCAL, http);
+             Socket socket = new Socket("127.0.0.1", server.port())) {
+            socket.setSoTimeout(5000);
+            socket.getOutputStream().write(("GET /first HTTP/1.1\r\nHost: test\r\n\r\n"
+                    + "GET /second HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n").getBytes(UTF_8));
+            HttpExchange exchange = first.get(5, TimeUnit.SECONDS);
+            FullHttpResponse bad = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK,
+                    Unpooled.copiedBuffer("discard", UTF_8), EmptyHttpHeaders.INSTANCE, EmptyHttpHeaders.INSTANCE);
+            assertTrue(exchange.respond(bad));
+            assertEquals(0, bad.refCnt());
+            FullHttpResponse duplicate = text(HttpResponseStatus.OK, "late");
+            assertFalse(exchange.respond(duplicate));
+            assertEquals(0, duplicate.refCnt());
+            String wire = new String(socket.getInputStream().readAllBytes(), UTF_8);
+            assertTrue(wire.startsWith("HTTP/1.1 500 "), wire);
+            assertTrue(wire.contains("\r\n\r\nHTTP/1.1 200 "), wire);
+            assertTrue(wire.endsWith("next"), wire);
         }
     }
 

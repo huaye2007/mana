@@ -91,8 +91,13 @@ final class RpcConnectionHandler implements ConnectionHandler {
             if (id == node.nodeId()) return new Refusal(Reason.IDENTITY, "the other side claims this node's id " + id);
             if (theirs.slot() >= theirs.slots())
                 return new Refusal(Reason.PROTOCOL, "node " + id + " names slot " + theirs.slot() + " of " + theirs.slots());
-        } else if (id != dialed.nodeId()) {
-            return new Refusal(Reason.IDENTITY, "node " + id + " answered instead of node " + dialed.nodeId());
+        } else {
+            if (id != dialed.nodeId())
+                return new Refusal(Reason.IDENTITY, "node " + id + " answered instead of node " + dialed.nodeId());
+            int slot = connection.get(SLOT), slots = dialed.slotCount();
+            if (theirs.slot() != slot || theirs.slots() != slots)
+                return new Refusal(Reason.PROTOCOL, "node " + id + " answered with slot " + theirs.slot() + " of "
+                        + theirs.slots() + ", expected " + slot + " of " + slots);
         }
         if (node.isClosed()) return new Refusal(Reason.CLOSED, "this node is closed");
         if (!authenticate(connection, theirs)) return new Refusal(Reason.ADMISSION, "node " + id + " was not admitted");

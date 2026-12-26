@@ -164,6 +164,7 @@ RpcHandler handler = (rpcPeer, connection, msg) -> {
   connection closes, pending calls fail with `RPC_UNAVAILABLE`. A late reply on the old connection returns
   `INACTIVE` and releases the response even after the peer reconnects. An answer larger
   than this node's largest frame goes out as `RPC_PROTOCOL_ERROR` instead.
+  Passing a null connection releases the response and throws `NullPointerException`.
 - Handshakes, heartbeats and answers to this node's own calls never reach the handler: the node handles them,
   and each answer goes to its call's callback.
 - The handler runs on the connection's EventLoop, in the order messages arrived on it, and must not block.
@@ -392,6 +393,7 @@ For example, a 64 KiB reply costs four 16 KiB permits. Neither limit puts a hard
   refused and closed, with a warning logged, when:
   - the two speak different protocol versions;
   - the dialed node is not the one `createPeer` named (it is then dialed again);
+  - the handshake reply changes the slot or the number of connections specified by the dialing side;
   - the node dialing in claims this node's id, names a slot beyond its connections, or is one this node dials;
   - this node is closed;
   - the authenticator refuses it;

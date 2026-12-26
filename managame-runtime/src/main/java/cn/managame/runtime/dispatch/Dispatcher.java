@@ -98,7 +98,8 @@ public final class Dispatcher {
                 else intercept(handler, task, message);
             });
         } catch (GameRuntimeException refused) {
-            // execute answered the request with the refusal's code
+            if (refused.getSuppressed().length != 0)
+                LOG.log(Level.ERROR, "Failed to answer a refused request for " + handler, refused);
         } catch (RuntimeException e) {
             LOG.log(Level.ERROR, "Cannot run " + handler, e);
             context.fail(RUNTIME_EXECUTION_ERROR);

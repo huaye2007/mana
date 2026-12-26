@@ -253,9 +253,15 @@ public final class RpcPeer {
      * the answer, when that instance has no connection up, as while its only one is dialed again; the call failed
      * with RPC_UNAVAILABLE on the caller when that last connection closed. An answer larger than the largest frame
      * reaches the caller as RPC_PROTOCOL_ERROR instead.
+     *
+     * @throws NullPointerException if the connection is null, after releasing the response
      */
     public WriteStatus reply(Connection connection, RpcResponse response) {
         Objects.requireNonNull(response, "response");
+        if (connection == null) {
+            response.release();
+            throw new NullPointerException("connection");
+        }
         Instance current = instance;
         Connection target = null;
         if (!removed && connection.get(SESSION) == current.session()) {
@@ -318,7 +324,7 @@ public final class RpcPeer {
                 return new Refusal(Reason.INSTANCE, "an older instance of node " + nodeId + " dials while a newer one is connected");
             if (!changed && !outbound && theirs.slots() != old.length)
                 return new Refusal(Reason.INSTANCE, "node " + nodeId + " opens " + theirs.slots() + " connections, after " + old.length);
-            int slot = outbound ? connection.get(RpcConnectionHandler.SLOT) : theirs.slot();
+            int slot = theirs.slot();
             if (!outbound) {
                 WriteStatus status = node.writeHandshake(connection, slot, theirs.slots());
                 if (status != WriteStatus.ACCEPTED) return Refusal.write(status);
@@ -335,7 +341,7 @@ public final class RpcPeer {
                     instance = new Instance(current.incarnation(), old.length);
                     node.fireDisconnected(this);
                 }
-                current = new Instance(theirs.incarnation(), outbound ? old.length : theirs.slots());
+                current = new Instance(theirs.incarnation(), theirs.slots());
                 instance = current;
                 // The old instance's connections and calls end here, while the new one has no connection yet: a call
                 // made from now on, as by the handler hearing it connect, is the new instance's and stays.

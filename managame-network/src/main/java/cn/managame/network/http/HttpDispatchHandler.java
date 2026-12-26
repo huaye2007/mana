@@ -107,19 +107,28 @@ final class HttpDispatchHandler extends SimpleChannelInboundHandler<FullHttpRequ
 
         @Override public boolean respond(FullHttpResponse response) {
             Objects.requireNonNull(response, "response");
-            if (response.status().codeClass() == HttpStatusClass.INFORMATIONAL) {
+            HttpResponseStatus status = response.status();
+            if (status.codeClass() == HttpStatusClass.INFORMATIONAL) {
                 response.release();
-                throw new IllegalArgumentException("A final response is required, not " + response.status());
+                throw new IllegalArgumentException("A final response is required, got " + status);
             }
             if (!responded.compareAndSet(false, true)) {
                 response.release();
                 return false;
             }
-            int code = response.status().code();
-            if (response.headers().contains(HttpHeaderNames.TRANSFER_ENCODING))
-                response.headers().remove(HttpHeaderNames.CONTENT_LENGTH);
-            else if (code != 204 && code != 304 && !HttpUtil.isContentLengthSet(response))
-                HttpUtil.setContentLength(response, response.content().readableBytes());
+            try {
+                if (response.headers().contains(HttpHeaderNames.TRANSFER_ENCODING)) {
+                    if (HttpUtil.isContentLengthSet(response)) response.headers().remove(HttpHeaderNames.CONTENT_LENGTH);
+                } else if (status.code() != 204 && status.code() != 304 && !HttpUtil.isContentLengthSet(response)) {
+                    HttpUtil.setContentLength(response, response.content().readableBytes());
+                }
+            } catch (Throwable cause) {
+                response.release();
+                LOG.log(Level.ERROR, "Cannot prepare HTTP response headers for " + status, cause);
+                // This is still the first response, possibly long after the handler returned.
+                response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.INTERNAL_SERVER_ERROR);
+                HttpUtil.setContentLength(response, 0);
+            }
             ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE_ON_FAILURE);
             return true;
         }

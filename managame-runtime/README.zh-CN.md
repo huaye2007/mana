@@ -367,7 +367,7 @@ timer.close();
 - 用 `GameContext` 设置的 `every` 和 `cron`，每次触发用它的一份拷贝：每次触发都是一个独立的任务，所以一次触发放进上下文的东西（比如拦截器给它的 trace id）不会带到下一次。
 - `after` 和 `at` 只触发一次，路由已满也能提交。到期时 runtime 已经关闭则无法提交。
 - 任务拦截器拒绝某次触发时，在原路由调用 `GameTask.refused`。如果 runtime 拒绝提交，回调在定时器线程执行，只能做非阻塞清理。周期任务后续仍可触发。主动取消、上次尚未完成或时间轮延迟而跳过的触发都不会执行 `run` 或 `refused`。
-- `close()` 之后仍然可以设定时器：拿到的是已取消的定时器，永远不会触发，所以应用关闭期间还在收尾的任务不会因为定时器先关了而失败。
+- `GameTimer.close()` 会取消待触发的任务并释放时间轮。已经交给 runtime 的任务仍可能执行。关闭后仍可设置定时器，返回的定时器已取消，不会触发。
 - 在定时器自己的路由上取消后，它不会再执行。在队列中等待时被取消的任务也会跳过任务拦截器，避免已取消的超时任务通过拦截器应答原请求。在别的线程上取消时，`cancel` 返回的同时可能正好有一次开始执行。
 
 ### 按键管理的定时器
@@ -466,7 +466,7 @@ NetworkServer.start(8080, HttpInitializer.http().contextPath("/admin").handler(r
 
 **编解码器**负责读取参数、写出结果和失败响应。参数是 `FullHttpRequest` 的接口直接拿到请求本身，返回 `FullHttpResponse` 的原样发送，这两种都不经过编解码器。
 
-默认的 `HttpCodec.basic()` 把 `String` 参数读成 UTF-8 请求体，`byte[]` 读成请求体字节。写出时文本按 UTF-8 `text/plain`，`byte[]` 和 `ByteBuf` 按 `application/octet-stream`。`HttpResult` 成功时写出 `data`，失败时把 `msg` 作为文本写出，并释放丢弃的 `data` 中由它持有的那份引用，例如 `ByteBuf`。使用默认编解码器时，接口参数类型不受支持会在 `build()` 时报错。需要 JSON 时，可以用自己的库实现 `HttpCodec`。
+默认的 `HttpCodec.basic()` 把 `String` 参数读成 UTF-8 请求体，`byte[]` 读成请求体字节。写出时文本按 UTF-8 `text/plain`，`byte[]` 和 `ByteBuf` 按 `application/octet-stream`。`HttpResult` 成功时写出 `data`，失败时把 `msg` 作为文本写出，并释放丢弃的 `data` 中由它持有的那份引用，例如 `ByteBuf`。遇到不支持的引用计数结果，默认编解码器也会先释放它持有的引用，再报告编码失败。`FullHttpResponse` 应直接返回，无需包装进 `HttpResult`。使用默认编解码器时，接口参数类型不受支持会在 `build()` 时报错。需要 JSON 时，可以用自己的库实现 `HttpCodec`。
 
 ```java
 class JsonCodec implements HttpCodec {
@@ -503,6 +503,7 @@ public FullHttpResponse encodeFailure(int errorCode, String[] args) throws IOExc
 
 - `execute` 在关闭后抛带 `RUNTIME_CLOSED` 的 `GameRuntimeException`，执行器已满时抛带 `ROUTE_EXECUTOR_OVERLOADED` 的，任务都不会执行。如果是请求，会先以该错误码应答。domain 未注册或目标键为 0 时抛 `IllegalArgumentException`。
 - 任务被拦截器拦下、拦截器在任务前抛异常或 runtime 拒绝提交时，会调用任务的 `refused(context)` 代替 `run`。任务持有的资源（例如 HTTP 请求缓冲区）在 `run` 结束时和 `refused` 里都要归还。提交被拒绝时，即使清理抛出异常，调用者收到的仍是原始拒绝异常，可以用 `getSuppressed()` 查看清理异常。
+- `Dispatcher`、`HttpRoutes` 和 `GameTimer` 处理拒绝时，只有应答或清理又抛出异常才记录 ERROR 日志。正常拒绝不会触发 ERROR 日志。
 - 任务抛出的异常交给错误处理器，默认记录日志（`builder.errorHandler((context, cause) -> ...)`）。
   任务抛出异常时，runtime 解除上下文绑定后仍在工作线程上发送失败应答、调用错误处理器。在这里调用 `close()` 会抛出 `IllegalStateException`。需要停服时可以调用 `shutdown()`，再由其他线程等待结束。
   错误处理器抛异常或计数器更新失败时，runtime 记录错误并继续处理这条路由的任务。计数器更新失败不影响请求应答。
@@ -531,6 +532,7 @@ GameTime.resetClock();                           // 回到系统时钟，保留�
 
 `setClock` 同时替换时钟和时区，清除之前累积的偏移。测试时可用 `GameTime.setClock(Clock.fixed(instant, GameTime.zone()))` 固定时间，再用 `advance` 逐步推进。此时尚未到期的任务只等待调时通知，不会轮询。对正常走时的时钟，调时后它会继续走时。`resetClock` 清除偏移，在当前游戏时区恢复系统时间。
 
+- `advance(Duration.ZERO)` 和重复设置当前时区都不会触发定时任务重排。
 - 通过 `GameTime` 调时后，业务立即读到新时间。每个时间轮异步按最新时间重排待触发的任务，短时间内多次调时可能合并。测试时请等目标任务执行后再恢复时钟。已经交给 runtime 的任务不会因回拨而撤回。
 - 拨快跨过到期时间时，一次性任务触发一次，周期任务和日历任务最多尝试一次，然后按原计划找到下一个未来时刻。回拨时保留下次触发时间，同一次注册不会重复触发已经处理过的时刻。取消后重新注册会重新计算。
 - 如果直接修改了自定义时钟的内部时间，请再次调用 `GameTime.setClock` 通知时间轮。使用完应关闭 `GameTimer` 以注销通知。网络超时、任务耗时统计和告警限频仍按真实经过的时间计算。

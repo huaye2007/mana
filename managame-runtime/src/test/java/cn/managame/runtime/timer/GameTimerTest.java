@@ -28,6 +28,7 @@ import cn.managame.runtime.executor.RouteExecutors;
 import cn.managame.runtime.time.GameTime;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.util.HashedWheelTimer;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -423,6 +424,35 @@ class GameTimerTest {
         TimeUnit.MILLISECONDS.sleep(200);
         assertEquals(0, fired.get());
         assertTrue(scheduled.isDone());
+    }
+
+    @Test void closingDrainsTheWheelBeforeItKeepsUnprocessedTimeouts() throws Exception {
+        Scheduled pending = timer.after(GameContext.of(WORLD, 1), Duration.ofHours(1), context -> {});
+        var field = GameTimer.class.getDeclaredField("wheel");
+        field.setAccessible(true);
+        HashedWheelTimer wheel = (HashedWheelTimer) field.get(timer);
+        assertEquals(1, wheel.pendingTimeouts());
+        timer.close();
+        assertEquals(0, wheel.pendingTimeouts(), "the stopped wheel retains every unprocessed timeout");
+        assertTrue(pending.isDone());
+        assertFalse(pending.cancel());
+    }
+
+    @Test void closingWhileRegisteringLeavesNoActiveTimers() throws Exception {
+        GameContext world = GameContext.of(WORLD, 1);
+        Scheduled[] timers = new Scheduled[4096];
+        CountDownLatch started = new CountDownLatch(1);
+        Thread producer = Thread.startVirtualThread(() -> {
+            for (int i = 0; i < timers.length; i++) {
+                timers[i] = timer.after(world, Duration.ofHours(1), context -> {});
+                if (i == timers.length / 2) started.countDown();
+            }
+        });
+        assertTrue(started.await(5, TimeUnit.SECONDS));
+        timer.close();
+        producer.join();
+        for (Scheduled scheduled : timers) assertTrue(scheduled.isDone());
+        assertTrue(timer.after(world, Duration.ZERO, c -> {}).isDone());
     }
 
     class DailyJobs {
