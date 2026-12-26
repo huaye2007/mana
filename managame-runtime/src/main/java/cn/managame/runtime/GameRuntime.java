@@ -157,7 +157,7 @@ public final class GameRuntime implements AutoCloseable {
      * Use {@link #call(Context, Callable, Consumer)} to supply a context with business identity or metadata.
      *
      * @throws IllegalStateException outside a game task
-     * @throws IllegalArgumentException for an unregistered domain or a zero key
+     * @throws IllegalArgumentException for an unregistered domain or a zero key, leaving the caller free to answer
      */
     public <R> RouteCall<R> call(int domain, long routeKey, LongFunction<R> task) {
         Objects.requireNonNull(task, "task");
@@ -213,12 +213,14 @@ public final class GameRuntime implements AutoCloseable {
      * exception is suppressed on the original cause. Each step counts in the domain where it runs.
      *
      * @throws IllegalStateException outside a game task
-     * @throws IllegalArgumentException for an unregistered target domain or a zero key
+     * @throws IllegalArgumentException for an unregistered target domain or a zero key, leaving the caller free to answer
      */
     public <R> void call(Context target, Callable<R> task, Consumer<? super R> onResult) {
         Objects.requireNonNull(task, "task");
         Objects.requireNonNull(onResult, "onResult");
-        execute(target, new Call<R>(Context.current(), onResult) {
+        Context back = Context.current();
+        checkRoute(target.domain(), target.routeKey());
+        execute(target, new Call<R>(back, onResult) {
             @Override R invoke(Context context) throws Exception { return task.call(); }
         });
     }

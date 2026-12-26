@@ -87,6 +87,9 @@ The target task uses `GameContext.of(domain, key)`. To supply a business identit
 `runtime.call(target, task, onResult)` with a full `Context` and a no-argument `Callable`. Both forms queue the
 callback on the original route with the original context.
 
+Both forms throw `IllegalArgumentException` before submission if the target domain is unregistered or the key is zero.
+The caller can catch it and answer the request with its own error code.
+
 Other tasks on that route may run between the two steps, so read the current state in the callback. Neither step
 waits for the other, on virtual or platform threads. If the target task throws or an interceptor refuses it, the
 callback is skipped and the request fails with `RUNTIME_EXECUTION_ERROR`.
