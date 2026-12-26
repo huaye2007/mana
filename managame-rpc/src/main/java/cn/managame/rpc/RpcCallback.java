@@ -18,7 +18,8 @@ package cn.managame.rpc;
  * on the EventLoop of the peer's last connection when that closed; on the EventLoop of the connection that brought
  * a new instance of the peer, which cannot answer what the old one was asked; on the thread that removed the peer
  * or closed the node. Never on the calling thread inside
- * {@link RpcPeer#call}. Either way it must not block. An exception it throws is logged.
+ * {@link RpcPeer#call}. Either way it must not block. Callback failures are logged and do not interrupt
+ * the remaining callbacks or peer cleanup.
  */
 @FunctionalInterface
 public interface RpcCallback {

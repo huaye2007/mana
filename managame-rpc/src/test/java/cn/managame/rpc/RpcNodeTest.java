@@ -642,15 +642,10 @@ class RpcNodeTest {
         return peer;
     }
 
-    @Test void aDecodedMessageCannotFollowItsReplacementIntoTheHandler() throws Exception {
-        RpcPeer older = connectOnSeparateWorkers(2);
-        older.call(RpcRequest.of(HOLD, 1, text("connection")), recorder());
-        Held first = next(held);
-        NettyConnection original = (NettyConnection) first.connection();
-        RpcPeer peer = world.peer(2);
-        CountDownLatch decoded = new CountDownLatch(1), release = new CountDownLatch(1);
+    /** Hold a decoded notify just before dispatch and record the references left after it. */
+    private static AtomicInteger holdNotify(NettyConnection connection, CountDownLatch decoded, CountDownLatch release) {
         AtomicInteger references = new AtomicInteger(-1);
-        original.channel().pipeline().addBefore(PipelineNames.CONNECTION, "hold", new ChannelInboundHandlerAdapter() {
+        connection.channel().pipeline().addBefore(PipelineNames.CONNECTION, "hold", new ChannelInboundHandlerAdapter() {
             @Override public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
                 if (!(msg instanceof RpcNotify notify)) {
                     ctx.fireChannelRead(msg);
@@ -662,6 +657,17 @@ class RpcNodeTest {
                 references.set(notify.refCnt());
             }
         });
+        return references;
+    }
+
+    @Test void aDecodedMessageCannotFollowItsReplacementIntoTheHandler() throws Exception {
+        RpcPeer older = connectOnSeparateWorkers(2);
+        older.call(RpcRequest.of(HOLD, 1, text("connection")), recorder());
+        Held first = next(held);
+        NettyConnection original = (NettyConnection) first.connection();
+        RpcPeer peer = world.peer(2);
+        CountDownLatch decoded = new CountDownLatch(1), release = new CountDownLatch(1);
+        AtomicInteger references = holdNotify(original, decoded, release);
         try {
             assertEquals(WriteStatus.ACCEPTED, older.notify(RpcNotify.of(NOTE, 1, text("old"))));
             assertTrue(decoded.await(5, TimeUnit.SECONDS));
@@ -1084,6 +1090,32 @@ class RpcNodeTest {
         assertEquals("fail " + RPC_UNAVAILABLE, next(answers), "off the calling thread even once closed");
         assertThrows(IllegalStateException.class, () -> game.createPeer(3, at(world)));
         await(() -> !world.peer(2).isConnected());
+    }
+
+    @Test void closingDropsUndispatchedMessagesAndRefusesLateReplies() throws Exception {
+        RpcPeer caller = connect(1);
+        caller.call(RpcRequest.of(HOLD, text("waiting")), recorder());
+        Held request = next(held);
+        NettyConnection connection = (NettyConnection) request.connection();
+        CountDownLatch decoded = new CountDownLatch(1), release = new CountDownLatch(1);
+        AtomicInteger references = holdNotify(connection, decoded, release);
+        Thread closing;
+        try {
+            assertEquals(WriteStatus.ACCEPTED, caller.notify(RpcNotify.of(NOTE, text("late"))));
+            assertTrue(decoded.await(5, TimeUnit.SECONDS));
+            closing = Thread.ofVirtual().start(world::close);
+            await(world::isClosed);
+            assertTrue(connection.isActive());
+            ByteBuf body = text("late answer");
+            assertEquals(WriteStatus.INACTIVE, world.peer(2).reply(connection, RpcResponse.of(request.requestId(), body)));
+            assertEquals(0, body.refCnt());
+        } finally {
+            release.countDown();
+        }
+        assertTrue(closing.join(Duration.ofSeconds(5)));
+        assertEquals(0, references.get());
+        assertTrue(seen.isEmpty());
+        assertEquals("fail " + RPC_UNAVAILABLE, next(answers));
     }
 
     @Test void closingDuringAuthenticationCannotRegisterANewPeer() throws Exception {
@@ -1631,7 +1663,7 @@ class RpcNodeTest {
     @Test void exceptionsInCallbacksAndOnHearingPeersComeAndGoAreOnlyLogged() throws Exception {
         Backend metrics = new Backend();
         world = start(node(1, "world").listen(LOOPBACK).metrics(metrics).handler(new Handler("world") {
-            @Override public void onConnected(RpcPeer rpcPeer) { throw new IllegalStateException("connecting"); }
+            @Override public void onConnected(RpcPeer rpcPeer) { throw new AssertionError("connecting"); }
 
             @Override public void onDisconnected(RpcPeer rpcPeer) { throw new IllegalStateException("disconnecting"); }
         }));
@@ -1644,6 +1676,39 @@ class RpcNodeTest {
         assertEquals("ok world got fine from 2", next(answers));
         game.close();
         await(() -> metrics.count("managame.rpc.handler.failed", "node", "2") == 2);
+    }
+
+    @Test void aBrokenCallCallbackCannotInterruptPeerRemoval() throws Exception {
+        RpcPeer peer = connect(1);
+        List<Integer> codes = new ArrayList<>();
+        RpcCallback callback = (request, response) -> {
+            codes.add(response.code());
+            if (codes.size() == 1) throw new AssertionError("first callback");
+        };
+        for (int i = 0; i < 3; i++) {
+            peer.call(RpcRequest.of(HOLD, text("waiting")), callback);
+            next(held);
+        }
+        assertTrue(game.removePeer(1));
+        assertEquals(List.of(RPC_UNAVAILABLE, RPC_UNAVAILABLE, RPC_UNAVAILABLE), codes);
+        assertEquals(0, peer.pendingCount());
+        assertFalse(peer.isConnected());
+        assertNull(game.peer(1));
+    }
+
+    @Test void aBrokenDisconnectCallbackCannotLoseWaitingCalls() throws Exception {
+        Backend metrics = new Backend();
+        world = start(node(1, "world").listen(LOOPBACK));
+        game = start(node(2, "game").metrics(metrics).handler(new Handler("game") {
+            @Override public void onDisconnected(RpcPeer peer) { throw new AssertionError("disconnecting"); }
+        }));
+        RpcPeer peer = game.createPeer(1, at(world));
+        await(peer::isConnected);
+        peer.call(RpcRequest.of(HOLD, text("waiting")), recorder());
+        next(held);
+        world.close();
+        assertEquals("fail " + RPC_UNAVAILABLE, next(answers));
+        assertEquals(1, metrics.count("managame.rpc.handler.failed", "node", "1"));
     }
 
     @Test void aNullReplyConnectionReleasesTheResponse() {

@@ -50,6 +50,7 @@ public final class GameRuntime implements AutoCloseable {
     private static final System.Logger LOG = System.getLogger("cn.managame.runtime");
     private static final long QUEUE_WARNING_INTERVAL = TimeUnit.SECONDS.toNanos(5);
     private final Map<Integer, RouteDomain> domains;
+    private final List<Meter> meters = new ArrayList<>();
     private final BiConsumer<? super Context, ? super Throwable> errorHandler;
     private final TaskInterceptor[] interceptors;
     private final long slowNanos, slowQueueNanos;
@@ -60,13 +61,18 @@ public final class GameRuntime implements AutoCloseable {
     private GameRuntime(Builder b) {
         slowNanos = b.slowTask == null ? 0 : b.slowTask.toNanos();
         slowQueueNanos = b.slowQueue == null ? 0 : b.slowQueue.toNanos();
-        Map<Integer, RouteDomain> built = new HashMap<>();
-        b.domains.forEach((domain, executor) -> built.put(domain, new RouteDomain(domain, executor, b.businessIdDomains.contains(domain), b.metrics)));
-        domains = Map.copyOf(built);
         errorHandler = b.errorHandler;
         interceptors = b.interceptors.toArray(TaskInterceptor[]::new);
-        LOG.log(Level.INFO, () -> "Game runtime started; domains " + new TreeMap<>(domains)
-                + (interceptors.length == 0 ? "" : "; " + interceptors.length + " task interceptors"));
+        try {
+            Map<Integer, RouteDomain> built = new HashMap<>();
+            b.domains.forEach((id, executor) -> built.put(id, new RouteDomain(id, executor, b.businessIdDomains.contains(id), b.metrics)));
+            domains = Map.copyOf(built);
+            LOG.log(Level.INFO, () -> "Game runtime started; domains " + new TreeMap<>(domains)
+                    + (interceptors.length == 0 ? "" : "; " + interceptors.length + " task interceptors"));
+        } catch (RuntimeException | Error failure) {
+            closeMeters(failure);
+            throw failure;
+        }
     }
 
     public static Builder builder() { return new Builder(); }
@@ -482,23 +488,30 @@ public final class GameRuntime implements AutoCloseable {
 
     /**
      * Waits for accepted tasks after shutdown, each domain's executor finishing its own; false when the timeout elapsed
-     * first, or before shutdown.
+     * first, or before shutdown. After shutdown a positive timeout from a game task or its failure callbacks
+     * throws IllegalStateException. A zero timeout always permits a status check.
      */
     public boolean awaitTermination(Duration timeout) throws InterruptedException {
         long deadline = System.nanoTime() + timeout.toNanos();
         if (!shutdown) return false;
+        if (timeout.isPositive()) checkCanWait();
         for (RouteDomain domain : domains.values())
             if (!domain.executor.awaitTermination(deadline - System.nanoTime(), TimeUnit.NANOSECONDS)) return false;
         return true;
     }
 
+    private void checkCanWait() {
+        if (CURRENT.isBound() || REPORTING_FAILURE.isBound() && REPORTING_FAILURE.get() == this)
+            throw new IllegalStateException("Cannot wait for the runtime from a task or its failure callbacks");
+    }
+
     /**
      * Shuts down and waits for every accepted task to finish. Throws IllegalStateException from a game task
      * or while reporting its failure, since the worker would wait for itself. Use {@link #shutdown()} there.
+     * Closes all registered meters, then rethrows the first cleanup failure with any others suppressed.
      */
     @Override public void close() {
-        if (CURRENT.isBound() || REPORTING_FAILURE.isBound() && REPORTING_FAILURE.get() == this)
-            throw new IllegalStateException("Cannot close the runtime from a task or its failure callbacks");
+        checkCanWait();
         shutdown();
         boolean interrupted = false;
         for (;;) {
@@ -509,8 +522,21 @@ public final class GameRuntime implements AutoCloseable {
             }
         }
         if (interrupted) Thread.currentThread().interrupt();
-        domains.values().forEach(domain -> domain.meters.forEach(Meter::close));
+        Throwable failure = closeMeters(null);
+        if (failure instanceof Error error) throw error;
+        if (failure != null) throw (RuntimeException) failure;
         LOG.log(Level.INFO, "Game runtime closed; every accepted task finished");
+    }
+
+    private Throwable closeMeters(Throwable failure) {
+        for (Meter meter : meters) {
+            try {
+                meter.close();
+            } catch (RuntimeException | Error e) {
+                failure = joined(failure, e);
+            }
+        }
+        return failure;
     }
 
     /** The queue and counters are bound together at startup. A task only needs its domain, context and code. */
@@ -520,7 +546,6 @@ public final class GameRuntime implements AutoCloseable {
         final PendingTasks pending;
         final Counter executed, failed, refused, timerSkipped;
         final AtomicLong lastQueueWarning = slowQueueNanos == 0 ? null : new AtomicLong(System.nanoTime() - QUEUE_WARNING_INTERVAL);
-        final List<Meter> meters = new ArrayList<>(3);
 
         RouteDomain(int domain, RouteExecutor executor, boolean byBusinessId, Metrics metrics) {
             this.executor = executor;
@@ -625,6 +650,8 @@ public final class GameRuntime implements AutoCloseable {
         /**
          * Reports executions, exceptions, refusals, pending tasks and skipped timer firings by domain.
          * Metrics never time tasks. Defaults to {@link Metrics#noop()}.
+         * If building the runtime fails, it closes all meters registered so far and suppresses any
+         * cleanup failures on the original exception.
          */
         public Builder metrics(Metrics metrics) {
             this.metrics = Objects.requireNonNull(metrics, "metrics");

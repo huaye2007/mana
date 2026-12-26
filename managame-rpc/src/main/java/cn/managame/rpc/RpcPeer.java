@@ -131,6 +131,9 @@ public final class RpcPeer {
     /** The calls to the peer waiting for their answer. */
     public int pendingCount() { return pending.size(); }
 
+    /** Removal and node shutdown stop traffic before the sockets close. */
+    private boolean isClosed() { return removed || node.isClosed(); }
+
     /** {@link #call(RpcRequest, Duration, RpcCallback)} with the node's timeout. */
     public void call(RpcRequest request, RpcCallback callback) { call(request, node.timeout(), callback); }
 
@@ -171,7 +174,7 @@ public final class RpcPeer {
         long start = System.nanoTime();
         Call call = new Call(pending, request, callback, start, start + timeoutNanos);
         Instance selected = instance;
-        Connection connection = removed || node.isClosed() ? null : connection(selected.slots(), request.routeKey());
+        Connection connection = isClosed() ? null : connection(selected.slots(), request.routeKey());
         if (connection == null || !connection.isWritable() || !pending.add(call)) {
             call.release();
             failLater(call, connection == null ? RPC_UNAVAILABLE : RPC_OVERLOADED);
@@ -181,7 +184,7 @@ public final class RpcPeer {
             call.setTimeout(node.timer().newTimeout(call, timeoutNanos, TimeUnit.NANOSECONDS));
         } catch (IllegalStateException stopped) {} // the node is closing, and fails the call
         // A disconnect or replacement before pending.add could not have drained this call.
-        WriteStatus status = removed || node.isClosed() || selected.session() != instance.session()
+        WriteStatus status = isClosed() || selected.session() != instance.session()
                 ? WriteStatus.INACTIVE : connection.write(call);
         if (status == WriteStatus.ACCEPTED) {
             meters.sent();
@@ -209,7 +212,7 @@ public final class RpcPeer {
             throw new IllegalArgumentException("Notify " + notify.command() + " is larger than the largest frame, "
                     + node.maxFrameLength() + " bytes");
         }
-        Connection connection = removed || node.isClosed() ? null : connection(notify.routeKey());
+        Connection connection = isClosed() ? null : connection(notify.routeKey());
         WriteStatus status = WriteStatus.INACTIVE;
         if (connection != null) status = RpcCodec.write(connection, notify);
         else notify.release();
@@ -243,12 +246,13 @@ public final class RpcPeer {
 
     static RpcPeer of(Connection connection) { return connection.get(KEY); }
 
-    boolean current(Connection connection) { return !removed && instance.slotOf(connection) >= 0; }
+    boolean current(Connection connection) { return !isClosed() && instance.slotOf(connection) >= 0; }
 
     /**
      * Writes {@code response}, from any thread, to {@code connection}, the one its request came on, or, once that has
      * closed, to another connection of the same instance if the peer stayed connected throughout. After a full
-     * disconnect an old answer is discarded even on reconnect. It writes even when the connection is busy because
+     * disconnect an old answer is discarded even on reconnect. Once removal or node shutdown begins, a new
+     * reply is released and returns INACTIVE. It writes even when the connection is busy because
      * the work behind the answer is done. Returns ACCEPTED, or INACTIVE, releasing
      * the answer, when that instance has no connection up, as while its only one is dialed again; the call failed
      * with RPC_UNAVAILABLE on the caller when that last connection closed. An answer larger than the largest frame
@@ -264,7 +268,7 @@ public final class RpcPeer {
         }
         Instance current = instance;
         Connection target = null;
-        if (!removed && connection.get(SESSION) == current.session()) {
+        if (!isClosed() && connection.get(SESSION) == current.session()) {
             target = current.slotOf(connection) >= 0 && connection.isActive()
                     ? connection : connection(current.slots(), response.requestId());
         }
@@ -315,7 +319,7 @@ public final class RpcPeer {
     Refusal addConnection(Connection connection, Handshake theirs) {
         Connection lingering;
         synchronized (this) {
-            if (removed || node.isClosed()) return new Refusal(Reason.CLOSED, "node " + nodeId + " was removed, or this node closed");
+            if (isClosed()) return new Refusal(Reason.CLOSED, "node " + nodeId + " was removed, or this node closed");
             Instance current = instance;
             Connection[] old = current.slots();
             boolean changed = theirs.incarnation() != current.incarnation();

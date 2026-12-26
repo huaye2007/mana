@@ -363,8 +363,8 @@ public final class RpcNode implements AutoCloseable {
         LOG.log(Level.INFO, () -> "Node " + peer.nodeId() + " connected, incarnation " + peer.incarnation());
         try {
             handler.onConnected(peer);
-        } catch (RuntimeException e) {
-            handlerFailed(peer, "connecting", e);
+        } catch (Throwable cause) {
+            handlerFailed(peer, "connecting", cause);
         }
     }
 
@@ -372,14 +372,14 @@ public final class RpcNode implements AutoCloseable {
         LOG.log(Level.INFO, () -> "Node " + peer.nodeId() + " disconnected");
         try {
             handler.onDisconnected(peer);
-        } catch (RuntimeException e) {
-            handlerFailed(peer, "disconnecting", e);
+        } catch (Throwable cause) {
+            handlerFailed(peer, "disconnecting", cause);
         }
     }
 
     /** As when it fails on a message: what the application meant to do on hearing it is lost. */
-    private static void handlerFailed(RpcPeer peer, String hearing, RuntimeException e) {
-        LOG.log(Level.ERROR, "The RPC handler failed on node " + peer.nodeId() + " " + hearing, e);
+    private static void handlerFailed(RpcPeer peer, String hearing, Throwable cause) {
+        LOG.log(Level.ERROR, "The RPC handler failed on node " + peer.nodeId() + " " + hearing, cause);
         peer.meters().handlerFailed.increment();
     }
 

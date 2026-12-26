@@ -169,12 +169,28 @@ class NetworkClientTest {
     }
 
     @Test void refusedCloseDoesNotStopReconnecting() throws Exception {
+        checkRefusedClose(new Bootstrap());
+    }
+
+    @Test void refusedCloseOnASharedLoopDoesNotStopReconnecting() throws Exception {
+        EventLoopGroup group = NetworkTransports.newEventLoopGroup(1, "shared");
+        try {
+            checkRefusedClose(new Bootstrap().group(group));
+            assertFalse(group.isShuttingDown());
+        } finally {
+            group.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
+        }
+    }
+
+    private static void checkRefusedClose(Bootstrap bootstrap) throws Exception {
         RecordingHandler handler = new RecordingHandler();
+        bootstrap.handler(ConnectionInitializer.tcp().handler(handler).build());
         try (NetworkServer server = NetworkServer.start(TestSupport.LOCAL, ConnectionInitializer.tcp().handler(new RecordingHandler()).build());
-             NetworkClient client = NetworkClient.connect(server.localAddress(), ConnectionInitializer.tcp().handler(handler).build())) {
+             NetworkClient client = NetworkClient.connect(bootstrap, server.localAddress())) {
             assertEquals("active", handler.next());
             NettyConnection connection = (NettyConnection) handler.connections.remove();
             connection.channel().eventLoop().submit(() -> assertThrows(IllegalStateException.class, client::close)).sync();
+            assertTrue(client.isConnected());
             connection.close();
             assertEquals("inactive", handler.next());
             assertEquals("active", handler.next());

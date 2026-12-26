@@ -56,8 +56,8 @@ final class Call implements ReferenceCounted, TimerTask {
         if (pending != null) pending.cancel();
         try {
             callback.onResponse(request.sentAs(id, deadline), response);
-        } catch (RuntimeException e) {
-            LOG.log(Level.WARNING, "An RPC callback threw", e);
+        } catch (Throwable cause) {
+            LOG.log(Level.WARNING, "An RPC callback threw", cause);
         }
     }
 

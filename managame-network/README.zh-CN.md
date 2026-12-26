@@ -236,7 +236,7 @@ client.close();         // 停止重连并关闭当前连接
 - `ConnectionInitializer` 的 TLS 和 WebSocket 只实现了服务端一侧。TLS 或 WebSocket 客户端请传入自己的 `ChannelInitializer`（Netty 的客户端 `SslContext`、`WebSocketClientProtocolHandler` 等）。
 - 每个客户端只选一次 EventLoop，建连和重试都用它。默认轮转调度下，共用线程组的客户端依次选取线程。
   `close()` 会取消排队的重试，关闭正在建立或已经建立的连接，保留应用传入的线程组。
-  在客户端自建的 EventLoop 上调用 `close()` 会抛出异常，客户端状态保持不变。
+  在客户端选定的 EventLoop 上调用 `close()` 会抛出 `IllegalStateException`，连接和重连状态保持不变。应用提供的共享线程组也遵循这条规则。
 
 ## 线程与资源
 

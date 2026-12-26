@@ -327,6 +327,26 @@ class GameTimerTest {
         assertEquals(0, fired.get());
     }
 
+    @Test void theWheelCannotCloseItselfOrPreventAnExternalClose() throws Exception {
+        GameContext world = GameContext.of(WORLD, 1);
+        Scheduled pending = timer.after(world, Duration.ofHours(1), context -> {});
+        BlockingQueue<Thread> refused = new LinkedBlockingQueue<>();
+        runtime.shutdown();
+        timer.after(world, Duration.ZERO, new GameTask<GameContext>() {
+            @Override public void run(GameContext context) { throw new AssertionError(); }
+            @Override public void refused(GameContext context) {
+                assertThrows(IllegalStateException.class, timer::close);
+                refused.add(Thread.currentThread());
+            }
+        });
+        Thread worker = refused.poll(5, TimeUnit.SECONDS);
+        assertNotNull(worker);
+        assertFalse(pending.isDone(), "the failed close left the timer open");
+        timer.close();
+        assertTrue(pending.isDone());
+        assertFalse(worker.isAlive());
+    }
+
     @Test void wheelDoesNotInheritCallerLocals() throws Exception {
         runtime.shutdown();
         var local = new InheritableThreadLocal<String>();
@@ -426,6 +446,35 @@ class GameTimerTest {
         assertTrue(scheduled.isDone());
     }
 
+    /** A retained handle must not keep other tasks alive through its Netty timeout. */
+    private static void assertDetached(Scheduled scheduled) throws ReflectiveOperationException {
+        var field = scheduled.getClass().getDeclaredField("timeout");
+        field.setAccessible(true);
+        assertTrue(scheduled.isDone());
+        assertNull(field.get(scheduled));
+    }
+
+    @Test void cancellationAndOneShotCompletionDetachTheTimeout() throws Exception {
+        GameContext world = GameContext.of(WORLD, 1);
+        Scheduled periodic = timer.every(world, Duration.ofHours(1), context -> {});
+        assertTrue(periodic.cancel());
+        assertDetached(periodic);
+        for (Duration delay : List.of(Duration.ZERO, Duration.ofMillis(1))) {
+            CountDownLatch fired = new CountDownLatch(1);
+            Scheduled once = timer.after(world, delay, context -> fired.countDown());
+            assertTrue(fired.await(5, TimeUnit.SECONDS));
+            assertDetached(once);
+        }
+    }
+
+    @Test void closingDetachesZeroDelayTasksStillOnTheWheel() throws Exception {
+        try (GameTimer slow = new GameTimer(runtime, Duration.ofSeconds(30))) {
+            Scheduled pending = slow.after(GameContext.of(WORLD, 1), Duration.ZERO, context -> {});
+            slow.close();
+            assertDetached(pending);
+        }
+    }
+
     @Test void closingDrainsTheWheelBeforeItKeepsUnprocessedTimeouts() throws Exception {
         Scheduled pending = timer.after(GameContext.of(WORLD, 1), Duration.ofHours(1), context -> {});
         var field = GameTimer.class.getDeclaredField("wheel");
@@ -434,7 +483,7 @@ class GameTimerTest {
         assertEquals(1, wheel.pendingTimeouts());
         timer.close();
         assertEquals(0, wheel.pendingTimeouts(), "the stopped wheel retains every unprocessed timeout");
-        assertTrue(pending.isDone());
+        assertDetached(pending);
         assertFalse(pending.cancel());
     }
 

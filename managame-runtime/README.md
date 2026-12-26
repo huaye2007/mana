@@ -505,7 +505,10 @@ timer.close();
   the callback runs on the timer thread and must only do non-blocking cleanup. A periodic timer can fire again.
   Cancellation, overlap and periods missed by the wheel call neither `run` nor `refused`.
 - `GameTimer.close()` cancels pending deadlines and releases the wheel. A firing already handed to the runtime
-  may still run. Timers set after close come back cancelled and never fire.
+  may still run. Timers set after close come back cancelled and never fire. Calling `close()` on that timer's
+  wheel thread throws `IllegalStateException` and leaves the timer open for another thread to close.
+- A cancelled or completed `Scheduled` drops its Netty timeout so the handle cannot keep other tasks alive
+  through the stopped wheel.
 - A timer cancelled on its own route does not run afterwards. A firing cancelled while queued also skips task
   interceptors, so a cancelled timeout cannot answer its request through an interceptor. From another thread,
   a firing may be beginning as `cancel` returns.
@@ -706,9 +709,11 @@ public FullHttpResponse encodeFailure(int errorCode, String[] args) throws IOExc
   only a runtime shut down refuses too. A task that hands work to itself without end passes every limit too; `routes.max_pending` shows it.
 - `shutdown()` refuses tasks from outside and returns without waiting for tasks to finish. Concurrent calls start
   shutdown only once. Accepted tasks still run and may hand work on, and the
-  executors shut down once no domain has work left; `awaitTermination(timeout)` waits for that, and `close()` does both
-  and must not be called from a task. Close the entries (servers, RPC, timers and the like) before the runtime, so what
-  RPC callbacks bring back comes in while the runtime still takes it.
+  executors shut down once no domain has work left. `awaitTermination(timeout)` waits for that, and `close()` does both.
+  A game task or its failure callback may call `shutdown()` and check `isTerminated()` or `awaitTermination(Duration.ZERO)`.
+  Calling `close()` or waiting with a positive timeout after shutdown throws `IllegalStateException` there.
+  Close the entries (servers, RPC, timers and the like) before the runtime, so what RPC callbacks bring back
+  comes in while the runtime still takes it.
 - During shutdown the runtime checks each domain's live queues. Built-in executors stop scanning at the first
   unfinished task. Custom executors supply `pending()`. The runtime sends continuations, explicit handoffs and work
   submitted by a game task directly to `RouteExecutor.handOn`. Once the executor itself shuts down, both `execute`
@@ -789,8 +794,10 @@ the player's route counts twice in the player domain and once in the guild domai
 only when collected. On built-in executors, reading one pending gauge scans the queues and computes both
 values. The other gauge can reuse the result once within 10 ms of the scan finishing, in either order.
 Reading the same gauge again starts a fresh scan. Direct executor queries and shutdown always read live state.
-`close()` removes both gauges and any executor-backed counter. The refusal code
-distinguishes overload from shutdown.
+`close()` attempts to remove both gauges and any executor-backed counter for every domain. If registration
+fails, the runtime closes the meters already registered, including those of the unfinished domain.
+The first failure reaches the caller with later cleanup failures in `getSuppressed()`.
+The refusal code distinguishes overload from shutdown.
 
 ### Queue and execution warnings
 

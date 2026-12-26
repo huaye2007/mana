@@ -313,7 +313,8 @@ client.close();         // stops reconnecting and closes the connection
   pass your own `ChannelInitializer` (Netty's client `SslContext`, `WebSocketClientProtocolHandler` and so on).
 - A client selects one EventLoop for its connection and retries. Clients sharing a group take turns choosing
   workers. Closing a client cancels queued retries and closes any connection in progress, leaving a supplied
-  group running. Calling `close()` on a client-owned EventLoop throws before changing the client's state.
+  group running. Calling `close()` on the client's selected EventLoop throws `IllegalStateException` before
+  changing the connection or retry state. This also applies when the application supplies the EventLoop.
 
 ## Threads and resources
 

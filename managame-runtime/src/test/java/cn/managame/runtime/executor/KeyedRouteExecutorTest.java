@@ -171,7 +171,7 @@ class KeyedRouteExecutorTest {
         KeyedRouteExecutor executor = new KeyedRouteExecutor("test", 16, Duration.ofMillis(100), RouteExecutors.DEFAULT_MAX_KEYS);
         try {
             for (long key = 0; key < 1000; key++) runAndWait(executor, key);
-            eventually(() -> executor.queueCount() == 0, "queues idle past the timeout are dropped");
+            eventually(() -> executor.routes() == 0, "queues idle past the timeout are dropped");
             runAndWait(executor, 1); // a dropped key simply gets a new queue
         } finally {
             executor.shutdown();
@@ -285,7 +285,7 @@ class KeyedRouteExecutorTest {
         release.countDown();
         assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
         assertEquals(2, ran.get(), "every accepted task ran");
-        assertEquals(0, executor.queueCount());
+        assertEquals(0, executor.routes());
         assertThrows(GameRuntimeException.class, () -> executor.execute(1, () -> {}), "a drained key is refused as well");
     }
 

@@ -376,6 +376,24 @@ class GameRuntimeTest {
     }
 
     @ParameterizedTest(name = "{0}") @MethodSource("executors")
+    void aTaskCanQueryShutdownButCannotWaitForItself(String name, Supplier<RouteExecutor> executor) throws Exception {
+        BlockingQueue<Throwable> errors = new LinkedBlockingQueue<>();
+        try (GameRuntime runtime = GameRuntime.builder().domain(PLAYER, executor.get())
+                .errorHandler((context, cause) -> errors.add(cause)).build()) {
+            runtime.execute(GameContext.of(PLAYER, 1), context -> {
+                assertFalse(runtime.awaitTermination(Duration.ofSeconds(1)));
+                runtime.shutdown();
+                assertFalse(runtime.isTerminated());
+                assertFalse(runtime.awaitTermination(Duration.ZERO));
+                runtime.awaitTermination(Duration.ofMillis(50));
+                throw new AssertionError("the task was allowed to wait for itself");
+            });
+            assertTrue(errors.poll(5, TimeUnit.SECONDS) instanceof IllegalStateException);
+            assertTrue(runtime.awaitTermination(Duration.ofSeconds(5)));
+        }
+    }
+
+    @ParameterizedTest(name = "{0}") @MethodSource("executors")
     void anErrorHandlerCanShutDownButCannotWaitForItself(String name, Supplier<RouteExecutor> executor) throws Exception {
         AtomicReference<GameRuntime> self = new AtomicReference<>();
         CountDownLatch handled = new CountDownLatch(1);
@@ -383,6 +401,8 @@ class GameRuntimeTest {
             assertFalse(Context.hasCurrent());
             assertThrows(IllegalStateException.class, () -> self.get().close());
             self.get().shutdown();
+            assertFalse(self.get().isTerminated());
+            assertThrows(IllegalStateException.class, () -> self.get().awaitTermination(Duration.ofMillis(50)));
             handled.countDown();
         }).build();
         self.set(runtime);

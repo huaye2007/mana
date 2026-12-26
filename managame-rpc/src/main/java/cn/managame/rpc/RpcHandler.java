@@ -32,7 +32,8 @@ public interface RpcHandler {
      * is the node that sent it, for instance to call it back. Runs on the connection's EventLoop, in the order the
      * messages arrived on it, and must not block: hand the work to wherever the application runs its logic. The
      * message is released when this returns, so decode it here, or retain it to keep it longer and release it when
-     * done. Frames awaiting dispatch when the connection is replaced or the peer removed are dropped.
+     * done. Frames awaiting dispatch are dropped when the connection is replaced, the peer is removed
+     * or this node starts closing.
      * Work already dispatched can overlap a disconnect or restart. An exception thrown here fails a request
      * with RPC_HANDLER_ERROR, unless it was answered already. For a notify it is logged.
      */
@@ -46,7 +47,7 @@ public interface RpcHandler {
      *
      * <p>This and {@link #onDisconnected} never overlap for one peer and come in order. They run on the EventLoop of
      * the connection that changed and must not block: hand the work to wherever the application runs its logic.
-     * They may call, notify and answer any peer. An exception thrown here is logged. Nothing by default.
+     * They may call, notify and answer any peer. Failures of either callback are logged and counted. Nothing by default.
      */
     default void onConnected(RpcPeer rpcPeer) {}
 

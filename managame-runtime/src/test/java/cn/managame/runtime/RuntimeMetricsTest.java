@@ -7,6 +7,7 @@ import static cn.managame.FrameworkErrorCodes.SUCCESS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -82,6 +83,59 @@ class RuntimeMetricsTest {
     }
 
     private final Backend backend = new Backend();
+
+    @Test void failedRegistrationRollsBackMetersIncludingTheUnfinishedDomain() {
+        var registration = new IllegalStateException("registration failed");
+        var cleanup = new IllegalStateException("cleanup failed");
+        Backend broken = new Backend() {
+            int registrations;
+
+            @Override public Meter gauge(String name, DoubleSupplier value, String... tags) {
+                int index = ++registrations;
+                if (index == 6) throw registration; // the last gauge of the second domain
+                Meter meter = super.gauge(name, value, tags);
+                return () -> {
+                    meter.close();
+                    if (index == 1) throw cleanup;
+                };
+            }
+        };
+        var players = RouteExecutors.striped(1);
+        var world = RouteExecutors.striped(1);
+        try {
+            var builder = GameRuntime.builder().domain(PLAYER, players).domain(WORLD, world).metrics(broken);
+            assertSame(registration, assertThrows(IllegalStateException.class, builder::build));
+            assertEquals(List.of(cleanup), List.of(registration.getSuppressed()));
+            assertTrue(broken.gauges.isEmpty());
+        } finally {
+            players.shutdown();
+            world.shutdown();
+        }
+    }
+
+    @Test void aBrokenMeterCannotPreventTheRestFromClosingAcrossDomains() {
+        var first = new IllegalStateException("first");
+        var second = new IllegalStateException("second");
+        Backend broken = new Backend() {
+            int attempts;
+
+            @Override public Meter gauge(String name, DoubleSupplier value, String... tags) {
+                Meter meter = super.gauge(name, value, tags);
+                return () -> {
+                    meter.close();
+                    if (++attempts == 1) throw first;
+                    if (attempts == 2) throw second;
+                };
+            }
+        };
+        GameRuntime runtime = GameRuntime.builder().domain(PLAYER, RouteExecutors.striped(1))
+                .domain(WORLD, RouteExecutors.striped(1)).metrics(broken).build();
+        assertEquals(6, broken.gauges.size());
+        assertSame(first, assertThrows(IllegalStateException.class, runtime::close));
+        assertTrue(broken.gauges.isEmpty());
+        assertEquals(List.of(second), List.of(first.getSuppressed()));
+        assertTrue(runtime.isTerminated());
+    }
 
     @Test void stripedDomainsExposeCompletionsWithoutUpdatingAnExecutionCounter() throws Exception {
         String executions = "managame.runtime.tasks.executed";

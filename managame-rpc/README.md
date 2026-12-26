@@ -106,8 +106,8 @@ fails with `RPC_OVERLOADED` and a notify returns `NOT_WRITABLE`.
   An application usually writes such an adapter once and passes it to every call; it is also where to measure
   calls, as it is made when the call starts.
 - A callback never runs on the calling thread inside `call`, not even for a call that fails before it is sent:
-  that one runs on one of the node's dialing EventLoops, picked by the route key. It must not block, and an
-  exception it throws is only logged.
+  that one runs on one of the node's dialing EventLoops, picked by the route key. It must not block.
+  The node logs callback failures, including assertion errors, and continues delivering the remaining results.
 - **Waiting calls belong to the peer**, under request ids of its own, not to any connection. An answer ends its
   call on whichever connection of the instance it comes, so a call outlives the connection it went out on: when
   that connection drops while others stay up, the callee's answer takes one of them. **When the peer's last
@@ -245,7 +245,8 @@ come in order, on the EventLoop of the connection that changed, and must not blo
 answer any peer. Calls, notifies and answers take no lock. Further connections do not repeat `onConnected`.
 Check `connectionCount()` if the application needs all slots ready. During replacement, `onDisconnected` sees
 the departing incarnation and metadata with zero connections. Capture these values in the callback before
-handing work to another thread. An exception thrown from either callback is logged and counted.
+handing work to another thread. The node logs and counts failures of either callback. A failed disconnect
+callback does not interrupt pending calls' completion or peer cleanup.
 
 ### Starting up
 
@@ -322,7 +323,9 @@ answers what it was asked, and then calls `node.close()`.
   longer reach their callers. What was written before, such as the last answers, is flushed as each connection
   closes; only what a busy connection's socket cannot take at that moment is lost. It blocks until done; calling it
   again does nothing.
-  Once closing starts, a handshake still in authentication cannot register a new peer or its meters.
+  Once closing starts, the node discards frames awaiting dispatch, and `reply` releases new responses and
+  returns `INACTIVE`, even while sockets are still open. A handshake still in authentication cannot register
+  a new peer or its meters.
 
 ## Admission
 

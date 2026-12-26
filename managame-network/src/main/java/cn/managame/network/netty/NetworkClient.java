@@ -148,9 +148,12 @@ public final class NetworkClient implements AutoCloseable {
         return current.channel().close();
     }
 
-    /** Stops queued attempts and closes even a connecting channel. Never call on the client's own EventLoop. */
+    /**
+     * Stops queued attempts and closes even a connecting channel. On this client's EventLoop, including
+     * one supplied by the application, throws IllegalStateException before stopping the client.
+     */
     @Override public void close() {
-        if (ownedGroup != null && loop.inEventLoop()) throw new IllegalStateException("Cannot close a client on its own EventLoop");
+        if (loop.inEventLoop()) throw new IllegalStateException("Cannot close a client on its own EventLoop");
         try {
             ChannelFuture closing = stop();
             if (closing != null) closing.awaitUninterruptibly();

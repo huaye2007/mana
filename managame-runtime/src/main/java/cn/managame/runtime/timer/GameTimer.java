@@ -66,6 +66,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class GameTimer implements AutoCloseable {
     public static final Duration DEFAULT_TICK = Duration.ofMillis(10);
     private static final int WHEEL_SIZE = 512;
+    private static final ScopedValue<GameTimer> CURRENT_WHEEL = ScopedValue.newInstance();
     private static final System.Logger LOG = System.getLogger("cn.managame.runtime.timer");
     private static final long WARNING_INTERVAL = TimeUnit.SECONDS.toNanos(5);
     private final GameRuntime runtime;
@@ -82,7 +83,8 @@ public final class GameTimer implements AutoCloseable {
     public GameTimer(GameRuntime runtime, Duration tick) {
         this.runtime = Objects.requireNonNull(runtime, "runtime");
         if (tick.toMillis() < 1) throw new IllegalArgumentException("tick must be at least one millisecond");
-        wheel = new HashedWheelTimer(Thread.ofPlatform().inheritInheritableThreadLocals(false).name("game-timer").daemon().factory(),
+        wheel = new HashedWheelTimer(worker -> Thread.ofPlatform().inheritInheritableThreadLocals(false).name("game-timer")
+                .daemon().unstarted(() -> ScopedValue.where(CURRENT_WHEEL, this).run(worker)),
                 tick.toNanos(), TimeUnit.NANOSECONDS, WHEEL_SIZE, false, -1);
         unsubscribe = GameTime.onChange(this::clockChanged);
     }
@@ -194,8 +196,11 @@ public final class GameTimer implements AutoCloseable {
     /**
      * Cancels every timer; a firing already handed to the runtime may still run. A timer added afterwards is cancelled
      * as it is made and never fires, so a task still finishing while the application shuts down sets its timers as ever.
+     * A call on this timer's wheel thread throws IllegalStateException before changing its state.
      */
     @Override public void close() {
+        if (CURRENT_WHEEL.isBound() && CURRENT_WHEEL.get() == this)
+            throw new IllegalStateException("A timer cannot close its own wheel thread");
         HashedWheelTimer current = wheel;
         if (current == null) return;
         wheel = null;
@@ -204,7 +209,7 @@ public final class GameTimer implements AutoCloseable {
         // even for zero-delay tasks, which bypass pending.
         for (Firing<?> firing : pending) firing.cancel();
         for (Timeout timeout : current.stop())
-            if (timeout.task() instanceof Firing<?> firing) firing.state = Firing.CANCELLED;
+            if (timeout.task() instanceof Firing<?> firing) firing.cancel();
     }
 
     /** Clock setters only signal the wheel. Only its thread replaces timeouts or hands off due work. */
@@ -328,7 +333,8 @@ public final class GameTimer implements AutoCloseable {
         }
 
         synchronized void reschedule(Clock clock) {
-            if (state == ACTIVE && (timeout == null || timeout.cancel())) schedule(clock, clock.instant());
+            Timeout current = timeout;
+            if (state == ACTIVE && (current == null || current.cancel())) schedule(clock, clock.instant());
         }
 
         private void schedule(Clock clock, Instant now) {
@@ -349,14 +355,19 @@ public final class GameTimer implements AutoCloseable {
                 cancel();
                 return;
             }
+            Timeout next;
             try {
-                timeout = current.newTimeout(this, delayNanos, TimeUnit.NANOSECONDS);
+                next = current.newTimeout(this, delayNanos, TimeUnit.NANOSECONDS);
             } catch (IllegalStateException closed) { // the wheel takes none once stopped
                 cancel();
                 return;
             }
-            // A cancel racing with re-arming may have missed the new timeout.
-            if (state == CANCELLED) timeout.cancel();
+            timeout = next;
+            // Cancellation or a zero-delay firing can finish before newTimeout returns.
+            if (state != ACTIVE) {
+                timeout = null;
+                next.cancel();
+            }
         }
 
         @Override public void run(Timeout expired) {
@@ -433,7 +444,12 @@ public final class GameTimer implements AutoCloseable {
         }
 
         /** Cancellation wins until the firing starts, whether it runs or is refused. */
-        private boolean begin() { return once() ? STATE.compareAndSet(this, ACTIVE, FIRED) : state == ACTIVE; }
+        private boolean begin() {
+            if (!once()) return state == ACTIVE;
+            if (!STATE.compareAndSet(this, ACTIVE, FIRED)) return false;
+            timeout = null;
+            return true;
+        }
 
         @Override public void run(C context) throws Exception {
             try {
@@ -455,6 +471,7 @@ public final class GameTimer implements AutoCloseable {
             if (!STATE.compareAndSet(this, ACTIVE, CANCELLED)) return false;
             if (due != null || cron != null) pending.remove(this);
             Timeout current = timeout;
+            timeout = null;
             if (current != null) current.cancel();
             return true;
         }

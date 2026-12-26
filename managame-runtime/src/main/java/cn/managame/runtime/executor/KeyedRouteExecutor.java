@@ -157,9 +157,6 @@ final class KeyedRouteExecutor implements RouteExecutor {
                 + (maxKeys == RouteExecutors.DEFAULT_MAX_KEYS ? "" : ", maxKeys=" + maxKeys) + ")";
     }
 
-    /** Queues in the map, busy or idle. */
-    int queueCount() { return queues.size(); }
-
     KeyQueue queue(long key) { return queues.get(key); }
 
     static final class KeyQueue implements Runnable {
