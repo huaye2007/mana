@@ -11,8 +11,8 @@ import io.netty.channel.Channel;
  * <li>{@link #get} for every later callback, so the mapping may change during the connection's life, for
  * example to resume an existing session on a reconnecting client's channel. A channel get returns null for
  * receives no callbacks, and an exception on it closes it;</li>
- * <li>{@link #remove} right after onInActive. After it, get should return null, so nothing arrives after
- * onInActive.</li>
+ * <li>{@link #remove} right after onInActive or when a failed create left a mapping. After removal,
+ * get should return null, so no further callback reaches the application.</li>
  * </ul>
  * The server calls all three on the channel's EventLoop. The default, {@link #attribute()}, creates a
  * {@link NettyConnection} and keeps it in {@link NetworkAttributes#CONNECTION}.
@@ -27,7 +27,7 @@ public interface ConnectionMapper {
     /** The connection for {@code channel}; null before create, after remove, or to skip callbacks meanwhile. */
     Connection get(Channel channel);
 
-    /** Undoes what create set up, right after onInActive. */
+    /** Removes the mapping after onInActive or rolls back a mapping left by a failed create. */
     void remove(Channel channel);
 
     /**

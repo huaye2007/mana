@@ -63,10 +63,12 @@ AI 的 HTTP 基准包含 128 KiB 的 JSON 响应和同等大小的强类型 SSE 
 
 `CallLatency` 和 `CallPressure.roundTrip` 的单调用线程复用同一个回调和信号量。
 分配量包含调用线程等待应答的开销，跨版本比较时请使用同一份基准代码。
+`CallPressureBenchmark.rejectedBurst` 在对端等待表满时连发 256 次调用，计时到最后一次回调结束。每次回调都必须收到 `RPC_OVERLOADED`。
 
 用 `--include=CallBurst` 测试异步应答。`callers16` 和 `callers32` 测量并发下单次调用的延迟，应答为 64 字节。
 其他方法每次采样包含整批调用，直到所有回调结束。`largeReplies` 连发 128 个请求，每次应答 64 KiB，合计 8 MiB。
 `slowReader` 在此基础上暂停调用端读取，提交完再等 10 ms 恢复。`timeouts` 连发 1024 个超时为 40 ms 的请求，接收端不应答。
+`mixedReplies` 在同一条连接的八个 64 KiB 应答后安排一个 64 字节应答，统计整批九次调用的耗时。
 应答码或长度错误、回调缺失都会使测试失败。
 
 ## 运行

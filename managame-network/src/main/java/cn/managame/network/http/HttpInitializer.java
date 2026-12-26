@@ -56,7 +56,7 @@ public final class HttpInitializer extends ChannelInitializer<Channel> {
     private final HandlerChain front, application;
     private final HttpDispatchHandler dispatcher;
     private final ListenerMetrics metrics;
-    private final Counter tooLarge;
+    private final Counter[] responses = new Counter[STATUS_CLASSES.length];
 
     private HttpInitializer(Builder b) {
         ssl = b.ssl;
@@ -65,11 +65,9 @@ public final class HttpInitializer extends ChannelInitializer<Channel> {
         application = b.application.build();
         Metrics backend = GuardedMetrics.of(b.metrics, System.getLogger("cn.managame.network.http"));
         metrics = ListenerMetrics.of(backend, b.metricsName);
-        Counter[] responses = new Counter[STATUS_CLASSES.length];
         for (int i = 0; i < responses.length; i++)
             responses[i] = backend.counter("managame.network.http.responses", "listener", b.metricsName, "status", STATUS_CLASSES[i]);
-        tooLarge = responses[2];
-        dispatcher = new HttpDispatchHandler(b.handler, b.contextPath, metrics, responses);
+        dispatcher = new HttpDispatchHandler(b.handler, b.contextPath, metrics);
     }
 
     public static Builder http() { return new Builder(null); }
@@ -87,9 +85,9 @@ public final class HttpInitializer extends ChannelInitializer<Channel> {
         if (ssl != null) pipeline.addLast(PipelineNames.SSL, ssl.newHandler(channel.alloc()));
         pipeline.addLast(PipelineNames.HTTP_CODEC, new HttpServerCodec());
         pipeline.addLast(PipelineNames.HTTP_FLOW, new FlowControlHandler());
-        pipeline.addLast(PipelineNames.HTTP_EXCHANGE, new HttpExchangeGate());
+        pipeline.addLast(PipelineNames.HTTP_EXCHANGE, new HttpExchangeGate(responses));
         pipeline.addLast(PipelineNames.HTTP_KEEP_ALIVE, new HttpServerKeepAliveHandler());
-        pipeline.addLast(PipelineNames.HTTP_AGGREGATOR, new Aggregator(maxContentLength, tooLarge));
+        pipeline.addLast(PipelineNames.HTTP_AGGREGATOR, new Aggregator(maxContentLength));
         application.addTo(pipeline);
         pipeline.addLast(PipelineNames.HTTP_HANDLER, dispatcher);
     }
@@ -98,15 +96,9 @@ public final class HttpInitializer extends ChannelInitializer<Channel> {
 
     /** Closes after 413 and after a refused 100-continue, so no request body is left half read. */
     private static final class Aggregator extends HttpObjectAggregator {
-        private final Counter tooLarge;
-
-        Aggregator(int maxContentLength, Counter tooLarge) {
-            super(maxContentLength, true);
-            this.tooLarge = tooLarge;
-        }
+        Aggregator(int maxContentLength) { super(maxContentLength, true); }
 
         @Override protected void handleOversizedMessage(ChannelHandlerContext ctx, HttpMessage oversized) {
-            tooLarge.increment();
             FullHttpResponse response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1,
                     HttpResponseStatus.REQUEST_ENTITY_TOO_LARGE, Unpooled.EMPTY_BUFFER);
             HttpUtil.setContentLength(response, 0);

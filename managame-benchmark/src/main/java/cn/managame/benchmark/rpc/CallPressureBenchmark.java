@@ -1,9 +1,13 @@
 package cn.managame.benchmark.rpc;
 
+import static cn.managame.FrameworkErrorCodes.RPC_OVERLOADED;
+
 import cn.managame.rpc.RpcCallback;
+import cn.managame.rpc.RpcNode;
 import cn.managame.rpc.RpcRequest;
 import io.netty.buffer.Unpooled;
 import java.time.Duration;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -84,4 +88,32 @@ public class CallPressureBenchmark {
 
     @Benchmark @Threads(1) @BenchmarkMode(Mode.SampleTime) @OutputTimeUnit(TimeUnit.MICROSECONDS)
     public int roundTrip(Waiting waiting) throws InterruptedException { return waiting.fixture.roundTrip(); }
+
+    @State(Scope.Benchmark)
+    public static class Full {
+        private RpcFixture fixture;
+
+        @Setup public void start() throws Exception {
+            fixture = new RpcFixture(64, 1, false);
+            for (int i = 0; i < RpcNode.DEFAULT_MAX_PENDING_CALLS; i++)
+                fixture.peer.call(RpcRequest.of(RpcFixture.HOLD, Unpooled.EMPTY_BUFFER), Duration.ofMinutes(5), (r, s) -> {});
+            if (fixture.peer.pendingCount() != RpcNode.DEFAULT_MAX_PENDING_CALLS) throw new IllegalStateException("Peer not full");
+        }
+
+        @TearDown public void stop() { fixture.close(); }
+    }
+
+    /** All 256 local failures must reach their callbacks before starting the next burst. */
+    @Benchmark @Threads(1) @BenchmarkMode(Mode.SampleTime) @OutputTimeUnit(TimeUnit.MICROSECONDS)
+    public void rejectedBurst(Full full) throws InterruptedException {
+        CountDownLatch done = new CountDownLatch(256);
+        AtomicInteger failed = new AtomicInteger();
+        RpcCallback callback = (request, answer) -> {
+            if (answer.code() != RPC_OVERLOADED) failed.incrementAndGet();
+            done.countDown();
+        };
+        for (int i = 0; i < 256; i++) full.fixture.peer.call(full.fixture.request(i), callback);
+        if (!done.await(5, TimeUnit.SECONDS) || failed.get() != 0)
+            throw new IllegalStateException("Missing or unexpected overload callbacks");
+    }
 }

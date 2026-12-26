@@ -1,10 +1,12 @@
 package cn.managame.network.http;
 
+import cn.managame.metrics.Counter;
 import io.netty.channel.ChannelDuplexHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
 import io.netty.handler.codec.http.HttpResponse;
 import io.netty.handler.codec.http.HttpStatusClass;
+import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.LastHttpContent;
 
 /**
@@ -14,8 +16,10 @@ import io.netty.handler.codec.http.LastHttpContent;
  * such as 100 Continue, do not end an exchange.
  */
 final class HttpExchangeGate extends ChannelDuplexHandler {
-    /** Whether the response being written is final, so that its last part ends the exchange. */
-    private boolean finalResponse;
+    private final Counter[] responses;
+    private boolean resumeAfterLastContent;
+
+    HttpExchangeGate(Counter[] responses) { this.responses = responses; }
 
     @Override public void channelRead(ChannelHandlerContext ctx, Object message) {
         if (message instanceof LastHttpContent) ctx.channel().config().setAutoRead(false);
@@ -23,13 +27,17 @@ final class HttpExchangeGate extends ChannelDuplexHandler {
     }
 
     @Override public void write(ChannelHandlerContext ctx, Object message, ChannelPromise promise) {
-        if (message instanceof HttpResponse response)
-            finalResponse = response.status().codeClass() != HttpStatusClass.INFORMATIONAL;
-        if (finalResponse && message instanceof LastHttpContent) {
-            finalResponse = false;
+        if (message instanceof HttpResponse response) {
+            int index = response.status().code() / 100 - 2;
+            if (index >= 0 && index < responses.length) responses[index].increment();
+            // HttpServerKeepAliveHandler has already applied the request's close decision to the response.
+            resumeAfterLastContent = response.status().codeClass() != HttpStatusClass.INFORMATIONAL && HttpUtil.isKeepAlive(response);
+        }
+        if (resumeAfterLastContent && message instanceof LastHttpContent) {
+            resumeAfterLastContent = false;
             promise = promise.unvoid();
             promise.addListener(written -> {
-                if (written.isSuccess()) ctx.channel().config().setAutoRead(true);
+                if (written.isSuccess() && ctx.channel().isActive()) ctx.channel().config().setAutoRead(true);
             });
         }
         ctx.write(message, promise);

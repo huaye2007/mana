@@ -46,7 +46,7 @@ import org.openjdk.jmh.annotations.Warmup;
 @Warmup(iterations = 2, time = 1)
 @Measurement(iterations = 4, time = 1)
 public class CallBurstBenchmark {
-    private static final int SMALL = 64, LARGE = 65536, HOLD = 0;
+    private static final int SMALL = 64, LARGE = 65536, HOLD = 0, MIXED = -1;
     private static final Metadata ABOUT = Metadata.builder().put(MetadataKey.stringKey(1), "trace-1234567890")
             .put(MetadataKey.intKey(2), 2).put(MetadataKey.longKey(3), 123456L).build();
     private static final Duration EXPIRE = Duration.ofMillis(40);
@@ -91,6 +91,8 @@ public class CallBurstBenchmark {
     @Benchmark @Threads(16) public void callers16() throws Exception { send(1, SMALL, false); }
     @Benchmark @Threads(32) public void callers32() throws Exception { send(1, SMALL, false); }
     @Benchmark public void largeReplies() throws Exception { send(128, LARGE, false); }
+    /** A small response behind eight large responses on the same connection and worker. */
+    @Benchmark public void mixedReplies() throws Exception { send(9, MIXED, false); }
     @Benchmark public void slowReader() throws Exception { send(128, LARGE, true); }
     @Benchmark public void timeouts() throws Exception { send(1024, HOLD, false); }
 
@@ -99,15 +101,17 @@ public class CallBurstBenchmark {
         AtomicInteger failures = new AtomicInteger();
         RpcCallback callback = (sent, answer) -> {
             if (size == HOLD ? answer.code() != RPC_TIMEOUT :
-                    !answer.isSuccess() || answer.body().readableBytes() != size || answer.metadata().isEmpty())
+                    !answer.isSuccess() || answer.body().readableBytes() != sent.command() || answer.metadata().isEmpty())
                 failures.incrementAndGet();
             done.countDown();
         };
         Duration timeout = size == HOLD ? EXPIRE : RpcNode.DEFAULT_TIMEOUT;
         if (pause) channel.config().setAutoRead(false);
         try {
-            for (int i = 0; i < count; i++)
-                peer.call(RpcRequest.of(size, i, (byte) 1, 123456, ABOUT, request.retainedDuplicate()), timeout, callback);
+            for (int i = 0; i < count; i++) {
+                int bytes = size == MIXED ? (i == count - 1 ? SMALL : LARGE) : size;
+                peer.call(RpcRequest.of(bytes, i, (byte) 1, 123456, ABOUT, request.retainedDuplicate()), timeout, callback);
+            }
             if (pause) Thread.sleep(10);
         } finally {
             if (pause) channel.config().setAutoRead(true);

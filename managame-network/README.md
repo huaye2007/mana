@@ -96,10 +96,13 @@ protocol.addTo(clientChannel.pipeline());               // a client reuses the s
 
 Built-in reusable chains (`NetworkHandlers`):
 
-- `lengthFieldFraming(maxFrameLength)`: splits and frames messages with a 4-byte big-endian length prefix that
-  excludes itself; names `frame-decoder` / `frame-encoder`.
-- `readTimeout(Duration)`: closes a connection that receives nothing for that long (a heartbeat timeout); name
-  `read-timeout`.
+- `lengthFieldFraming(maxFrameLength)` uses a 4-byte big-endian prefix containing the body length.
+  The inbound limit includes the prefix and must be at least 4. For a 1 MiB body allow `(1 << 20) + 4`.
+  The outbound encoder only prepends the length. Check the peer's limit before sending.
+  The handlers are named `frame-decoder` and `frame-encoder`.
+- `readTimeout(Duration)` closes a connection after that much time without input at the handler named
+  `read-timeout`. With WebSocket, use `addFront` to count raw traffic including Ping frames, or `addLast`
+  to require application messages. The protocol handler answers Ping before it reaches `addLast`.
 
 Handler names are unique within one `ConnectionInitializer`, and the built-in names in `PipelineNames` are
 reserved.
@@ -143,8 +146,8 @@ itself:
 - `get(channel)`: every later callback (`onRead` / `onEvent` / `onException` / `onInActive`) gets its Connection
   through it, so the mapping may change while the connection lives. Null skips that callback and releases the
   message; the connection stays open.
-- `remove(channel)`: called right after `onInActive`, and must be implemented. Afterwards `get` should return
-  null, so that nothing follows `onInActive`.
+- `remove(channel)` runs right after `onInActive`. If `create` throws or returns null after publishing a
+  mapping, `remove` rolls it back before closing without either lifecycle callback. Afterwards `get` must return null.
 
 All three run on the channel's EventLoop. The framework keeps no connection state at all; whether a connection is
 established or gone is whatever `get` returns: before `create` and after `remove` there is nothing to call back,
@@ -240,8 +243,8 @@ NetworkServer http = NetworkServer.start(8080, admin);
 - Responses go out strictly in request order: once a request is read, the connection stops reading until its
   final response is written (interim responses such as 100 Continue do not count). Asynchronous answers and
   pipelined requests therefore never reorder.
-- Keep-alive is handled by Netty's `HttpServerKeepAliveHandler` from the `Connection` headers of requests and
-  responses; HTTP/1.0 is supported too.
+- Netty's `HttpServerKeepAliveHandler` handles keep-alive for HTTP/1.1 and HTTP/1.0. When either side
+  closes the exchange with `Connection: close`, subsequent pipelined requests never reach the handler.
 - Handlers in the `addLast` section see `FullHttpRequest`s and may answer some themselves (a health check, say),
   but must write one final response for every request they consume, or the connection never reads the next one.
 - HTTP/2 is not supported: internal services rarely gain from multiplexing, while h2c's two ways of starting plus
@@ -345,9 +348,8 @@ client.close();         // stops reconnecting and closes the connection
   `server.close()` closes only the listener. The application closes its connections and EventLoops.
 - A `NetworkServer` is bound when `start` returns; there is no "not started" state. A bind failure throws
   `NetworkException` (and shuts down threads the framework created).
-- `close()` must not be called on one of the server's EventLoops: Netty refuses to wait on the listener's own
-  thread, and waiting for the server's own threads to stop from one of them would deadlock, so the framework
-  refuses.
+- On the listener's EventLoop or any worker, including ones supplied by the application, `close()` throws
+  `IllegalStateException` before changing the server's state.
 
 ## Current scope
 
@@ -390,7 +392,7 @@ does not has no such handler and pays nothing per message.
 | `managame.network.bytes.read`, `managame.network.bytes.written` | counter | Bytes on the wire, TLS included |
 | `managame.network.handshakes.failed` | counter | TLS handshakes that failed, WebSocket handshakes that timed out |
 | `managame.network.exceptions` | counter | Exceptions on open connections, with the tag `kind`: `io`, `decode` or `other`, which includes what a handler threw |
-| `managame.network.http.responses` | counter | HTTP responses, with the tag `status`: `2xx`, `3xx`, `4xx` or `5xx` |
+| `managame.network.http.responses` | counter | Final responses submitted for writing, including those from `addLast` handlers and the aggregator, tagged `status` (`2xx`–`5xx`). Interim 1xx responses are excluded |
 | `managame.network.eventloop.pending_tasks` | gauge | Tasks waiting on the EventLoop furthest behind in a group, tagged `group`: above zero for long, its threads cannot keep up |
 | `managame.network.memory.direct_used` | gauge | Direct memory Netty's default allocator uses, in bytes |
 

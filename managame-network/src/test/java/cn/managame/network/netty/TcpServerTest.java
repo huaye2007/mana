@@ -101,6 +101,9 @@ class TcpServerTest {
             try (TestClient client = stringClient(server)) {
                 assertEquals("active", handler.next());
                 Connection connection = handler.connections.take();
+                boss.submit(() -> assertThrows(IllegalStateException.class, server::close)).sync();
+                worker.submit(() -> assertThrows(IllegalStateException.class, server::close)).sync();
+                assertTrue(server.isActive());
                 server.close();
                 assertFalse(server.isActive());
                 assertFalse(boss.isShuttingDown() || worker.isShuttingDown(), "the application's EventLoops keep running");
@@ -199,6 +202,18 @@ class TcpServerTest {
             assertEquals("exception:ReadTimeoutException", handler.next());
             assertEquals("inactive", handler.next());
             assertTrue(client.awaitClosed());
+        }
+    }
+
+    @Test void frameLimitIncludesTheLengthField() throws Exception {
+        assertThrows(IllegalArgumentException.class, () -> NetworkHandlers.lengthFieldFraming(3));
+        RecordingHandler handler = new RecordingHandler();
+        try (NetworkServer server = serve(ConnectionInitializer.tcp().addLast(NetworkHandlers.lengthFieldFraming(4)).handler(handler));
+             TestClient client = new TestClient(server.port(), p -> {})) {
+            assertEquals("active", handler.next());
+            client.send(Unpooled.buffer().writeInt(0).writeInt(1).writeByte(42));
+            assertEquals("read:", handler.next());
+            assertEquals("exception:TooLongFrameException", handler.next());
         }
     }
 
