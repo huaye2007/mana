@@ -8,8 +8,11 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.reflect.Field;
+import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Type;
+import java.lang.reflect.TypeVariable;
 import java.lang.reflect.UndeclaredThrowableException;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -65,15 +68,36 @@ public final class AnnotatedMethod {
     public static List<Method> methods(Object target, Class<? extends Annotation> annotation) {
         Objects.requireNonNull(target, "target");
         List<Method> found = new ArrayList<>();
-        Set<String> seen = new HashSet<>();
+        Set<Signature> seen = new HashSet<>();
+        Set<Signature> bridges = new HashSet<>();
         for (Class<?> type = target.getClass(); type != null && type != Object.class; type = type.getSuperclass()) {
-            for (Method method : type.getDeclaredMethods()) {
+            Method[] methods = type.getDeclaredMethods();
+            for (Method method : methods) {
                 if (method.isSynthetic() || method.isBridge() || !method.isAnnotationPresent(annotation)) continue;
-                if (seen.add(method.getName() + List.of(method.getParameterTypes()))) found.add(method);
+                Signature signature = new Signature(method);
+                if (!seen.add(signature)) continue;
+                if (bridges.contains(signature) && hasErasedParameter(method)) continue;
+                found.add(method);
             }
+            // Collect bridges after real methods so a covariant return cannot hide its own implementation.
+            for (Method method : methods)
+                if (method.isBridge()) bridges.add(new Signature(method));
         }
         found.sort(Comparator.comparing(Method::getName));
         return found;
+    }
+
+    private record Signature(String name, List<Class<?>> parameters) {
+        Signature(Method method) { this(method.getName(), List.of(method.getParameterTypes())); }
+    }
+
+    /** A visibility bridge for an inherited concrete overload must not hide it, even for an Object parameter. */
+    private static boolean hasErasedParameter(Method method) {
+        for (Type type : method.getGenericParameterTypes()) {
+            while (type instanceof GenericArrayType array) type = array.getGenericComponentType();
+            if (type instanceof TypeVariable<?>) return true;
+        }
+        return false;
     }
 
     private static AnnotatedMethod compile(GameRuntime runtime, Object target, Method method, String routeKey) {

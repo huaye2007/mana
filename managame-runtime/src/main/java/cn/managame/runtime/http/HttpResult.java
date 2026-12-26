@@ -1,6 +1,7 @@
 package cn.managame.runtime.http;
 
 import cn.managame.FrameworkErrorCodes;
+import io.netty.util.ReferenceCountUtil;
 import java.util.Objects;
 
 /**
@@ -20,4 +21,10 @@ public record HttpResult(int code, Object data, String msg) {
 
     /** A failure with {@code code}, one of the FrameworkErrorCodes or an application code, and its {@code msg}. */
     public static HttpResult fail(int code, String msg) { return new HttpResult(code, null, msg); }
+
+    /** Releases the payload of a discarded response, including a wrapped one. */
+    static void release(Object result) {
+        while (result instanceof HttpResult wrapped) result = wrapped.data();
+        ReferenceCountUtil.release(result);
+    }
 }

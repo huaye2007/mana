@@ -129,6 +129,7 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   another route uses `runtime.call(domain, key, task).then(onResult)`. Submit once with `then` in the original task.
   With `.then(onResult, onFailure)`, a target function that throws hands the original exception to `onFailure`
   on the caller's route and context. The game then answers the request. The target still reports the exception.
+  If queuing that callback fails, suppress the delivery failure on the target exception.
   An interceptor refusing the target skips both callbacks and fails the request as usual.
   The target task receives the route key. For an explicit target context use `runtime.call(target, task, onResult)`.
   Both forms run two `GameTask`s, one on the target route and one back on the caller's route with its original context.
@@ -146,6 +147,7 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   and a group keeps no context: each timer takes one as it is set, the calling task's or one passed with it, as every
   task goes to the runtime with its own. Cancelling a group's returned `Scheduled` from any thread removes only its
   own registration, even if the key has been reused. All timer types validate the domain and nonzero key before scheduling.
+  A timer firing cancelled while queued skips task interceptors as well as the task and its refusal callback.
   A late wheel attempts a periodic firing once, counts any further missed periods in one update and resumes
   at the first future time on the original schedule.
   A request is answered whether its task is accepted or refused. What runs around every task (a trace id in the logs,
@@ -175,6 +177,7 @@ These come from the maintainer. Follow them, and ask when a change would bend on
 - **Handlers are annotated and registered in batches at startup:** `@HandleMethod`, `@EventMethod`,
   `@HttpMethod`, placed by `@Domain`. A handler takes one message parameter, optionally preceded by its context.
   Dispatcher and EventBus match exact classes. Require concrete classes or arrays at registration.
+  Register a generic override once under its concrete signature. Keep inherited overloads visible.
   During routing, Dispatcher answers INVALID_ROUTE_KEY for IllegalArgumentException and logs and answers
   RUNTIME_EXECUTION_ERROR for other runtime exceptions. No task has started at that point.
   A `@HandleMethod` returns its `HandleResult` (`ok(data)`, `fail(code, args...)`), or is void when the answer
@@ -183,7 +186,8 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   `RUNTIME_EXECUTION_ERROR`. An `@HttpMethod` returns any result: an `HttpResult` (`code`, `data`, `msg`) for an API's
   common shape, a type of its own that the codec writes for a format the other side fixes, or a `FullHttpResponse`;
   its failures go to the codec's `encodeFailure` whatever it returns. Only the first HTTP answer may encode a
-  response. Release reference-counted duplicates. Game logic hands its failures up as it hands up
+  response. Release reference-counted duplicates and any data discarded by the basic codec on failure.
+  Game logic hands its failures up as it hands up
   its results and never throws them. Exceptions reach the error handler and fail the request with
   `RUNTIME_EXECUTION_ERROR` by default.
   Registrations are immutable once built. `@Cron` methods (registered with `GameTimer.register`) are the exception:

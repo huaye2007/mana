@@ -360,6 +360,24 @@ class HttpRoutesTest {
         return new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.CONTINUE, Unpooled.buffer(1));
     }
 
+    @Test void basicCodecReleasesOnlyTheDiscardedReferenceOnFailure() throws Exception {
+        var data = Unpooled.directBuffer(8).writeLong(1);
+        @Domain(value = WORLD, routeKey = 1) class Shop {
+            @HttpMethod("/buy") HttpResult buy(String item) {
+                return new HttpResult(SOLD_OUT, data.retain(), "sold out");
+            }
+        }
+        try {
+            serve(HttpRoutes.builder(runtime).register(List.of(new Shop())).build());
+            HttpResponse<String> response = send("POST", "/buy", "item");
+            assertEquals(500, response.statusCode());
+            assertEquals("sold out", response.body());
+            assertEquals(1, data.refCnt());
+        } finally {
+            if (data.refCnt() > 0) data.release(data.refCnt());
+        }
+    }
+
     @Test void onlyAVoidEndpointAnswersLater() throws Exception {
         @Domain(value = WORLD, routeKey = 1) class Forgetful { @HttpMethod("/forgets") String forgets(String body) { return null; } }
         serve(HttpRoutes.builder(runtime).register(List.of(new Forgetful())).build());

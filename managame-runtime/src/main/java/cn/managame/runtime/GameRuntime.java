@@ -9,6 +9,7 @@ import cn.managame.metrics.Meter;
 import cn.managame.metrics.Metrics;
 import cn.managame.runtime.executor.PendingTasks;
 import cn.managame.runtime.executor.RouteExecutor;
+import cn.managame.runtime.timer.Scheduled;
 import java.lang.System.Logger.Level;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -193,7 +194,8 @@ public final class GameRuntime implements AutoCloseable {
          * Queues the call once. A normal return, including null, goes to {@code onResult}. If the target
          * function throws, {@code onFailure} receives the original exception and takes responsibility for
          * answering the request. Either callback runs as a task on the caller's route with its original context.
-         * The target exception still reaches its interceptors and the runtime's error handler.
+         * The target exception still reaches its interceptors and the runtime's error handler. If queuing
+         * the failure callback throws, that exception is suppressed on the target exception.
          * An interceptor refusing the target skips both callbacks. A callback's own failure follows normal
          * task error handling.
          *
@@ -264,8 +266,12 @@ public final class GameRuntime implements AutoCloseable {
             try {
                 result = invoke(context);
             } catch (Throwable cause) {
-                if (onFailure == null) failRequest(back, cause);
-                else deliver(onFailure, cause);
+                try {
+                    if (onFailure == null) failRequest(back);
+                    else deliver(onFailure, cause);
+                } catch (Throwable delivery) {
+                    joined(cause, delivery);
+                }
                 throw cause;
             }
             deliver(onResult, result);
@@ -370,6 +376,8 @@ public final class GameRuntime implements AutoCloseable {
      * and last the refused of a task that did not run. All of them run whatever one throws.
      */
     private <C extends Context> void intercept(C context, GameTask<? super C> task) throws Exception {
+        // A timeout cancelled while queued must not let an interceptor answer its request.
+        if (task instanceof Scheduled timer && timer.isDone()) return;
         int entered = 0;
         Throwable failure = null;
         try {

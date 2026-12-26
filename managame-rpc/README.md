@@ -69,6 +69,9 @@ Node 1 can call node 2 back over the connections node 2 dialed: `world.peer(2).n
 | `peer.notify(notify)` | no answer; returns network's `WriteStatus`: `ACCEPTED`, `NOT_WRITABLE` when the connection is busy, `INACTIVE` when no connection is up, the peer was removed or the node closed |
 | `node.broadcast(peers, notify)` | one notify to each peer, all sharing one body; returns how many accepted it |
 
+If a broadcast reaches a null peer, it stops and throws `NullPointerException`. Earlier sends stand.
+The node releases its reference to the notify even on failure.
+
 ### Which connection
 
 A peer has as many connections as the dialing side opens, each in a slot of its own; both sides know every
@@ -393,6 +396,8 @@ For example, a 64 KiB reply costs four 16 KiB permits. Neither limit puts a hard
   - this node is closed;
   - the authenticator refuses it;
   - it is an older instance of a peer while a newer one is connected.
+- If either side cannot submit its handshake for writing, it closes that connection. The dialing side retries
+  as usual. A refused write cannot trigger `onConnected`, replace a live instance or fail that instance's pending calls.
 - **Heartbeat.** It is the dialing side's: every heartbeat interval (5 seconds by default) it sends a heartbeat,
   which the other side answers at once. Every interval of its own, each side looks at whether anything arrived
   since it last looked; nothing three times in a row closes the connection, such as one to a machine that went
@@ -440,7 +445,7 @@ For the node, with no tag but where said:
 | Metric | Kind | Tells |
 | --- | --- | --- |
 | `managame.rpc.bytes.read`, `managame.rpc.bytes.written` | counter | Bytes of RPC frames on all its connections |
-| `managame.rpc.handshakes.refused` | counter | Connections refused, with the tag `reason`: `protocol`, `version`, `identity`, `admission`, `instance` or `closed` |
+| `managame.rpc.handshakes.refused` | counter | The `reason` tag is `protocol`, `version`, `identity`, `admission`, `instance`, `write` (local handshake write refused) or `closed` |
 | `managame.rpc.connections.heartbeat_lost` | counter | Connections closed because nothing arrived for three heartbeat intervals |
 | `managame.rpc.timer.pending` | gauge | Timeouts waiting on the time wheel |
 | `managame.network.eventloop.pending_tasks` | gauge | Tasks waiting on the EventLoop furthest behind, tagged `group`: `rpc`, and `rpc-accept` when accepting runs on EventLoops of its own |

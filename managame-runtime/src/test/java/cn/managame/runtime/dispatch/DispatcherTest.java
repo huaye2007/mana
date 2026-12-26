@@ -137,6 +137,54 @@ class DispatcherTest {
 
     @AfterEach void stop() { runtime.close(); }
 
+    @Test void genericOverridesRegisterTheirConcreteMessageTypesOnly() throws Exception {
+        @Domain(PLAYER) abstract class Base<T> {
+            @HandleMethod abstract HandleResult handle(T message);
+        }
+        class Buyer extends Base<Buy> {
+            @Override @HandleMethod HandleResult handle(Buy buy) { return HandleResult.ok(buy.item()); }
+        }
+        class Seller extends Base<Sell> {
+            @Override @HandleMethod HandleResult handle(Sell sell) { return HandleResult.ok(sell.item()); }
+        }
+        @Domain(PLAYER) abstract class Batch<T> {
+            @HandleMethod abstract HandleResult handle(T[] messages);
+        }
+        class Buyers extends Batch<Buy> {
+            @Override @HandleMethod HandleResult handle(Buy[] buys) { return HandleResult.ok(buys.length); }
+        }
+        Dispatcher dispatcher = Dispatcher.builder(runtime).register(List.of(new Buyer(), new Seller(), new Buyers())).build();
+        dispatch(dispatcher, new Buy(3));
+        dispatch(dispatcher, new Sell(5));
+        dispatch(dispatcher, new Buy[]{new Buy(1)});
+        assertEquals("ok:3", answer());
+        assertEquals("ok:5", answer());
+        assertEquals("ok:1", answer());
+        dispatch(dispatcher, new Object());
+        assertEquals("fail:" + HANDLER_NOT_FOUND, answer());
+        dispatch(dispatcher, new Object[0]);
+        assertEquals("fail:" + HANDLER_NOT_FOUND, answer());
+        assertTrue(errors.isEmpty(), errors.toString());
+    }
+
+    @Domain(PLAYER)
+    static class Parent {
+        @HandleMethod public HandleResult handle(Object message) { return HandleResult.ok("inherited"); }
+        @HandleMethod public Object handle(Sell message) { return HandleResult.ok("parent"); }
+    }
+
+    public static class Child extends Parent {
+        @Override @HandleMethod public HandleResult handle(Sell message) { return HandleResult.ok("child"); }
+    }
+
+    @Test void aCovariantOverrideKeepsTheInheritedOverload() throws Exception {
+        Dispatcher dispatcher = Dispatcher.builder(runtime).register(List.of(new Child())).build();
+        dispatch(dispatcher, new Object());
+        dispatch(dispatcher, new Sell(5));
+        assertEquals("ok:inherited", answer());
+        assertEquals("ok:child", answer());
+    }
+
     @Test void eachMessageRunsInItsHandlersDomainActingForTheSource() throws Exception {
         Dispatcher dispatcher = dispatcher();
         dispatch(dispatcher, new Buy(5));

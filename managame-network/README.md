@@ -145,8 +145,9 @@ itself:
   a new object or return an existing one (resuming a session after a reconnect, say). Throwing or returning null
   closes the connection without `onActive`.
 - `get(channel)`: every later callback (`onRead` / `onEvent` / `onException` / `onInActive`) gets its Connection
-  through it, so the mapping may change while the connection lives. Null skips that callback and releases the
-  message; the connection stays open.
+  through it, so the mapping may change while the connection lives. A pipeline exception looks up the
+  connection once and passes that result to `onException`. A null mapping skips the callback. Messages are
+  still released, and a pipeline exception with no mapping closes the channel.
 - `remove(channel)` runs right after `onInActive`. If `create` throws or returns null after publishing a
   mapping, `remove` rolls it back before closing without either lifecycle callback. Afterwards `get` must return null.
 

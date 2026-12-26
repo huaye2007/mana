@@ -108,8 +108,8 @@ runtime.call(PLAYER, 1002L, playerService::getLevel)
   the runtime's `errorHandler` still see the exception. A callback that throws follows normal task error handling.
 - An interceptor refusing the target skips both callbacks and fails the request with `RUNTIME_EXECUTION_ERROR`.
   Invalid routes still throw synchronously.
-- If the default failure reply throws, the error handler receives the original exception with the reply exception
-  in `getSuppressed()`.
+- If sending the default failure reply or queuing `onFailure` throws, the error handler receives the original
+  target exception with the delivery exception in `getSuppressed()`.
 
 Use `runtime.execute(context, task)` when the result needs no further handling on the original route. On a virtual-thread
 route, a blocking call such as a database query holds up only its own key, so the task can call it directly.
@@ -230,7 +230,9 @@ registrations do not change afterwards.
 
 A handler usually takes just the message. `@HandleMethod` and `@EventMethod` match its exact runtime class.
 Registration accepts concrete classes and arrays, and rejects primitives, interfaces and abstract classes.
-Use `Integer` for an integer message. HTTP matches by verb and path,
+Use `Integer` for an integer message. Annotate a generic handler's concrete override to register its specific message
+type. The compiler's bridge method and the overridden superclass method add no extra registration.
+HTTP matches by verb and path,
 so a codec can supply a boxed value for a primitive parameter. A handler that reads its context or answers
 later takes the context before the message.
 A `@HandleMethod` returns a `HandleResult`, or is void when it answers later through its context. An `@HttpMethod`
@@ -504,8 +506,9 @@ timer.close();
   Cancellation, overlap and periods missed by the wheel call neither `run` nor `refused`.
 - After `close()` a timer can still be set: it comes back cancelled and never fires, so a task still finishing while
   the application shuts down is not failed by a timer closed before it.
-- A timer cancelled on its own route does not run afterwards, even when a firing already waits there, so a task closing
-  a dungeon can cancel its tick and be done. From another thread, a firing may be beginning as `cancel` returns.
+- A timer cancelled on its own route does not run afterwards. A firing cancelled while queued also skips task
+  interceptors, so a cancelled timeout cannot answer its request through an interceptor. From another thread,
+  a firing may be beginning as `cancel` returns.
 
 ### Timers by key
 
@@ -636,8 +639,9 @@ NetworkServer.start(8080, HttpInitializer.http().contextPath("/admin").handler(r
 gets the request itself and a `FullHttpResponse` result is sent as is: neither goes through the codec, whichever it
 is. `HttpCodec.basic()`, the default, reads a `String` parameter as the UTF-8 body and `byte[]` as its bytes, and
 writes text as UTF-8 `text/plain`, `byte[]` / `ByteBuf` as `application/octet-stream`, and an `HttpResult` as its
-data, or, when it failed, as a failure with its msg as text; `build()` rejects endpoints taking anything else. For
-JSON, implement it with your library:
+data on success. On failure the basic codec writes `msg` as text and releases its reference to any discarded
+reference-counted data such as a `ByteBuf`. With this codec, `build()` rejects unsupported argument types.
+For JSON, the application can implement the codec with its own library.
 
 ```java
 class JsonCodec implements HttpCodec {

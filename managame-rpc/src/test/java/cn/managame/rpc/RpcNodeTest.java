@@ -53,6 +53,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -279,6 +280,16 @@ class RpcNodeTest {
         assertEquals(2, world.broadcast(world.peers(), RpcNotify.of(NOTE, body)));
         assertEquals(List.of("first notified news from 1", "second notified news from 1"), sorted(next(seen), next(seen)));
         await(() -> body.refCnt() == 0);
+    }
+
+    @Test void aMissingBroadcastTargetDoesNotRetainTheBody() throws Exception {
+        RpcPeer peer = connect(1);
+        ByteBuf body = text("news");
+        assertThrows(NullPointerException.class,
+                () -> game.broadcast(Arrays.asList(peer, game.peer(99), peer), RpcNotify.of(NOTE, body)));
+        assertEquals("world notified news from 2", next(seen));
+        await(() -> body.refCnt() == 0);
+        assertTrue(seen.isEmpty());
     }
 
     @Test void failuresReachTheCallbackAsCodes() throws Exception {
@@ -807,6 +818,70 @@ class RpcNodeTest {
         RpcPeer refusing = picky.createPeer(1, at(world));
         sleep(200);
         assertFalse(refusing.isConnected(), "the dialing side refuses the dialed node");
+    }
+
+    @Test void aRefusedHandshakeReplyCannotConnectOrReplaceAPeer() throws Exception {
+        AtomicInteger attempts = new AtomicInteger();
+        Backend metrics = new Backend();
+        world = start(node(1, "world").listen(LOOPBACK).metrics(metrics).authenticator((connection, id, metadata) -> {
+            if (attempts.incrementAndGet() != 2)
+                ((NettyConnection) connection).channel().unsafe().outboundBuffer().setUserDefinedWritability(1, false);
+            return true;
+        }));
+        try (Socket first = socket(world)) {
+            writeHandshake(first, RpcCodec.VERSION, 2, 0, 1);
+            assertEquals(-1, first.getInputStream().read());
+            assertTrue(events.isEmpty());
+            assertNull(world.peer(2));
+        }
+        game = start(node(2, "game").metadata(Metadata.empty().with(SERVICE, 10)));
+        RpcPeer dialed = game.createPeer(1, at(world));
+        await(dialed::isConnected);
+        assertEquals(List.of("game connected 1 with 1", "world connected 2 with 1"), sorted(next(events), next(events)));
+        RpcPeer peer = world.peer(2);
+        peer.call(RpcRequest.of(HOLD, text("waiting")), Duration.ofSeconds(10), recorder());
+        Held request = next(held);
+        try (Socket replacement = socket(world)) {
+            writeHandshake(replacement, RpcCodec.VERSION, 2, 0, 1, game.incarnation() + 1);
+            assertEquals(-1, replacement.getInputStream().read());
+        }
+        assertEquals(2, metrics.count("managame.rpc.handshakes.refused", "reason", "write"));
+        assertEquals(game.incarnation(), peer.incarnation());
+        assertEquals(10, peer.metadata().get(SERVICE));
+        assertTrue(events.isEmpty());
+        assertEquals(1, peer.pendingCount());
+        dialed.reply(request.connection(), RpcResponse.of(request.requestId(), text("kept")));
+        assertEquals("ok kept", next(answers));
+    }
+
+    @Test void aRefusedInitialHandshakeClosesAndRedials() throws Exception {
+        EventLoopGroup workers = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+        closeables.add(() -> workers.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly());
+        AtomicInteger attempts = new AtomicInteger();
+        Bootstrap bootstrap = new Bootstrap().group(workers).channelFactory(() -> {
+            NioSocketChannel channel = new NioSocketChannel();
+            if (attempts.incrementAndGet() == 1) channel.pipeline().addLast(new ChannelInboundHandlerAdapter() {
+                @Override public void channelActive(ChannelHandlerContext ctx) {
+                    ctx.channel().unsafe().outboundBuffer().setUserDefinedWritability(1, false);
+                    ctx.fireChannelActive();
+                }
+            });
+            return channel;
+        });
+        game = start(node(2, "game").bootstrap(bootstrap));
+        try (ServerSocket listener = new ServerSocket(0, 2, LOOPBACK.getAddress())) {
+            listener.setSoTimeout(5000);
+            game.createPeer(1, new InetSocketAddress(LOOPBACK.getAddress(), listener.getLocalPort()));
+            try (Socket first = listener.accept()) {
+                first.setSoTimeout(3000);
+                assertEquals(-1, first.getInputStream().read());
+            }
+            try (Socket retry = listener.accept()) {
+                retry.setSoTimeout(3000);
+                assertEquals(0, readFrame(new DataInputStream(retry.getInputStream()))[0]);
+            }
+            assertTrue(events.isEmpty());
+        }
     }
 
     @Test void handshakesAreChecked() throws Exception {

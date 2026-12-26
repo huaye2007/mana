@@ -1,6 +1,8 @@
 package cn.managame.runtime;
 
+import static cn.managame.FrameworkErrorCodes.ROUTE_EXECUTOR_CLOSED;
 import static cn.managame.FrameworkErrorCodes.RUNTIME_EXECUTION_ERROR;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
@@ -277,6 +279,31 @@ class GameRuntimeCallTest {
         runtime.close();
         assertEquals(List.of("already queued", "failure"), ran);
         assertEquals(List.of(target, callback), errors);
+    }
+
+    @Test void aClosedReturnRouteCannotHideTheTargetFailure() {
+        // A custom executor with the default pending() can still be running when the caller's route closes.
+        record Unreported(RouteExecutor worker) implements RouteExecutor {
+            @Override public void execute(long key, Runnable task) { worker.execute(key, task); }
+            @Override public void handOn(long key, Runnable task) { worker.handOn(key, task); }
+            @Override public void shutdown() { worker.shutdown(); }
+            @Override public boolean awaitTermination(long timeout, TimeUnit unit) throws InterruptedException {
+                return worker.awaitTermination(timeout, unit);
+            }
+        }
+        RouteExecutor caller = RouteExecutors.striped(1);
+        runtime = GameRuntime.builder().domain(PLAYER, caller).domain(2, new Unreported(RouteExecutors.striped(1)))
+                .errorHandler((context, cause) -> errors.add(cause)).build();
+        var original = new IllegalStateException("lookup failed");
+        runtime.execute(ME, context -> runtime.call(2, 1, key -> {
+            assertDoesNotThrow(() -> assertTrue(caller.awaitTermination(5, TimeUnit.SECONDS)));
+            throw original;
+        }).then(value -> ran.add("result"), cause -> ran.add("failure")));
+        runtime.close();
+        assertTrue(ran.isEmpty());
+        assertEquals(List.of(original), errors);
+        assertEquals(1, original.getSuppressed().length);
+        assertEquals(ROUTE_EXECUTOR_CLOSED, ((GameRuntimeException) original.getSuppressed()[0]).errorCode());
     }
 
     @Test void aBrokenReplyCannotHideTheTargetFailure() {

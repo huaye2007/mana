@@ -100,11 +100,14 @@ final class ConnectionBridge extends ChannelInboundHandlerAdapter {
      * its own, hundreds on a busy connection, and onInActive says all there is to say.
      */
     @Override public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
-        if (ctx.channel().isActive() && mapper.get(ctx.channel()) != null) {
-            report(ctx, cause);
-            return;
+        if (ctx.channel().isActive()) {
+            Connection connection = mapper.get(ctx.channel());
+            if (connection != null) {
+                report(ctx, connection, cause);
+                return;
+            }
+            metrics.exception(cause);
         }
-        if (ctx.channel().isActive()) metrics.exception(cause);
         if (LOG.isLoggable(Level.DEBUG))
             LOG.log(Level.DEBUG, "Exception on a connection that is not up; peer=" + ctx.channel().remoteAddress() + "; " + cause);
         ctx.close();
@@ -132,9 +135,15 @@ final class ConnectionBridge extends ChannelInboundHandlerAdapter {
 
     /** To onException of the mapped connection; logged when there is none or onException itself fails. */
     private void report(ChannelHandlerContext ctx, Throwable cause) {
+        Connection connection = null;
+        try { connection = mapper.get(ctx.channel()); }
+        catch (Throwable error) { cause.addSuppressed(error); }
+        report(ctx, connection, cause);
+    }
+
+    private void report(ChannelHandlerContext ctx, Connection connection, Throwable cause) {
         metrics.exception(cause);
         try {
-            Connection connection = mapper.get(ctx.channel());
             if (connection != null) {
                 handler.onException(connection, cause);
                 return;
