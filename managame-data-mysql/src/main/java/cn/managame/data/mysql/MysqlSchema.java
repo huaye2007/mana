@@ -4,6 +4,7 @@ import static cn.managame.FrameworkErrorCodes.DATA_LOAD_FAILED;
 import static cn.managame.data.mysql.Jdbc.columnList;
 
 import cn.managame.data.DataException;
+import cn.managame.data.mysql.annotation.Column;
 import cn.managame.data.spi.EntityType;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
@@ -22,6 +23,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import javax.sql.DataSource;
 
@@ -60,10 +62,11 @@ final class MysqlSchema {
             if (!indexes.contains(new Index(true, List.of(primary))))
                 throw new DataException(DATA_LOAD_FAILED, "Table " + table + " needs a primary or unique key on @Id column "
                         + id.name + " alone", null);
-            checkDefinitions(connection, table, columns, stringKeys);
+            Map<String, String> targets = create ? textTargets(columns, indexes) : Map.of();
+            prepareDefinitions(connection, table, columns, stringKeys, targets);
             if (create && addMissingColumns(connection, table, columns, existing, stringKeys)) {
                 readColumns(connection, table, columnList(columns), keys);
-                checkDefinitions(connection, table, columns, stringKeys);
+                prepareDefinitions(connection, table, columns, stringKeys, Map.of());
             }
 
             if (!groups.isEmpty()) checkGroupIndex(connection, table, indexes, groups, create);
@@ -77,7 +80,7 @@ final class MysqlSchema {
     static void checkColumnsExist(DataSource dataSource, String table, List<MysqlColumn> columns) {
         try (Connection connection = dataSource.getConnection()) {
             readColumns(connection, table, columnList(columns), keys(columns));
-            checkDefinitions(connection, table, columns, Set.of());
+            prepareDefinitions(connection, table, columns, Set.of(), Map.of());
         } catch (SQLException e) {
             throw new DataException(DATA_LOAD_FAILED, "cannot read table " + table, e);
         }
@@ -149,31 +152,108 @@ final class MysqlSchema {
         return true;
     }
 
-    private static void checkDefinitions(Connection connection, String table, List<MysqlColumn> columns,
-                                         Set<String> stringKeys) throws SQLException {
+    /** Only an explicit text type on an ordinary String field can request a wider column. */
+    private static Map<String, String> textTargets(List<MysqlColumn> columns, List<Index> indexes) {
+        Map<String, String> targets = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (MysqlColumn column : columns) {
+            if (column.key || column.field.type() != String.class) continue;
+            Column annotation = column.field.field().getAnnotation(Column.class);
+            if (annotation == null || annotation.type().isBlank()) continue;
+            String target = annotation.type().strip().toUpperCase(Locale.ROOT);
+            if (textRank(target) > 0) targets.put(column.name, target);
+        }
+        for (Index index : indexes) for (String name : index.columns) targets.remove(name);
+        return targets;
+    }
+
+    private static final Pattern VARCHAR = Pattern.compile("VARCHAR\\s*\\(\\s*([0-9]{1,5})\\s*\\)");
+
+    /** Only the order matters. Every legal MySQL VARCHAR fits in TEXT with the same character set. */
+    private static int textRank(String type) {
+        return switch (type) {
+            case "TEXT" -> 65_536;
+            case "MEDIUMTEXT" -> 65_537;
+            case "LONGTEXT" -> 65_538;
+            default -> {
+                var match = VARCHAR.matcher(type);
+                int length = match.matches() ? Integer.parseInt(match.group(1)) : -1;
+                yield length <= 65_535 ? length : -1;
+            }
+        };
+    }
+
+    /** Check the entire table before executing any widening. MySQL can rebuild once for all changes. */
+    private static void prepareDefinitions(Connection connection, String table, List<MysqlColumn> columns,
+                                           Set<String> stringKeys, Map<String, String> targets) throws SQLException {
         Set<String> primitives = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         for (MysqlColumn column : columns) if (column.field.type().isPrimitive()) primitives.add(column.name);
-        if (primitives.isEmpty() && stringKeys.isEmpty()) return;
+        if (primitives.isEmpty() && stringKeys.isEmpty() && targets.isEmpty()) return;
         DatabaseMetaData metadata = connection.getMetaData();
         boolean mysql = "MySQL".equals(metadata.getDatabaseProductName());
+        List<String> changes = new ArrayList<>();
         try (Statement statement = mysql ? connection.createStatement() : null;
-             ResultSet rows = mysql ? statement.executeQuery("SHOW FULL COLUMNS FROM " + MysqlColumn.quote(table))
+             ResultSet rows = mysql ? statement.executeQuery("SELECT COLUMN_NAME, COLUMN_TYPE, COLUMN_DEFAULT AS COLUMN_DEF,"
+                     + " IS_NULLABLE, CHARACTER_SET_NAME, COLLATION_NAME, COLUMN_COMMENT, EXTRA,"
+                     + " FIND_IN_SET('NO_BACKSLASH_ESCAPES', @@SESSION.sql_mode) AS no_escapes"
+                     + " FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = '" + table + "'")
                      : metadata.getColumns(connection.getCatalog(), connection.getSchema(), table, null)) {
             while (rows.next()) {
                 if (!mysql && !table.equalsIgnoreCase(rows.getString("TABLE_NAME"))) continue;
-                String name = rows.getString(mysql ? "Field" : "COLUMN_NAME");
+                String name = rows.getString("COLUMN_NAME");
                 if (primitives.contains(name)) {
-                    String value = rows.getString(mysql ? "Default" : "COLUMN_DEF");
+                    String value = rows.getString("COLUMN_DEF");
                     if (value == null || value.equalsIgnoreCase("NULL"))
                         throw new DataException(DATA_LOAD_FAILED, "Primitive column " + table + "." + name + " needs a non-null DEFAULT", null);
                 }
-                if (!stringKeys.contains(name)) continue;
-                if (!"utf8mb4_0900_bin".equalsIgnoreCase(rows.getString("Collation"))
-                        || rows.getString("Type").toLowerCase(Locale.ROOT).startsWith("char("))
+                if (stringKeys.contains(name) && (!"utf8mb4_0900_bin".equalsIgnoreCase(rows.getString("COLLATION_NAME"))
+                        || rows.getString("COLUMN_TYPE").toLowerCase(Locale.ROOT).startsWith("char(")))
                     throw new DataException(DATA_LOAD_FAILED, "String lookup key " + table + "." + name
                             + " needs a variable-length column with utf8mb4_0900_bin collation", null);
+                String target = targets.get(name);
+                if (target == null) continue;
+                if (mysql) {
+                    int rank = textRank(rows.getString("COLUMN_TYPE").toUpperCase(Locale.ROOT));
+                    if (rank < 0 || rank >= textRank(target)) continue;
+                    String extra = rows.getString("EXTRA");
+                    if (extra.isEmpty() || extra.equals("DEFAULT_GENERATED"))
+                        changes.add("MODIFY COLUMN " + MysqlColumn.quote(name) + " " + target + attributes(rows, target));
+                } else if (rows.getInt("DATA_TYPE") == Types.VARCHAR && rows.getInt("COLUMN_SIZE") < textRank(target)
+                        && !"YES".equals(rows.getString("IS_GENERATEDCOLUMN"))) {
+                    // H2 exposes the TEXT family as an unbounded VARCHAR and keeps attributes with SET DATA TYPE.
+                    changes.add("ALTER COLUMN " + MysqlColumn.quote(name) + " SET DATA TYPE " + target);
+                }
             }
         }
+        if (changes.isEmpty()) return;
+        String alter = "ALTER TABLE " + MysqlColumn.quote(table) + " ";
+        if (mysql) execute(connection, alter + String.join(", ", changes));
+        else for (String change : changes) execute(connection, alter + change);
+        LOG.log(System.Logger.Level.INFO, "Widened text columns in " + table + " (" + changes.size() + ")");
+    }
+
+    /** MODIFY COLUMN drops attributes omitted from the definition. Keep the database's values. */
+    private static String attributes(ResultSet row, String target) throws SQLException {
+        String sql = " CHARACTER SET " + row.getString("CHARACTER_SET_NAME") + " COLLATE " + row.getString("COLLATION_NAME");
+        if ("NO".equals(row.getString("IS_NULLABLE"))) sql += " NOT NULL";
+        boolean escapes = !row.getBoolean("no_escapes");
+        String value = row.getString("COLUMN_DEF");
+        if (value != null) {
+            if ("DEFAULT_GENERATED".equals(row.getString("EXTRA"))) {
+                // MySQL escapes quotes and backslashes in the metadata for default expressions.
+                sql += " DEFAULT (" + value.replace("\\'", "'").replace("\\\"", "\"").replace("\\\\", "\\") + ")";
+            } else {
+                String literal = quoted(value, escapes);
+                sql += " DEFAULT " + (target.endsWith("TEXT") ? "(" + literal + ")" : literal);
+            }
+        }
+        String comment = row.getString("COLUMN_COMMENT");
+        if (!comment.isEmpty()) sql += " COMMENT " + quoted(comment, escapes);
+        return sql;
+    }
+
+    private static String quoted(String value, boolean escapes) {
+        if (escapes) value = value.replace("\\", "\\\\");
+        return "'" + value.replace("'", "''") + "'";
     }
 
     private static void checkGroupIndex(Connection connection, String table, List<Index> indexes,
@@ -222,10 +302,8 @@ final class MysqlSchema {
             while (rows.next()) {
                 String name = rows.getString(mysql ? "Key_name" : "INDEX_NAME"), column = rows.getString("COLUMN_NAME");
                 if (name == null) continue;
-                if (!rows.getBoolean("NON_UNIQUE")) {
-                    unique.add(name);
-                    if (mysql && rows.getObject("Sub_part") != null) column = null;
-                }
+                // A prefix still makes the column indexed, but cannot identify an id on its own.
+                if (!rows.getBoolean("NON_UNIQUE") && (!mysql || rows.getObject("Sub_part") == null)) unique.add(name);
                 int position = rows.getInt(mysql ? "Seq_in_index" : "ORDINAL_POSITION");
                 columns.computeIfAbsent(name, ignored -> new TreeMap<>()).put(position,
                         column == null ? "" : column.toLowerCase(Locale.ROOT));

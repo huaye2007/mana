@@ -528,6 +528,56 @@ class MysqlSchemaTest {
         assertEquals(List.of(List.of(7L, "old", 1)), database.rows("SELECT id, name, level FROM hero"));
     }
 
+    @Table(name = "profile")
+    static class WideProfile {
+        @Id long id;
+        @Column(name = "display_name", type = "varchar(1024)") String name;
+        @Column(type = "VARCHAR(12)") String title;
+        @Column(type = "TEXT") String description;
+        @Column(type = "TEXT") String tag;
+        String note;
+    }
+
+    @Table(name = "labels")
+    static class Label {
+        @Id @Column(type = "VARCHAR(32)") String id;
+        @GroupKey @Column(type = "VARCHAR(32)") String owner;
+        @MapKey @Column(type = "VARCHAR(32)") String slot;
+        @Column(type = "TEXT") String fixed;
+    }
+
+    @Test
+    void leavesKeysAndOtherTypesAloneEvenWithoutAnIndex() {
+        database.execute("CREATE TABLE labels (id VARCHAR(8) PRIMARY KEY, owner VARCHAR(8) NOT NULL,"
+                + " slot VARCHAR(8) NOT NULL, fixed CHAR(8))");
+        new MysqlEntityMapper(database).prepare(EntityType.of(Label.class, true));
+        assertEquals(List.of(List.of(4L)), database.rows("SELECT COUNT(*) FROM information_schema.columns"
+                + " WHERE table_name = 'labels' AND character_maximum_length = 8"));
+    }
+
+    @Test
+    void widensOnlyExplicitUnindexedTextAndNeverShrinks() {
+        database.execute("CREATE TABLE profile (id BIGINT DEFAULT 0 PRIMARY KEY, display_name VARCHAR(64) NOT NULL DEFAULT 'new',"
+                + " title VARCHAR(128), description VARCHAR(12), tag VARCHAR(16), note VARCHAR(8))");
+        database.execute("CREATE INDEX tags ON profile (note, tag)");
+        database.execute("INSERT INTO profile VALUES (1, 'old', REPEAT('a', 128), 'bio', 'tag', 'note')");
+        EntityType type = EntityType.of(WideProfile.class);
+        String lengths = "SELECT character_maximum_length FROM information_schema.columns WHERE table_name = 'profile'"
+                + " AND column_name IN ('display_name', 'title', 'tag', 'note') ORDER BY ordinal_position";
+        MysqlEntityMapper.builder(database).createMissing(false).build().prepare(type);
+        assertEquals(List.of(List.of(64L), List.of(128L), List.of(16L), List.of(8L)), database.rows(lengths));
+        new MysqlEntityMapper(database).prepare(type);
+        database.execute("INSERT INTO profile (id, description) VALUES (2, REPEAT('a', 5000))");
+        database.execute("INSERT INTO profile (id, display_name) VALUES (3, REPEAT('b', 1024))");
+        new MysqlEntityMapper(database).prepare(type);
+        assertEquals(List.of(List.of(1024L), List.of(128L), List.of(16L), List.of(8L)), database.rows(lengths));
+        assertEquals(List.of(List.of("old", 128L, "bio")),
+                database.rows("SELECT display_name, CHAR_LENGTH(title), description FROM profile WHERE id = 1"));
+        assertEquals(List.of(List.of("new", 5000L)),
+                database.rows("SELECT display_name, CHAR_LENGTH(description) FROM profile WHERE id = 2"));
+        assertThrows(IllegalStateException.class, () -> database.execute("INSERT INTO profile (id, display_name) VALUES (4, NULL)"));
+    }
+
     @Test
     void theApplicationAssignsSlotsToExistingRowsBeforeLoadingTheGroup() {
         database.execute("CREATE TABLE pet (uid BIGINT DEFAULT 0 PRIMARY KEY, owner_id BIGINT NOT NULL DEFAULT 0, kind INT NOT NULL DEFAULT 0)");

@@ -19,6 +19,7 @@ import cn.managame.data.mysql.annotation.Column;
 import cn.managame.data.mysql.annotation.PartitionKey;
 import cn.managame.data.mysql.annotation.PartitionType;
 import cn.managame.data.mysql.annotation.Table;
+import cn.managame.data.spi.EntityType;
 import com.mysql.cj.jdbc.MysqlDataSource;
 import java.sql.Connection;
 import java.sql.ResultSet;
@@ -196,6 +197,63 @@ class MysqlIntegrationTest {
             } finally {
                 execute(source, "DROP TABLE managame_it_item");
             }
+        }
+    }
+
+    @Table(name = "managame_it_text")
+    static class TextRow {
+        @Id long id;
+        @Column(type = "VARCHAR(1024)") String name;
+        @Column(type = "TEXT", defaultValue = "'ignored'") String bio;
+        @Column(type = "MEDIUMTEXT") String story;
+        @Column(type = "LONGTEXT") String details;
+        @Column(type = "VARCHAR(120)") String shorter;
+        @Column(type = "TEXT") String indexed;
+        @Column(type = "TEXT") String tag;
+        @Column(type = "TEXT") String computed;
+        String implicit;
+    }
+
+    @Table(name = "managame_it_text")
+    static class LongerBio {
+        @Id long id;
+        @Column(type = "MEDIUMTEXT") String bio;
+    }
+
+    @Test
+    void widensTextOnceAndKeepsExistingDataAndColumnAttributes() throws SQLException {
+        var source = scratchDatabase();
+        String columns = "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'managame_it_text' AND ";
+        execute(source, "CREATE TABLE managame_it_text (id BIGINT DEFAULT 0 PRIMARY KEY, name VARCHAR(64) DEFAULT 'a\\\\b',"
+                + " bio VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL DEFAULT 'it''s me' COMMENT 'user''s bio',"
+                + " story TEXT, details MEDIUMTEXT, shorter TEXT, indexed VARCHAR(20), tag VARCHAR(16), implicit VARCHAR(9),"
+                + " computed VARCHAR(16) GENERATED ALWAYS AS (LEFT(implicit, 5)) VIRTUAL,"
+                + " UNIQUE KEY by_tag (tag(5)), KEY by_name (id, indexed)) DEFAULT CHARSET=latin1");
+        try {
+            execute(source, "INSERT INTO managame_it_text (id, name, bio, shorter) VALUES (1,'old','你好',REPEAT('x',4000))");
+            EntityType type = EntityType.of(TextRow.class);
+            MysqlEntityMapper.builder(source).createMissing(false).build().prepare(type);
+            assertEquals(1, count(source, columns + "column_name = 'bio' AND column_type = 'varchar(32)'"));
+            new MysqlEntityMapper(source).prepare(type);
+            assertEquals(1, count(source, columns + "column_name = 'name' AND column_type = 'varchar(1024)' AND is_nullable = 'YES'"));
+            assertEquals(1, count(source, columns + "column_name = 'bio' AND data_type = 'text' AND is_nullable = 'NO'"
+                    + " AND collation_name = 'utf8mb4_bin' AND column_comment = 'user''s bio'"));
+            assertEquals(1, count(source, columns + "column_name = 'story' AND data_type = 'mediumtext'"));
+            assertEquals(1, count(source, columns + "column_name = 'details' AND data_type = 'longtext'"));
+            assertEquals(1, count(source, columns + "column_name = 'indexed' AND column_type = 'varchar(20)'"));
+            assertEquals(1, count(source, columns + "column_name = 'tag' AND column_type = 'varchar(16)'"));
+            assertEquals(1, count(source, columns + "column_name = 'computed' AND column_type = 'varchar(16)' AND extra = 'VIRTUAL GENERATED'"));
+            assertEquals(1, count(source, columns + "column_name = 'implicit' AND column_type = 'varchar(9)'"));
+            execute(source, "INSERT INTO managame_it_text (id, name, story) VALUES (2, REPEAT('a',1024), REPEAT('b',70000))");
+            new MysqlEntityMapper(source).prepare(EntityType.of(LongerBio.class));
+            new MysqlEntityMapper(source).prepare(type);
+            execute(source, "INSERT INTO managame_it_text (id) VALUES (3)");
+            assertEquals(1, count(source, columns + "column_name = 'bio' AND data_type = 'mediumtext'"));
+            assertEquals(1, count(source, "SELECT COUNT(*) FROM managame_it_text WHERE id = 3 AND HEX(name) = '615C62'"));
+            assertEquals(2, count(source, "SELECT COUNT(*) FROM managame_it_text WHERE bio = 'it''s me'"));
+            assertEquals(1, count(source, "SELECT COUNT(*) FROM managame_it_text WHERE name = 'old' AND bio = '你好' AND LENGTH(shorter) = 4000"));
+        } finally {
+            execute(source, "DROP TABLE managame_it_text");
         }
     }
 

@@ -6,8 +6,8 @@ import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 
 /**
- * Keeps the entity, or log, in this MySQL table. The table belongs to the application, which creates it; the
- * framework only checks at build that every column can be read.
+ * Names the MySQL table for an entity or log. By default the mapper creates missing entity tables and columns
+ * and widens eligible text columns at build. The application creates log base tables.
  */
 @Retention(RetentionPolicy.RUNTIME)
 @Target(ElementType.TYPE)

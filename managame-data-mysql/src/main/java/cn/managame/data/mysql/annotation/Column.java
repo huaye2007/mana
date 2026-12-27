@@ -19,6 +19,10 @@ public @interface Column {
      * The column's MySQL type, as written in a CREATE TABLE, such as {@code "VARCHAR(64)"} or {@code "JSON"}: what the
      * mapper creates the column as. By default the type that fits the field: BIGINT for a long, VARCHAR(255) for a
      * String, MEDIUMTEXT for a field saved as JSON.
+     * <p>With schema creation enabled, an explicit type on an ordinary, unindexed String field also requests
+     * widening at startup. A larger VARCHAR length or a move forward from VARCHAR to TEXT, MEDIUMTEXT or LONGTEXT
+     * preserves existing column attributes. Keys, generated columns and log tables are excluded. The mapper never
+     * shortens columns. MySQL may rebuild the table and block writes during this operation.
      */
     String type() default "";
 

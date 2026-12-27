@@ -62,6 +62,9 @@ added to one, needs no SQL written by hand:
 - **The table**, when there is none, with the `@Id` column as its primary key.
 - **Columns for new fields** other than `@Id` are added together by one `ALTER TABLE ... ADD COLUMN (...)`.
   The application assigns historical rows to the correct group and slot when adding keys.
+- **Explicit text types** on ordinary, unindexed String fields can widen existing columns. For example, changing
+  `@Column(type = "VARCHAR(64)")` to `@Column(type = "VARCHAR(1024)")` or `@Column(type = "TEXT")` widens a
+  `VARCHAR(64)` column on the next startup.
 - **A non-unique index for group loads** on the `@GroupKey` columns alone, in annotation order. An existing index
   that starts with all group columns already supports these lookups. Only on-demand groups need this index.
   With `@Preload`, the mapper skips the group index check and creation. It still verifies the id and keeps existing indexes.
@@ -74,7 +77,7 @@ Before upgrading, make `@GroupKey` and `@MapKey` columns `NOT NULL` as well. Eve
 in an entity or a log base table requires a non-null SQL `DEFAULT`, including primitive ids and keys.
 New columns use the constructor value unless `@Column(defaultValue = ...)` specifies another value.
 The check accepts an existing non-null default even if it differs. Missing defaults fail startup, including
-with `createMissing(false)`. The framework leaves existing columns unchanged.
+with `createMissing(false)`. The mapper keeps existing defaults.
 
 `DEFAULT 0` on a numeric id is a schema placeholder. Supply a valid id on every insert, including direct SQL.
 Fix zero or blank ids before loading existing rows. Only preloaded tables are scanned at startup.
@@ -83,7 +86,7 @@ The mapper checks the SQL types of `@Id`, `@GroupKey` and `@MapKey` at startup, 
 Integer keys require signed columns covering the Java type's range, for example `BIGINT` for `long` and
 `INT` or `BIGINT` for `int`. String keys require variable-length text columns. Numeric conversion
 can merge distinct values such as `'1'` and `'01'`. Incompatible keys fail the build with `DATA_LOAD_FAILED`.
-Migrate existing columns before upgrading. The mapper leaves them unchanged.
+Migrate incompatible key columns before upgrading. The mapper leaves keys unchanged.
 
 For String `@Id` and `@GroupKey` fields, the mapper creates variable-length columns with MySQL's
 `utf8mb4_0900_bin` collation. This preserves differences in case, accents and trailing spaces. The server must
@@ -94,8 +97,7 @@ must be migrated by the application. Ordinary text columns keep their usual coll
 or enforcing uniqueness for it. A compound unique index created by an earlier version remains in effect. To retire
 that constraint, create a plain group index and remove the old unique index during a schema migration.
 
-It never drops or changes anything: a column of another type, or one no field has any more, stays as it is. Each thing
-created is logged at INFO. A column is created as its field's type:
+The mapper logs schema changes at INFO. It never drops columns. New columns use the following types.
 
 | Field | Column |
 | --- | --- |
@@ -118,10 +120,19 @@ created is logged at INFO. A column is created as its field's type:
 @Column(name = "lv", type = "SMALLINT", defaultValue = "1") private int level;
 ```
 
-An application that keeps its tables itself builds the mapper with `createMissing(false)`. The mapper then creates
-nothing: a missing table or column fails the build with `DataException` (`DATA_LOAD_FAILED`), as does a statement the
-account has no right to when it does create, and an on-demand grouped type's table without an index on its group columns is warned
-of. Either way a JDBC URL without `rewriteBatchedStatements=true` is warned of once.
+The mapper compares an explicit `@Column(type = ...)` with the database definition. It accepts a larger
+`VARCHAR(n)` or any forward step in `VARCHAR → TEXT → MEDIUMTEXT → LONGTEXT`. Equal or smaller declarations
+leave the column unchanged, including after a rollback. Other types, implicit defaults such as `VARCHAR(255)`,
+keys, indexed columns, generated columns and log tables are excluded. MySQL applies all widenings for a table
+in one `ALTER TABLE`, keeping existing values, nullability, defaults, character sets, collations and comments.
+
+Changing a column from `VARCHAR` to `TEXT` rebuilds the table and blocks writes. Schedule large migrations
+before deployment and avoid concurrent schema changes by different versions of the application.
+
+Set `createMissing(false)` to manage the schema yourself. This disables creation and widening. A missing table or
+column fails the build with `DataException` (`DATA_LOAD_FAILED`). A missing index for an on-demand group produces
+a warning. With schema changes enabled, insufficient privileges to create or widen a column also fail the build.
+In either mode, the mapper warns once if the JDBC URL lacks `rewriteBatchedStatements=true`.
 
 ```java
 MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource).json(json).createMissing(false).build();
@@ -246,10 +257,10 @@ public class ItemLog {
 
 ## Logging
 
-`cn.managame.data.mysql`, through `System.Logger`: INFO for each table, column and group index the entity mapper created,
-and for each log partition table created. WARNING for a JDBC URL without `rewriteBatchedStatements=true`, and, from a
-mapper told to create nothing, for an on-demand grouped type's table without an index on its group columns. Rounds and failures
-are logged by managame-data's `cn.managame.data`.
+`cn.managame.data.mysql` uses `System.Logger`. INFO records table, column and group index creation, text column
+widening and new log partitions. WARNING reports a missing `rewriteBatchedStatements=true` in the JDBC URL
+or a missing index for an on-demand group when creation is disabled. The `cn.managame.data` logger records
+write rounds and failures.
 
 ## Build and test
 

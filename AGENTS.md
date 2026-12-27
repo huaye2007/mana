@@ -283,7 +283,10 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   .expireAfterAccess(cacheExpire)` with no further tuning or wrapper. Read individual ids with `get(id)` so concurrent
   readers share a load for each key. Keep `loadGroup` for groups and `loadTable` for preloading.
   What reads return is handed over as is, without unmodifiable wrappers: it is for reading. Game data has only these two
-  shapes plus logs. At build time MySQL creates missing tables and ordinary columns by default. An existing table
+  shapes plus logs. At build time MySQL creates missing tables and ordinary columns by default. An explicit
+  `@Column(type = ...)` on an ordinary unindexed String field can grow a VARCHAR or advance through
+  VARCHAR → TEXT → MEDIUMTEXT → LONGTEXT. Preserve existing attributes. Never narrow a column or widen keys,
+  generated columns, log tables or implicit types. Disable widening with `createMissing(false)`. An existing table
   needs a NOT NULL id and a primary or unique key on the full id alone. Entity ids must be nonzero integers or nonblank strings.
   MySQL requires NOT NULL on id, group and map keys, and a non-null DEFAULT on every primitive field of an
   entity or log base table. Numeric id DEFAULT 0 is only a schema placeholder. Check schema and log partition

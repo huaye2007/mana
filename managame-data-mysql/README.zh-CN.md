@@ -55,6 +55,8 @@ public class Player {
 - **表**：没有就建，`@Id` 列作主键。
 - **新增字段的列**通过一条 `ALTER TABLE ... ADD COLUMN (...)` 一起添加，`@Id` 除外。
   新增分组键或槽位时，历史数据归属由应用处理。
+- **普通字符串列自动扩容**。例如，无索引的普通 String 字段从 `@Column(type = "VARCHAR(64)")`
+  改成 `@Column(type = "VARCHAR(1024)")` 或 `@Column(type = "TEXT")`，下次启动时会扩容原来的 `VARCHAR(64)` 列。
 - **分组查询索引**只包含 `@GroupKey` 列，按注解指定的顺序建普通索引。已有索引以全部组键列开头时直接复用。
   只有按需加载的分组仓库需要此索引。`@Preload` 跳过分组索引检查和创建，仍会校验主键并保留已有索引。
 
@@ -65,7 +67,7 @@ public class Player {
 升级前也要把 `@GroupKey`、`@MapKey` 列设为 `NOT NULL`。实体表和日志基表中，所有 Java 基本类型字段都要有非 NULL 的
 `DEFAULT`，包括数值主键、分组键和 Map 键。新增列优先使用 `@Column(defaultValue = ...)`，否则取无参构造器的值。
 已有列只检查是否有非 NULL 默认值，允许与构造值不同。缺少默认值时，即使设置 `createMissing(false)` 也会启动失败，
-框架不会修改已有列。
+框架会保留已有默认值。
 
 数值主键的 `DEFAULT 0` 只用于表结构占位。包括直接执行 SQL 在内，插入时都应显式指定有效主键。
 加载时会逐行拒绝零主键和空白主键。按需加载的表不会在启动时扫描所有数据，请在升级前清理这些记录。
@@ -73,7 +75,7 @@ public class Player {
 启动时检查 `@Id`、`@GroupKey` 和 `@MapKey` 的列类型，设置 `createMissing(false)` 时仍会检查。
 整数键需要能覆盖 Java 类型范围的有符号整数列，例如 `long` 对应 `BIGINT`，`int` 对应 `INT` 或 `BIGINT`。
 字符串键需要变长文本列，避免数字转换把 `'1'` 和 `'01'` 合并。
-类型不兼容时构建报 `DATA_LOAD_FAILED`。升级前请先迁移已有列，Mapper 不自动转换。
+类型不兼容时构建报 `DATA_LOAD_FAILED`。升级前请先迁移不兼容的键列，Mapper 不自动转换键列。
 
 字符串类型的 `@Id` 和 `@GroupKey` 默认使用变长列和 `utf8mb4_0900_bin` 排序规则，区分大小写、重音和尾随空格。
 使用字符串查询键的 MySQL 服务器需要支持该规则。已有列不符合时构建失败，由应用迁移表结构。普通文本列不受影响。
@@ -81,7 +83,7 @@ public class Player {
 `@MapKey` 作为每组内存 Map 的键，用于组内查找。Mapper 保存字段值，不为它建索引或检查唯一性。
 旧版本创建的复合唯一索引仍然生效。如需取消该约束，请在迁移表结构时先建普通组键索引，再删除旧唯一索引。
 
-它从不删除或修改任何东西：类型不同的列、已经没有字段对应的列，都保持原样。每建一样东西记一条 INFO。列按字段的类型创建：
+Mapper 以 INFO 记录表结构变更，保留不再有字段对应的列。新列按下表创建。
 
 | 字段 | 列 |
 | --- | --- |
@@ -103,9 +105,16 @@ public class Player {
 @Column(name = "lv", type = "SMALLINT", defaultValue = "1") private int level;
 ```
 
-自己管理表结构的应用，用 `createMissing(false)` 构建 Mapper。这时 Mapper 什么都不建：表或列不存在时构建失败并抛
-`DataException`（`DATA_LOAD_FAILED`）；按需加载的分组表在组键列上没有索引时记一条 WARNING。默认建表时，如果账号没有权限执行
-某条语句，同样以这个异常让构建失败。两种方式下，JDBC URL 没带 `rewriteBatchedStatements=true` 都会记一次 WARNING。
+Mapper 只把显式声明的 `@Column(type = ...)` 与数据库实际列类型比较。支持加长 `VARCHAR(n)`，也支持沿
+`VARCHAR → TEXT → MEDIUMTEXT → LONGTEXT` 升级，可以跨级。声明与已有容量相同或更小时不改列，版本回退也不会缩短列。
+其他类型、未指定类型时的默认 `VARCHAR(255)`、键列、索引列、生成列和日志表都不参与扩容。
+MySQL 对同一张表的所有扩容只执行一条 `ALTER TABLE`，保留原数据、可空性、默认值、字符集、排序规则和注释。
+
+`VARCHAR` 转 `TEXT` 会重建表，期间会阻塞写入。大表建议在部署前安排迁移，避免不同版本的应用同时修改同一张表。
+
+应用可以设置 `createMissing(false)` 关闭自动创建和扩容，自行管理表结构。这时缺表或缺列会导致构建失败并抛出
+`DataException`（`DATA_LOAD_FAILED`）。按需加载的分组表缺少组键索引时记一条 WARNING。
+开启自动建表和扩容时，账号权限不足也会导致构建失败。两种模式下，JDBC URL 没带 `rewriteBatchedStatements=true` 都会记一次 WARNING。
 
 ```java
 MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource).json(json).createMissing(false).build();
@@ -215,8 +224,8 @@ public class ItemLog {
 
 ## 日志
 
-`cn.managame.data.mysql`，经 `System.Logger` 输出：INFO 记录实体 Mapper 建的每张表、每一列和每个组键索引，以及每张新建的
-日志分表。WARNING 记录 JDBC URL 没带 `rewriteBatchedStatements=true`，以及不建表的 Mapper 发现按需加载的分组表在组键列上没有
+`cn.managame.data.mysql` 经 `System.Logger` 输出。INFO 记录建表、加列、文本列扩容、创建组键索引和新建日志分表。
+WARNING 记录 JDBC URL 没带 `rewriteBatchedStatements=true`，以及不建表的 Mapper 发现按需加载的分组表在组键列上没有
 索引。写入轮次与失败由 managame-data 的 `cn.managame.data` 记录。
 
 ## 构建与测试

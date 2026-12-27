@@ -32,8 +32,9 @@ import javax.sql.DataSource;
  * All key columns must be NOT NULL and every primitive column needs a non-null DEFAULT.
  * Existing tables need a primary or unique key on the full id alone. String ids and group keys must use
  * variable-length columns with utf8mb4_0900_bin collation. These checks apply even with schema creation off.
- * It never drops or changes anything. A mapper built with {@code createMissing(false)} creates nothing
- * and leaves the tables to the application. A field is kept by the rules, a scalar as a column of its own type and
+ * An explicit {@link Column#type()} can widen an unindexed, non-key String column. No column is narrowed or dropped.
+ * A mapper built with {@code createMissing(false)} leaves all DDL to the application.
+ * A field is kept by the rules, a scalar as a column of its own type and
  * anything else as JSON, unless the application's {@code columnCodecs} gives it a {@link ColumnCodec}. Add
  * {@code rewriteBatchedStatements=true}, {@code cachePrepStmts=true} and {@code prepStmtCacheSqlLimit=1000000} to the
  * JDBC URL (the README has the measurements), and keep the pool larger than GameData's write threads plus the loads
@@ -99,9 +100,9 @@ public final class MysqlEntityMapper implements EntityMapper {
         }
 
         /**
-         * Whether the mapper creates what its tables lack while GameData is built: a table, non-id columns for new
-         * fields, a non-unique index for on-demand groups. True by default. It never drops or
-         * changes anything. With false the tables are the application's alone: a missing table or column fails the
+         * By default the mapper creates missing tables, non-id columns and indexes for on-demand groups at build.
+         * It also widens explicitly typed ordinary String columns as described in {@link Column#type()}.
+         * With false the tables are the application's alone. A missing table or column fails the
          * build, and only on-demand groups need a group index. Preloaded tables still require an id index.
          */
         public Builder createMissing(boolean create) {
