@@ -27,6 +27,7 @@ import com.mongodb.MongoSocketException;
 import com.mongodb.MongoTimeoutException;
 import com.mongodb.MongoWriteConcernException;
 import com.mongodb.bulk.BulkWriteResult;
+import com.mongodb.client.FindIterable;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.IndexOptions;
@@ -118,10 +119,13 @@ public final class MongoEntityMapper implements EntityMapper {
         BsonDocument keys = new BsonDocument();
         for (MongoField field : mapping.groupFields) keys.append(field.name, new BsonInt32(1));
         try {
-            for (BsonDocument index : mapping.collection.listIndexes(BsonDocument.class)) {
-                if (index.containsKey("partialFilterExpression") || index.containsKey("sparse") && index.getBoolean("sparse").getValue()) continue;
-                List<String> fields = new ArrayList<>(index.getDocument("key").keySet());
-                if (fields.size() >= keys.size() && keys.keySet().equals(Set.copyOf(fields.subList(0, keys.size())))) return;
+            try (var indexes = mapping.collection.listIndexes(BsonDocument.class).iterator()) {
+                while (indexes.hasNext()) {
+                    BsonDocument index = indexes.next();
+                    if (index.containsKey("partialFilterExpression") || index.containsKey("sparse") && index.getBoolean("sparse").getValue()) continue;
+                    List<String> fields = new ArrayList<>(index.getDocument("key").keySet());
+                    if (fields.size() >= keys.size() && keys.keySet().equals(Set.copyOf(fields.subList(0, keys.size())))) return;
+                }
             }
             if (!createMissing) {
                 LOG.log(System.Logger.Level.WARNING, "Collection " + mapping.name + " has no index that starts with " + keys.keySet()
@@ -150,9 +154,7 @@ public final class MongoEntityMapper implements EntityMapper {
     /** Every document of the collection. */
     @Override public List<Object> loadTable(EntityType type) {
         CollectionMapping mapping = mappingOf(type);
-        List<Object> entities = new ArrayList<>();
-        for (BsonDocument document : mapping.collection.find()) entities.add(mapping.decode(document));
-        return entities;
+        return mapping.read(mapping.collection.find());
     }
 
     @Override public List<Object> loadGroup(EntityType type, GroupKeys key) {
@@ -163,9 +165,7 @@ public final class MongoEntityMapper implements EntityMapper {
             MongoField field = mapping.groupFields.get(i);
             filter.append(field.name, field.codec.encode(key.valueAt(i)));
         }
-        List<Object> entities = new ArrayList<>();
-        for (BsonDocument document : mapping.collection.find(filter)) entities.add(mapping.decode(document));
-        return entities;
+        return mapping.read(mapping.collection.find(filter));
     }
 
     /** An update that finds fewer documents than it replaces fails as a whole; split into single writes, the missing one is reported. */
@@ -268,6 +268,14 @@ public final class MongoEntityMapper implements EntityMapper {
                 }
             }
             return document;
+        }
+
+        List<Object> read(FindIterable<BsonDocument> query) {
+            List<Object> entities = new ArrayList<>();
+            try (var cursor = query.iterator()) {
+                while (cursor.hasNext()) entities.add(decode(cursor.next()));
+            }
+            return entities;
         }
 
         Object decode(BsonDocument document) {

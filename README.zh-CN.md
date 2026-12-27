@@ -73,7 +73,7 @@ other processes  --> rpc     --> RpcHandler --+                       ^         
 
 从底层开始启动，最后才开门，这样消息一到，它后面的东西都已经就绪：
 
-1. `GameData.build()`：读实体类，让每个 mapper 检查自己的表，加载整表常驻的表。
+1. `GameData.Builder.build()` 检查实体类，让各个 Mapper 准备表，整表加载标有 `@Preload` 的仓库。
 2. `GameRuntime.build()`，然后是建在它上面的 `Dispatcher`、`EventBus`、`HttpRoutes` 和 `GameTimer`。
 3. 带着 `RpcHandler` 的 `RpcNode.start()`，再对要主动连接的节点 `createPeer`。对外服务之前必须先和某个对端做完的事，比如向世界服注册，从 `RpcHandler` 的 `onConnected` 开始。
 4. 给客户端的 `NetworkServer.start(...)`。

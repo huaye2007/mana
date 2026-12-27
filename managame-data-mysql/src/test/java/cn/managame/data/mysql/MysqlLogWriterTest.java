@@ -10,6 +10,7 @@ import cn.managame.data.DataException;
 import cn.managame.data.GameData;
 import cn.managame.data.LogRepository;
 import cn.managame.data.annotation.Id;
+import cn.managame.data.annotation.Repository;
 import cn.managame.data.mysql.Fixtures.Database;
 import cn.managame.data.mysql.Fixtures.ItemLog;
 import cn.managame.data.mysql.Fixtures.ItemLogs;
@@ -80,6 +81,7 @@ class MysqlLogWriterTest {
         Login(long playerId) { this.playerId = playerId; }
     }
 
+    @Repository
     static class Logins extends LogRepository<Login> {}
 
     @Table(name = "item_log")
@@ -87,6 +89,7 @@ class MysqlLogWriterTest {
         List<Long> playerIds = new ArrayList<>();
     }
 
+    @Repository
     static class UnsafeLogs extends LogRepository<UnsafeLog> {}
 
     @Test
@@ -257,6 +260,41 @@ class MysqlLogWriterTest {
         assertThrows(IllegalArgumentException.class, () -> writer.write(Region.class, List.of(new Region("b"), new Region("b!"))));
         assertEquals(List.of(List.of("a"), List.of("a")), database.rows("SELECT region FROM region_log_a"));
         assertEquals(List.of(List.of("b")), database.rows("SELECT region FROM region_log_b"));
+    }
+
+    @Table(name = "area_log")
+    static class Area {
+        @PartitionKey long area;
+        long sequence;
+        Area() {}
+        Area(long area, long sequence) { this.area = area; this.sequence = sequence; }
+    }
+
+    @Test
+    void groupsInterleavedNumericValuesAndKeepsTheOrderInEachTable() throws Exception {
+        for (String suffix : List.of("", "_1000", "_2000"))
+            database.execute("CREATE TABLE area_log" + suffix
+                    + " (row_id BIGINT AUTO_INCREMENT PRIMARY KEY, area BIGINT DEFAULT 0, `sequence` BIGINT DEFAULT 0)");
+        var writer = new MysqlLogWriter(database);
+        writer.prepare(Area.class);
+        writer.write(Area.class, List.of(new Area(1000, 3), new Area(2000, 2), new Area(1000, 1)));
+        assertEquals(List.of(List.of(3L), List.of(1L)), database.rows("SELECT `sequence` FROM area_log_1000 ORDER BY row_id"));
+        assertEquals(List.of(List.of(2L)), database.rows("SELECT `sequence` FROM area_log_2000"));
+    }
+
+    @Test
+    void validatesAllSuffixesAndTheCompleteNameBeforePreparingAnyPartition() throws Exception {
+        var writer = new MysqlLogWriter(database);
+        String longest = "a".repeat(64 - "region_log_".length());
+        for (String suffix : List.of("", "_" + longest))
+            database.execute("CREATE TABLE region_log" + suffix + " (region VARCHAR(64))");
+        writer.prepare(Region.class);
+        int reads = database.tableReads.get();
+        for (String invalid : List.of(longest + "a", "a$b", "bad!", "a.b"))
+            assertThrows(IllegalArgumentException.class, () -> writer.write(Region.class, List.of(new Region("new"), new Region(invalid))));
+        assertEquals(reads, database.tableReads.get());
+        writer.write(Region.class, List.of(new Region(longest)));
+        assertEquals(List.of(List.of(longest)), database.rows("SELECT region FROM region_log_" + longest));
     }
 
     @Test

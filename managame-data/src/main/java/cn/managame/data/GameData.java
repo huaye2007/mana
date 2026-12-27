@@ -4,6 +4,7 @@ import static cn.managame.FrameworkErrorCodes.DATA_LOAD_FAILED;
 import static cn.managame.FrameworkErrorCodes.DATA_LOG_SAVE_FAILED;
 import static cn.managame.FrameworkErrorCodes.DATA_SAVE_FAILED;
 
+import cn.managame.data.annotation.Preload;
 import cn.managame.data.internal.ChangeSet;
 import cn.managame.data.internal.ChangeWriter;
 import cn.managame.data.internal.EntityKeys;
@@ -221,10 +222,11 @@ public final class GameData implements AutoCloseable {
     }
 
     public static final class Builder {
-        /** Each repository class with the EntityMapper or LogWriter registered for it, in registration order. */
-        private final Map<Class<?>, Object> registrations = new LinkedHashMap<>();
-        /** The repository classes registered with preloadedRepositories. */
-        private final Set<Class<?>> preloaded = new HashSet<>();
+        private sealed interface Registration {}
+        private record EntityRegistration(EntityMapper mapper) implements Registration {}
+        private record LogRegistration(LogWriter writer) implements Registration {}
+
+        private final Map<Class<?>, Registration> registrations = new LinkedHashMap<>();
         private Duration flushInterval = DEFAULT_FLUSH_INTERVAL, cacheExpire = DEFAULT_CACHE_EXPIRE,
                 shutdownTimeout = DEFAULT_SHUTDOWN_TIMEOUT;
         private int batchSize = DEFAULT_BATCH_SIZE, writeThreads = DEFAULT_WRITE_THREADS, logQueueCapacity = DEFAULT_LOG_QUEUE_CAPACITY;
@@ -235,26 +237,16 @@ public final class GameData implements AutoCloseable {
 
         /**
          * Repository classes whose entities {@code mapper} loads and writes, each directly extending SingleRepository or
-         * GroupRepository with concrete type arguments and having a no-argument constructor; the builder creates them.
+         * GroupRepository with concrete type arguments and having a no-argument constructor. The builder creates them.
+         * Mark a repository class with {@link Preload} to load its whole table at build time and retain it in memory.
          */
         public Builder repositories(EntityMapper mapper, Collection<? extends Class<?>> types) {
-            return register(Objects.requireNonNull(mapper, "mapper"), types);
-        }
-
-        /**
-         * As {@link #repositories(EntityMapper, Collection)}, for tables kept whole in memory, such as guilds: build reads
-         * every row through the mapper's {@code loadTable}, and entries never expire, whatever the
-         * {@code cacheExpire}, so no read asks the database. Only for tables that fit.
-         */
-        public Builder preloadedRepositories(EntityMapper mapper, Collection<? extends Class<?>> types) {
-            repositories(mapper, types);
-            preloaded.addAll(types);
-            return this;
+            return register(new EntityRegistration(Objects.requireNonNull(mapper, "mapper")), types);
         }
 
         /** Log repository classes whose logs {@code writer} writes, each directly extending LogRepository. */
         public Builder logRepositories(LogWriter writer, Collection<? extends Class<?>> types) {
-            return register(Objects.requireNonNull(writer, "writer"), types);
+            return register(new LogRegistration(Objects.requireNonNull(writer, "writer")), types);
         }
 
         /** How often changes are written; a crash loses about this much. 1 second by default. */
@@ -330,7 +322,7 @@ public final class GameData implements AutoCloseable {
             List<ChangeSet> changeSets = new ArrayList<>();
             Map<LogRepository<?>, LogQueue> logRepositories = new LinkedHashMap<>();
             List<Runnable> preloads = new ArrayList<>();
-            for (Map.Entry<Class<?>, Object> registration : registrations.entrySet()) {
+            for (var registration : registrations.entrySet()) {
                 Class<?> type = registration.getKey();
                 if (!(type.getGenericSuperclass() instanceof ParameterizedType superclass))
                     throw new IllegalArgumentException(type.getName() + " must directly extend SingleRepository, GroupRepository or LogRepository");
@@ -341,18 +333,19 @@ public final class GameData implements AutoCloseable {
                 if (!entityClasses.add(entityClass)) throw new IllegalArgumentException(entityClass.getName() + " has two repositories");
                 Object repository = newInstance(type);
                 repositories.put(type, repository);
-                if (registration.getValue() instanceof LogWriter logWriter) {
+                boolean preload = type.isAnnotationPresent(Preload.class);
+                if (registration.getValue() instanceof LogRegistration(LogWriter logWriter)) {
                     // A log is never loaded back, so any class will do, records included; its writer decides what it reads.
                     if (base != LogRepository.class) throw new IllegalArgumentException(type.getName() + " is registered with a LogWriter but is no LogRepository");
+                    if (preload) throw new IllegalArgumentException(type.getName() + " is a LogRepository and cannot use @Preload");
                     logRepositories.put((LogRepository<?>) repository, new LogQueue(entityClass, logWriter, logQueueCapacity));
                     continue;
                 }
-                EntityMapper mapper = (EntityMapper) registration.getValue();
+                EntityMapper mapper = ((EntityRegistration) registration.getValue()).mapper();
                 EntityType entityType = EntityType.of(entityClass);
                 EntityKeys keys = validateKeys(type, superclass, entityType);
                 ChangeSet changes = new ChangeSet(keys, mapper);
                 changeSets.add(changes);
-                boolean preload = preloaded.contains(type);
                 if (repository instanceof SingleRepository<?, ?> byId) {
                     byId.bind(changes, cacheExpire, preload);
                     if (preload) preloads.add(() -> preload(mapper, entityType, byId::preload));
@@ -405,7 +398,7 @@ public final class GameData implements AutoCloseable {
                     + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) + " ms");
         }
 
-        private Builder register(Object target, Collection<? extends Class<?>> types) {
+        private Builder register(Registration target, Collection<? extends Class<?>> types) {
             for (Class<?> type : types)
                 if (registrations.putIfAbsent(Objects.requireNonNull(type, "repository"), target) != null)
                     throw new IllegalArgumentException("repository registered twice: " + type.getName());

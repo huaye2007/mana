@@ -75,6 +75,41 @@ public class BatchBenchmark {
         @TearDown public void stop() { pool.dispose(); }
     }
 
+    @Table(name = "region_log")
+    static class RegionEvent {
+        @PartitionKey long region;
+        long playerId;
+    }
+
+    @State(Scope.Thread)
+    public static class RegionLogs {
+        final List<Object> rows = new ArrayList<>(ROWS);
+        final JdbcConnectionPool pool = database();
+        final MysqlLogWriter writer = new MysqlLogWriter(pool);
+
+        @Setup public void start() throws SQLException {
+            try (Connection connection = pool.getConnection(); var sql = connection.createStatement()) {
+                for (String suffix : List.of("", "_1000", "_1001", "_1002", "_1003"))
+                    sql.execute("CREATE TABLE region_log" + suffix + " (region BIGINT DEFAULT 0, player_id BIGINT DEFAULT 0)");
+            }
+            writer.prepare(RegionEvent.class);
+            for (int i = 0; i < ROWS; i++) {
+                var event = new RegionEvent();
+                event.region = 1000 + i % 4;
+                event.playerId = i + 1;
+                rows.add(event);
+            }
+        }
+
+        @TearDown(Level.Invocation) public void clear() throws SQLException {
+            try (Connection connection = pool.getConnection(); var sql = connection.createStatement()) {
+                for (int i = 1000; i < 1004; i++) sql.execute("TRUNCATE TABLE region_log_" + i);
+            }
+        }
+
+        @TearDown public void stop() { pool.dispose(); }
+    }
+
     @Table(name = "marker")
     static class Marker { @Id long id; }
 
@@ -107,6 +142,10 @@ public class BatchBenchmark {
 
     @Benchmark @OperationsPerInvocation(ROWS) public void dailyLogs(DailyLogs logs) throws SQLException {
         logs.writer.write(Event.class, logs.rows);
+    }
+
+    @Benchmark @OperationsPerInvocation(ROWS) public void valueLogs(RegionLogs logs) throws SQLException {
+        logs.writer.write(RegionEvent.class, logs.rows);
     }
 
     @Benchmark public void singleKeyOnlyUpdate(Markers markers) throws SQLException {

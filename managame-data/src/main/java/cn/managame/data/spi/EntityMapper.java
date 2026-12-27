@@ -24,8 +24,8 @@ public interface EntityMapper {
     Object load(EntityType type, Object id) throws Exception;
 
     /**
-     * Every entity of the type, read once while GameData is built for a repository registered with
-     * {@code preloadedRepositories}. By default UnsupportedOperationException, which fails the build.
+     * Every entity of the type, read once while GameData is built for a repository marked with
+     * {@code @Preload}. By default UnsupportedOperationException, which fails the build.
      */
     default List<Object> loadTable(EntityType type) throws Exception {
         throw new UnsupportedOperationException(getClass().getName() + " cannot load a whole table");

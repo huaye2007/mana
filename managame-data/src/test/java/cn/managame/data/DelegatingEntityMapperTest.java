@@ -12,6 +12,8 @@ import cn.managame.data.Fixtures.ReportedFailures;
 import cn.managame.data.annotation.GroupKey;
 import cn.managame.data.annotation.Id;
 import cn.managame.data.annotation.MapKey;
+import cn.managame.data.annotation.Preload;
+import cn.managame.data.annotation.Repository;
 import cn.managame.data.spi.DelegatingEntityMapper;
 import cn.managame.data.spi.EntityMapper;
 import cn.managame.data.spi.EntityType;
@@ -54,8 +56,14 @@ class DelegatingEntityMapperTest {
         }
     }
 
+    @Repository
+    @Preload
+    static final class AllRoles extends SingleRepository<Long, Role> {}
+
+    @Repository
     static final class Roles extends SingleRepository<Long, Role> {}
 
+    @Repository
     static final class Equips extends GroupRepository<Integer, Equip> {}
 
     /** By the application's rule that a role's id is always a field named roleId. */
@@ -165,8 +173,8 @@ class DelegatingEntityMapperTest {
                 .flushInterval(Duration.ofMinutes(1)).build()) {
             first.repository(Roles.class).insert(new Role(1, "ann"));
         }
-        try (GameData preloaded = GameData.builder().errorHandler(new ReportedFailures()).preloadedRepositories(mapper, List.of(Roles.class)).build()) {
-            assertEquals(1, preloaded.repository(Roles.class).all().size(), "written and read as a whole table through it");
+        try (GameData preloaded = GameData.builder().errorHandler(new ReportedFailures()).repositories(mapper, List.of(AllRoles.class)).build()) {
+            assertEquals(1, preloaded.repository(AllRoles.class).all().size(), "written and read as a whole table through it");
         }
     }
 }

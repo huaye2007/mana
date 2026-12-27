@@ -13,6 +13,7 @@ import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -62,14 +63,16 @@ public final class MysqlLogWriter implements LogWriter {
             Jdbc.inTransaction(dataSource, connection -> Jdbc.executeBatch(connection, table.insert, rows));
             return;
         }
-        Map<String, List<Object[]>> rowsByTable = table.partition(logs);
+        Collection<Partition> partitions = table.partition(logs);
         // DDL commits in MySQL. Prepare new partitions before starting the batch transaction.
-        for (String name : rowsByTable.keySet()) table.preparePartition(name);
+        for (Partition partition : partitions) table.preparePartition(partition.table);
         Jdbc.inTransaction(dataSource, connection -> {
-            for (var entry : rowsByTable.entrySet())
-                Jdbc.executeBatch(connection, table.insertSqlByTable.get(entry.getKey()), entry.getValue());
+            for (Partition partition : partitions)
+                Jdbc.executeBatch(connection, table.insertSqlByTable.get(partition.table), partition.rows);
         });
     }
+
+    private record Partition(String table, List<Object[]> rows) {}
 
     /** One log type's base table, its columns, and how a log picks its partition. */
     private final class LogTable {
@@ -111,15 +114,15 @@ public final class MysqlLogWriter implements LogWriter {
         }
 
         /** Reuse the current time partition within this batch. Timestamps need not arrive in order. */
-        Map<String, List<Object[]>> partition(List<Object> logs) {
-            Map<String, List<Object[]>> partitions = new LinkedHashMap<>();
+        Collection<Partition> partition(List<Object> logs) {
+            Map<Object, Partition> partitions = new LinkedHashMap<>();
             List<Object[]> rows = null;
             long from = 0, until = 0;
             for (Object log : logs) {
                 Object[] row = Jdbc.encodeRow(columns, log);
                 Object value = Objects.requireNonNull(row[partitionIndex], "@PartitionKey");
                 if (partitionType == PartitionType.VALUE) {
-                    partitions.computeIfAbsent(tableName(value.toString()), key -> new ArrayList<>()).add(row);
+                    rowsFor(partitions, value).add(row);
                     continue;
                 }
                 // A clock change can cross midnight in either direction. Compare local calendar days.
@@ -128,8 +131,7 @@ public final class MysqlLogWriter implements LogWriter {
                 long day = Math.floorDiv(time.getEpochSecond() + offset, 86_400);
                 if (rows == null || day < from || day >= until) {
                     LocalDate date = LocalDate.ofEpochDay(day);
-                    String name = tableName(suffixFormat.format(date));
-                    rows = partitions.computeIfAbsent(name, key -> new ArrayList<>());
+                    rows = rowsFor(partitions, suffixFormat.format(date));
                     switch (partitionType) {
                         case MONTH -> {
                             from = date.withDayOfMonth(1).toEpochDay();
@@ -147,16 +149,25 @@ public final class MysqlLogWriter implements LogWriter {
                 }
                 rows.add(row);
             }
-            return partitions;
+            return partitions.values();
         }
 
-        private String tableName(String suffix) {
+        /** Each partition field has one scalar type. Convert it to a table suffix only once per batch. */
+        private List<Object[]> rowsFor(Map<Object, Partition> partitions, Object key) {
+            Partition partition = partitions.get(key);
+            if (partition != null) return partition.rows;
+            String suffix = key.toString();
+            if (baseTable.length() + 1 + suffix.length() > MysqlColumn.MAX_NAME_LENGTH)
+                throw new IllegalArgumentException("partition table name too long for " + baseTable);
             for (int i = 0; i < suffix.length(); i++) {
                 char c = suffix.charAt(i);
                 if (!(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'))
                     throw new IllegalArgumentException("partition value " + suffix + " makes no table name");
             }
-            return MysqlColumn.checkName(baseTable + "_" + suffix);
+            // The base name was validated at prepare time.
+            partition = new Partition(baseTable + "_" + suffix, new ArrayList<>());
+            partitions.put(key, partition);
+            return partition.rows;
         }
 
         void preparePartition(String name) throws SQLException {

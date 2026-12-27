@@ -3,6 +3,8 @@ package cn.managame.data;
 import cn.managame.data.annotation.GroupKey;
 import cn.managame.data.annotation.Id;
 import cn.managame.data.annotation.MapKey;
+import cn.managame.data.annotation.Preload;
+import cn.managame.data.annotation.Repository;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -84,12 +86,24 @@ final class Fixtures {
 
     record ItemLog(long playerId, int configId, int delta) {}
 
+    @Repository
     static final class Players extends SingleRepository<Long, Player> {}
 
+    @Repository
+    @Preload
+    static final class AllPlayers extends SingleRepository<Long, Player> {}
+
+    @Repository
+    @Preload
+    static final class AllItems extends GroupRepository<Integer, Item> {}
+
+    @Repository
     static final class Items extends GroupRepository<Integer, Item> {}
 
+    @Repository
     static final class Quests extends GroupRepository<String, Quest> {}
 
+    @Repository
     static final class ItemLogs extends LogRepository<ItemLog> {}
 
     /** Collects what the framework gives up on. */

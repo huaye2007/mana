@@ -26,7 +26,7 @@ import java.util.function.Consumer;
 /**
  * Entities kept in groups, such as the items of each player: a group is every entity with the same {@code @GroupKey}
  * values, loaded with one query and held as a map by {@code @MapKey}, unique within the group. Extend it with the map
- * key and entity types and nothing else, {@code class Items extends GroupRepository<Integer, Item> {}}, and get the
+ * key and entity types and nothing else, {@code @Repository class Items extends GroupRepository<Integer, Item> {}}, and get the
  * instance from {@link GameData#repository}.
  *
  * <p>A group is loaded whole on first use, by reads and changes alike, on the asking thread, once however many threads
@@ -38,7 +38,7 @@ import java.util.function.Consumer;
  * <p>The application serializes changes to the same entity or the same slot (group key and map key), even when
  * replacing an entity with a different id. Order a group deletion with every change to that group. Reads may overlap.
  *
- * <p>A repository registered with {@code preloadedRepositories} reads its whole table while GameData is built and
+ * <p>A repository marked with {@code @Preload} reads its whole table while GameData is built and
  * keeps every nonempty group in memory. Removing its last entity releases the group. Reads never query the database
  * and {@link #all()} lists every nonempty group.
  *
@@ -99,8 +99,8 @@ public abstract class GroupRepository<MK, E> {
     }
 
     /**
-     * Every group with entities, each live and for reading, of a repository registered with
-     * {@code preloadedRepositories}; which groups there are is read when called. IllegalStateException for one that
+     * Every group with entities, each live and for reading, of a repository marked with
+     * {@code @Preload}; which groups there are is read when called. IllegalStateException for one that
      * loads on demand, whose memory holds only some.
      */
     public final Map<GroupKeys, Map<MK, E>> all() {

@@ -2,6 +2,7 @@ package cn.managame.benchmark.data;
 
 import cn.managame.data.GameData;
 import cn.managame.data.LogRepository;
+import cn.managame.data.annotation.Repository;
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
@@ -39,6 +40,7 @@ public class LogThroughputBenchmark {
 
     public record ItemLog(long playerId, int configId, int delta) {}
 
+    @Repository
     public static final class ItemLogs extends LogRepository<ItemLog> {}
 
     private final ItemLog log = new ItemLog(1001, 5001, 1);

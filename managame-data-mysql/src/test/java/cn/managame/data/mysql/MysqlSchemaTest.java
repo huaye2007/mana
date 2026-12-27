@@ -16,6 +16,8 @@ import cn.managame.data.SingleRepository;
 import cn.managame.data.annotation.GroupKey;
 import cn.managame.data.annotation.Id;
 import cn.managame.data.annotation.MapKey;
+import cn.managame.data.annotation.Preload;
+import cn.managame.data.annotation.Repository;
 import cn.managame.data.mysql.Fixtures.Database;
 import cn.managame.data.mysql.Fixtures.Json;
 import cn.managame.data.mysql.Fixtures.ReportedFailures;
@@ -77,8 +79,18 @@ class MysqlSchemaTest {
         }
     }
 
+    @Repository
+    @Preload
+    static final class AllHeroes extends SingleRepository<Long, Hero> {}
+
+    @Repository
+    @Preload
+    static final class AllPets extends GroupRepository<Integer, Pet> {}
+
+    @Repository
     static final class Heroes extends SingleRepository<Long, Hero> {}
 
+    @Repository
     static final class Pets extends GroupRepository<Integer, Pet> {}
 
     /** Expire between calls so reads after a flush go back to the database. */
@@ -111,7 +123,7 @@ class MysqlSchemaTest {
             if (!create) database.execute("ALTER TABLE pet ADD COLUMN kind INT");
             var mapper = MysqlEntityMapper.builder(database).createMissing(create).build();
             var error = assertThrows(DataException.class, () -> GameData.builder().errorHandler(new ReportedFailures())
-                    .preloadedRepositories(mapper, List.of(Pets.class)).build().close());
+                    .repositories(mapper, List.of(AllPets.class)).build().close());
             assertEquals(DATA_LOAD_FAILED, error.errorCode());
             assertTrue(error.getMessage().contains("pet.uid"));
             assertTrue(error.getMessage().contains("NOT NULL"));
@@ -209,7 +221,7 @@ class MysqlSchemaTest {
             assertEquals(DATA_LOAD_FAILED, assertThrows(DataException.class, () -> pets.getGroup(GroupKeys.of(0L))).errorCode());
         }
         assertThrows(DataException.class, () -> GameData.builder().errorHandler(new ReportedFailures())
-                .preloadedRepositories(new MysqlEntityMapper(database), List.of(Pets.class)).build().close());
+                .repositories(new MysqlEntityMapper(database), List.of(AllPets.class)).build().close());
     }
 
     @Test
@@ -239,6 +251,7 @@ class MysqlSchemaTest {
         Profile() { created++; }
     }
 
+    @Repository
     static final class Profiles extends SingleRepository<Long, Profile> {}
 
     @Test
@@ -302,6 +315,7 @@ class MysqlSchemaTest {
         Map<String, List<Long>> rewards = new ConcurrentHashMap<>();
     }
 
+    @Repository
     static final class Loadouts extends SingleRepository<Long, Loadout> {}
 
     @Test
@@ -315,7 +329,7 @@ class MysqlSchemaTest {
             data.repository(Heroes.class).insert(new Hero(1L, "ann"));
         }
         var failure = assertThrows(DataException.class, () -> GameData.builder().errorHandler(new ReportedFailures())
-                .preloadedRepositories(mapper, List.of(Heroes.class)).build().close());
+                .repositories(mapper, List.of(AllHeroes.class)).build().close());
         assertEquals(DATA_LOAD_FAILED, failure.errorCode());
         assertTrue(failure.getCause().getMessage().contains("Hero.skills"));
         assertTrue(failure.getCause().getMessage().contains("java.util.HashMap"));
@@ -571,6 +585,7 @@ class MysqlSchemaTest {
         @MapKey int slot;
     }
 
+    @Repository
     static final class Bags extends GroupRepository<Integer, Bag> {}
 
     @Test
@@ -614,6 +629,7 @@ class MysqlSchemaTest {
         Knight(long id) { this.id = id; }
     }
 
+    @Repository
     static final class Knights extends SingleRepository<Long, Knight> {}
 
     /** An enum kept as its name: the application's own way to keep a field. */

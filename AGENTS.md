@@ -307,8 +307,11 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   type of its field (a field kept as JSON is MEDIUMTEXT), `@Column` naming a type or a DEFAULT for one field, and a NULL
   column leaves the field as the constructor made it. A field is kept otherwise by a `ColumnCodec` that the mapper's
   `columnCodecs` function picks, asked once for each field at build with its `EntityField`; no codecs are built in.
-  A table kept whole in memory registers with `preloadedRepositories` (read at build by `loadTable`, never leaves
-  memory, listed by `all()`). The framework wraps no database API: the application queries its own `DataSource` or
+  Mark concrete repositories with `@Repository` for application discovery. Explicit registration works without it.
+  Use `repositories` for all entity repositories. Put `@Preload` on the repository class to read the whole table
+  through `loadTable` at build, keep it in memory without expiry and list it with `all()`. Reject `@Preload` on logs.
+  The registration method selects the backend role even when one instance implements both interfaces.
+  The framework wraps no database API: the application queries its own `DataSource` or
   `MongoDatabase`, calls `flush()` first to read the newest, and changes the rows repositories hold only through them,
   so repositories expose no reload or manual eviction. Game servers trade strong consistency for speed: data is eventually consistent,
   with no atomicity across entities or types, by design. Entities are got by id in each task and never kept across
@@ -316,7 +319,7 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   loses it. Entity writes and log writes never affect each other: each has its own writer, rounds and thread
   (`game-data` with `game-data-write-N`, and `game-data-log`), `flush()` writes entities and `flushLogs()` logs.
 - data's packages split by who uses them: `cn.managame.data` for business code (GameData, repositories, keys,
-  failures), `annotation` for the entity annotations (`mysql.annotation`, `mongo.annotation` in the backend projects),
+  failures), `annotation` for repository and entity annotations (`mysql.annotation`, `mongo.annotation` in the backend projects),
   `spi` for what a backend implements and reads (`EntityMapper`, `LogWriter`, `EntityType`, `EntityField`, read-only
   `Change`, `RetryableFailures`, `InsertFailureException`, `UnknownWriteResultException`, `DelegatingEntityMapper`), and `internal` for the implementation: public only to be
   reachable across packages, marked not API, with no `module-info.java`. A helper used by one package stays

@@ -500,6 +500,27 @@ class GroupRepositoryTest {
     }
 
     @Test
+    void singleAndCompositeGroupKeysKeepComponentTypesAndArrayHashes() {
+        GroupKeys single = GroupKeys.of(1234L);
+        assertEquals(single, GroupKeys.of(new Object[]{1234L}));
+        assertEquals(List.of(1234L).hashCode(), single.hashCode());
+        assertEquals("[1234]", single.toString());
+        assertEquals(1, single.size());
+        assertEquals(1234L, single.valueAt(0));
+        assertThrows(IndexOutOfBoundsException.class, () -> single.valueAt(-1));
+        assertThrows(IndexOutOfBoundsException.class, () -> single.valueAt(1));
+        assertThrows(NullPointerException.class, () -> GroupKeys.of((Object) null));
+        assertFalse(single.equals(GroupKeys.of(1234)));
+        GroupKeys pair = GroupKeys.of(0, 0);
+        GroupKeys collision = GroupKeys.of(930);
+        assertEquals(pair.hashCode(), collision.hashCode());
+        assertFalse(pair.equals(collision));
+        assertFalse(collision.equals(pair));
+        assertEquals(pair, GroupKeys.of(0, 0));
+        assertEquals("[0, 0]", pair.toString());
+    }
+
+    @Test
     void compositeMapKeysUseSignedDecimalForEveryIntegralType() {
         assertEquals("-9223372036854775808:-2147483648:-32768:-128:0:x:9223372036854775807",
                 MapKeys.of(Long.MIN_VALUE, Integer.MIN_VALUE, Short.MIN_VALUE, Byte.MIN_VALUE, 0, "x", Long.MAX_VALUE));

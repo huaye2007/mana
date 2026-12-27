@@ -18,7 +18,8 @@ import java.util.regex.Pattern;
  * {@link JsonCodec}.
  */
 final class MysqlColumn {
-    private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z_][A-Za-z0-9_$]{0,63}");
+    static final int MAX_NAME_LENGTH = 64;
+    private static final Pattern IDENTIFIER = Pattern.compile("[A-Za-z_][A-Za-z0-9_$]*");
 
     private interface Reader {
         Object read(ResultSet resultSet, int index) throws SQLException;
@@ -103,7 +104,8 @@ final class MysqlColumn {
     String quotedName() { return quote(name); }
 
     static String checkName(String name) {
-        if (!IDENTIFIER.matcher(name).matches()) throw new IllegalArgumentException("not a usable MySQL name: " + name);
+        if (name.length() > MAX_NAME_LENGTH || !IDENTIFIER.matcher(name).matches())
+            throw new IllegalArgumentException("not a usable MySQL name: " + name);
         return name;
     }
 

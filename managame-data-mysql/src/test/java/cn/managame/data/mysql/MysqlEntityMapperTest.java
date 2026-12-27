@@ -15,6 +15,8 @@ import cn.managame.data.GameData;
 import cn.managame.data.GroupKeys;
 import cn.managame.data.SingleRepository;
 import cn.managame.data.annotation.Id;
+import cn.managame.data.annotation.Preload;
+import cn.managame.data.annotation.Repository;
 import cn.managame.data.mysql.Fixtures.Database;
 import cn.managame.data.mysql.Fixtures.Item;
 import cn.managame.data.mysql.Fixtures.Items;
@@ -150,12 +152,17 @@ class MysqlEntityMapperTest {
         assertEquals(1, players().size());
     }
 
+    @Repository
+    @Preload
+    static final class AllPlayers extends SingleRepository<Long, Player> {}
+
     @Test
     void preloadsAWholeTable() {
         database.execute("INSERT INTO player VALUES (7, 'bob', 3, 50, '{\"1001\":2}')");
         database.execute("INSERT INTO player VALUES (8, 'cid', 1, 0, '{}')");
-        try (GameData preloaded = GameData.builder().errorHandler(new ReportedFailures()).preloadedRepositories(new MysqlEntityMapper(database, new Json()), List.of(Players.class)).build()) {
-            Players all = preloaded.repository(Players.class);
+        try (GameData preloaded = GameData.builder().errorHandler(new ReportedFailures())
+                .repositories(new MysqlEntityMapper(database, new Json()), List.of(AllPlayers.class)).build()) {
+            AllPlayers all = preloaded.repository(AllPlayers.class);
             assertEquals(Set.of(7L, 8L), all.all().stream().map(player -> player.id).collect(Collectors.toSet()));
             assertEquals(2L, all.get(7L).items.get(1001));
         }
@@ -351,6 +358,7 @@ class MysqlEntityMapperTest {
     @Table(name = "marker")
     static class Marker { @Id long id; }
 
+    @Repository
     static class Markers extends SingleRepository<Long, Marker> {}
 
     @Test
@@ -438,10 +446,13 @@ class MysqlEntityMapperTest {
         List<String> titles = new CopyOnWriteArrayList<>();
     }
 
+    @Repository
     static final class MissingColumns extends SingleRepository<Long, WithMissingColumn> {}
 
+    @Repository
     static final class WithoutTables extends SingleRepository<Long, WithoutTable> {}
 
+    @Repository
     static final class WithJsons extends SingleRepository<Long, WithJson> {}
 
     @Test

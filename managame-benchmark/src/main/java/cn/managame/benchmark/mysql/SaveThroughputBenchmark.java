@@ -3,6 +3,7 @@ package cn.managame.benchmark.mysql;
 import cn.managame.data.GameData;
 import cn.managame.data.SingleRepository;
 import cn.managame.data.annotation.Id;
+import cn.managame.data.annotation.Repository;
 import cn.managame.data.mysql.MysqlEntityMapper;
 import cn.managame.data.mysql.annotation.Table;
 import java.sql.Connection;
@@ -66,6 +67,7 @@ public class SaveThroughputBenchmark {
         }
     }
 
+    @Repository
     public static final class Players extends SingleRepository<Long, Player> {}
 
     private final Player[] entities = new Player[ROWS];

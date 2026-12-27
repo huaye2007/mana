@@ -8,6 +8,8 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import cn.managame.data.Fixtures.AllItems;
+import cn.managame.data.Fixtures.AllPlayers;
 import cn.managame.data.Fixtures.Item;
 import cn.managame.data.Fixtures.Items;
 import cn.managame.data.Fixtures.Player;
@@ -26,12 +28,12 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-/** Repositories registered with preloadedRepositories: the whole table in memory from build on, never asked again. */
+/** Repositories marked for preload keep the whole table in memory from build on, never asked again. */
 class PreloadTest {
     private final MemoryMapper database = new MemoryMapper();
     private GameData data;
-    private Players players;
-    private Items items;
+    private AllPlayers players;
+    private AllItems items;
 
     /** Rows a server that ran before this one left: players 1 and 2, the items of player 1. */
     @BeforeEach
@@ -42,10 +44,10 @@ class PreloadTest {
             earlier.repository(Items.class).insert(new Item(11, 1, 0, 5001, 1));
             earlier.repository(Items.class).insert(new Item(12, 1, 1, 5002, 1));
         }
-        data = GameData.builder().errorHandler(new ReportedFailures()).preloadedRepositories(database, List.of(Players.class, Items.class))
+        data = GameData.builder().errorHandler(new ReportedFailures()).repositories(database, List.of(AllPlayers.class, AllItems.class))
                 .flushInterval(Duration.ofMinutes(1)).cacheExpire(Duration.ofNanos(1)).build();
-        players = data.repository(Players.class);
-        items = data.repository(Items.class);
+        players = data.repository(AllPlayers.class);
+        items = data.repository(AllItems.class);
     }
 
     @AfterEach
@@ -61,7 +63,7 @@ class PreloadTest {
             }
         };
         DataException failure = assertThrows(DataException.class, () -> GameData.builder().errorHandler(new ReportedFailures())
-                .preloadedRepositories(repeated, List.of(Players.class)).build());
+                .repositories(repeated, List.of(AllPlayers.class)).build());
         assertEquals(DATA_LOAD_FAILED, failure.errorCode());
     }
 
@@ -74,7 +76,7 @@ class PreloadTest {
                 }
             };
             var failure = assertThrows(DataException.class, () -> GameData.builder().errorHandler(new ReportedFailures())
-                    .preloadedRepositories(repeated, List.of(Items.class)).build().close());
+                    .repositories(repeated, List.of(AllItems.class)).build().close());
             assertEquals(DATA_LOAD_FAILED, failure.errorCode());
         }
     }
@@ -87,7 +89,7 @@ class PreloadTest {
             }
         };
         DataException failure = assertThrows(DataException.class, () -> GameData.builder().errorHandler(new ReportedFailures())
-                .preloadedRepositories(repeated, List.of(Items.class)).build());
+                .repositories(repeated, List.of(AllItems.class)).build());
         assertEquals(DATA_LOAD_FAILED, failure.errorCode());
     }
 
@@ -181,7 +183,7 @@ class PreloadTest {
 
             @Override public void write(EntityType type, DataOperation operation, List<? extends Change> batch) {}
         };
-        DataException failure = assertThrows(DataException.class, () -> GameData.builder().errorHandler(new ReportedFailures()).preloadedRepositories(noTables, List.of(Players.class)).build());
+        DataException failure = assertThrows(DataException.class, () -> GameData.builder().errorHandler(new ReportedFailures()).repositories(noTables, List.of(AllPlayers.class)).build());
         assertEquals(DATA_LOAD_FAILED, failure.errorCode());
         assertInstanceOf(UnsupportedOperationException.class, failure.getCause());
     }

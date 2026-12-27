@@ -25,7 +25,7 @@ logs, and the application picks them per repository:
 | Package | Holds |
 | --- | --- |
 | `cn.managame.data` | what business code uses: `GameData`, the repositories, `GroupKeys`, `MapKeys`, `DataException`, `DataFailure`, `DataErrorHandler`, `DataOperation` |
-| `cn.managame.data.annotation` | `@Id`, `@GroupKey`, `@MapKey` |
+| `cn.managame.data.annotation` | `@Repository`, `@Preload`, `@Id`, `@GroupKey`, `@MapKey` |
 | `cn.managame.data.spi` | what a database or log destination implements: `EntityMapper`, `LogWriter`, and what they read, `EntityType`, `EntityField`, `Change`, with `RetryableFailures`, `InsertFailureException`, `UnknownWriteResultException` and `DelegatingEntityMapper`, for a mapper around another |
 | `cn.managame.data.internal` | the implementation; public only so the other packages can reach it, not API, and it may change in any release |
 
@@ -57,16 +57,20 @@ public class Item {
 public record ItemLog(long playerId, int slot, int delta) {}    // a log can be any class
 ```
 
-A repository is a subclass with its type arguments and nothing else:
+Declare each repository as an empty subclass. Applications can discover single, group and log repositories
+through the runtime annotation `cn.managame.data.annotation.Repository`. Explicit registration can omit it.
 
 ```java
+@Repository
 public class Players extends SingleRepository<Long, Player> {}  // ID is Long for @Id long
+@Repository
 public class Items extends GroupRepository<Integer, Item> {}    // MK is Integer for @MapKey int
+@Repository
 public class ItemLogs extends LogRepository<ItemLog> {}
 ```
 
-Build once, at startup, naming where each repository's data goes; a collection of classes, as a container
-integration finds them, or the classes one by one:
+At startup, pass entity repository classes and their mapper to `repositories`, and log repository classes and
+their writer to `logRepositories`. GameData creates the instances and does no classpath scanning.
 
 ```java
 LogWriter logService = (logType, logs) -> http.post("/logs/" + logType.getSimpleName(), json.encode(logs));
@@ -169,10 +173,20 @@ data.close();                                            // writes what is left
 - **Leaving memory.** An entity or group expires after `cacheExpire` (30 minutes by default) without access. A
   later read loads it again, with its changes not yet written laid over what the database returns: the very same
   instances, so a reload never returns older data than memory had.
-- **Whole tables.** A table that fits in memory and is read all the time, such as guilds, registers with
-  `preloadedRepositories(mapper, types)`. Build reads it whole through the mapper's `loadTable`. Its entries never
-  expire. An id or group not in memory does not exist, so no read asks the database, and `all()` lists every
+- **Whole tables.** Mark a concrete `SingleRepository` or `GroupRepository` with `@Preload` and register it
+  alongside on-demand repositories. At startup, `build()` calls the mapper's `loadTable` once. Entries never expire.
+  An id or group not in memory does not exist, so no read asks the database, and `all()` lists every
   entity, or group. Deleting the last row removes a preloaded group. A later insert creates a new group map.
+  The build fails if the mapper lacks `loadTable` or a log repository carries `@Preload`.
+
+For example, if all guilds fit in memory, pass `Guilds.class` and `Players.class` together to `repositories(mapper, types)`.
+This loads every guild at startup and still loads players by id on demand.
+
+```java
+@Repository
+@Preload
+public class Guilds extends SingleRepository<Long, Guild> {}
+```
 
 ## Skipping loads of new data
 
@@ -411,7 +425,6 @@ answers itself, as in [Skipping loads of new data](#skipping-loads-of-new-data).
 | Setting | Default | |
 | --- | --- | --- |
 | `repositories(EntityMapper, Collection)` | | entity repositories and the mapper that keeps them |
-| `preloadedRepositories(EntityMapper, Collection)` | | entity repositories kept whole in memory, read at build |
 | `logRepositories(LogWriter, Collection)` | | log repositories and the writer that writes them |
 | `flushInterval` | 1 s | delay between write rounds |
 | `batchSize` | 500 | changes or logs per batch |

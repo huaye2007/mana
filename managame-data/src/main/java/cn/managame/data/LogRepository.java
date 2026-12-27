@@ -12,7 +12,7 @@ import java.util.Objects;
 /**
  * Logs that are never read back, such as item flows, handed to the {@link cn.managame.data.spi.LogWriter} registered
  * for them: a MySQL table, a log service over HTTP, wherever the application keeps them. Extend it with the log type
- * and nothing else, {@code class ItemLogs extends LogRepository<ItemLog> {}}, and get the instance from
+ * and nothing else, {@code @Repository class ItemLogs extends LogRepository<ItemLog> {}}, and get the instance from
  * {@link GameData#repository}. Logs wait in a queue of the builder's {@code logQueueCapacity} and are written in
  * batches in the next round, which reads them then: do not change a log once inserted.
  */

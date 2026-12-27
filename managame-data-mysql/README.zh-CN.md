@@ -142,7 +142,8 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
 
 ## 读实体
 
-每张表的 SQL 在 prepare 时生成。`load` 和 `loadGroup` 各用一条 SELECT。`loadTable` 用一条 SELECT 读取整张常驻表。
+每张表的 SQL 在 prepare 时生成。`load` 和 `loadGroup` 各用一条 SELECT。标有 `@Preload` 的仓库在启动时通过
+`loadTable` 用一条 SELECT 读取整张表。
 批量删除、检查 id 和关联更新复用两种长度的 SQL。不超过 32 行的批次使用短语句，更大的批次每条语句最多处理 100 行。
 
 ## 写实体
@@ -203,6 +204,8 @@ public class ItemLog {
 - 日志类遵守实体的规则（字段不能是 final、有无参构造器），但没有 key。
 - `@PartitionKey` 用于分表：VALUE 直接用整数或 String 字段作为后缀，DAY、MONTH、YEAR 把毫秒时间戳按 Writer 的分区时区
   （默认 UTC）格式化。同一批内，时间戳仍在当前分表的本地日历区间时复用分表，允许乱序写入。
+  `VALUE` 按字段原值归组，每批只为每个分区生成一次表名。准备新分表前，Writer 先校验整批后缀
+  （仅限英文字母、数字和下划线）和完整表名长度（最多 64 个字符）。
   首次写入分表前，Writer 通过 JDBC 元数据核对完整表名。缺表时在事务外用
   `CREATE TABLE IF NOT EXISTS ... LIKE` 基表创建。后续批次复用已准备的 SQL，运行期间请保留仍在写入的分表。
 - 一批日志一个事务，不管它们分到几张分区表。

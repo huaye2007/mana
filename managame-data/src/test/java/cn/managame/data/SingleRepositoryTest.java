@@ -10,10 +10,12 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import cn.managame.data.Fixtures.AllPlayers;
 import cn.managame.data.Fixtures.Player;
 import cn.managame.data.Fixtures.Players;
 import cn.managame.data.Fixtures.ReportedFailures;
 import cn.managame.data.annotation.Id;
+import cn.managame.data.annotation.Repository;
 import cn.managame.data.spi.EntityType;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -43,8 +45,10 @@ class SingleRepositoryTest {
     private List<Object> levels() { return database.rows(Player.class).stream().map(row -> row.get("level")).toList(); }
 
     static class Account { @Id String name; }
+    @Repository
     static class Accounts extends SingleRepository<String, Account> {}
     static class Zone { @Id int id; }
+    @Repository
     static class Zones extends SingleRepository<Integer, Zone> {}
 
     @Test
@@ -97,7 +101,7 @@ class SingleRepositoryTest {
         try (var lazy = GameData.builder().errorHandler(new ReportedFailures()).repositories(storage, List.of(Players.class)).build()) {
             assertEquals(DATA_LOAD_FAILED, assertThrows(DataException.class, () -> lazy.repository(Players.class).get(1L)).errorCode());
         }
-        var builder = GameData.builder().errorHandler(new ReportedFailures()).preloadedRepositories(storage, List.of(Players.class));
+        var builder = GameData.builder().errorHandler(new ReportedFailures()).repositories(storage, List.of(AllPlayers.class));
         assertEquals(DATA_LOAD_FAILED, assertThrows(DataException.class, builder::build).errorCode());
     }
 

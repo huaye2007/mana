@@ -69,6 +69,14 @@ public class RepositoryBenchmark {
 
     @TearDown(Level.Trial) public void stop() { fixture.close(); }
 
+    @Benchmark public GroupKeys groupKey() { return GroupKeys.of(ids[next++ & (PLAYERS - 1)]); }
+
+    @Benchmark public GroupKeys compositeGroupKey() { return GroupKeys.of(ids[next++ & (PLAYERS - 1)], FIRST_SLOT); }
+
+    @Benchmark public Map<Integer, Item> getWithNewKey() {
+        return items.getGroup(GroupKeys.of(groupKeys[next++ & (PLAYERS - 1)].valueAt(0)));
+    }
+
     @Benchmark public String compositeKey() { return MapKeys.of(ids[next++ & (PLAYERS - 1)], FIRST_SLOT); }
 
     @Benchmark public Player get() { return players.get(ids[next++ & (PLAYERS - 1)]); }

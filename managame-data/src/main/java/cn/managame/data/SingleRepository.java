@@ -22,7 +22,7 @@ import java.util.function.Function;
 
 /**
  * Entities kept by their {@code @Id}, such as players. Extend it with the id and entity types and nothing else,
- * {@code class Players extends SingleRepository<Long, Player> {}}, and get the instance from
+ * {@code @Repository class Players extends SingleRepository<Long, Player> {}}, and get the instance from
  * {@link GameData#repository}.
  *
  * <p>Reads come from memory; an entity not in memory is loaded on the asking thread, once however many threads ask for
@@ -37,7 +37,7 @@ import java.util.function.Function;
  * entity unused for the builder's {@code cacheExpire} leaves memory. A later {@code get}
  * returns its unwritten state if it has one, the very same instance.
  *
- * <p>A repository registered with {@code preloadedRepositories} reads its whole table while GameData is built and
+ * <p>A repository marked with {@code @Preload} reads its whole table while GameData is built and
  * keeps every entity in memory for good: an id not in memory does not exist, so no read asks the database, and
  * {@link #all()} lists every entity.
  *
@@ -87,7 +87,7 @@ public abstract class SingleRepository<ID, E> {
     }
 
     /**
-     * Every entity, live and for reading, of a repository registered with {@code preloadedRepositories};
+     * Every entity, live and for reading, of a repository marked with {@code @Preload};
      * IllegalStateException for one that loads on demand, whose memory holds only some.
      */
     @SuppressWarnings("unchecked")

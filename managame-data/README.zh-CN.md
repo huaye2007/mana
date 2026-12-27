@@ -23,7 +23,7 @@
 | 包 | 内容 |
 | --- | --- |
 | `cn.managame.data` | 业务代码使用的：`GameData`、各 Repository、`GroupKeys`、`MapKeys`、`DataException`、`DataFailure`、`DataErrorHandler`、`DataOperation` |
-| `cn.managame.data.annotation` | `@Id`、`@GroupKey`、`@MapKey` |
+| `cn.managame.data.annotation` | `@Repository`、`@Preload`、`@Id`、`@GroupKey`、`@MapKey` |
 | `cn.managame.data.spi` | 数据库或日志去处要实现的：`EntityMapper`、`LogWriter`，以及它们读取的 `EntityType`、`EntityField`、`Change`，还有 `RetryableFailures`、`InsertFailureException`、`UnknownWriteResultException` 和用来包住另一个 Mapper 的 `DelegatingEntityMapper` |
 | `cn.managame.data.internal` | 内部实现；只是为了让其他包能调用才是 public，不是 API，任何版本都可能变 |
 
@@ -55,15 +55,20 @@ public class Item {
 public record ItemLog(long playerId, int slot, int delta) {}    // 日志可以是任意类
 ```
 
-Repository 是只带类型参数、不用写方法的子类：
+Repository 是只带类型参数、不用写方法的子类。应用可以通过运行时注解
+`cn.managame.data.annotation.Repository` 扫描单条、分组和日志仓库。显式注册时可省略该注解。
 
 ```java
+@Repository
 public class Players extends SingleRepository<Long, Player> {}  // @Id 是 long，ID 用 Long
+@Repository
 public class Items extends GroupRepository<Integer, Item> {}    // @MapKey 是 int，MK 用 Integer
+@Repository
 public class ItemLogs extends LogRepository<ItemLog> {}
 ```
 
-启动时构建一次，并指定每个 Repository 的数据写到哪里；类可以用集合传入（方便容器集成扫描后传入），也可以逐个列出：
+启动时把实体仓库类和对应的 Mapper 传给 `repositories`，把日志仓库类和 Writer 传给 `logRepositories`。
+GameData 负责创建实例，不会自行扫描类路径。
 
 ```java
 LogWriter logService = (logType, logs) -> http.post("/logs/" + logType.getSimpleName(), json.encode(logs));
@@ -148,9 +153,20 @@ data.close();                                            // 写完剩下的修�
   id 从不读取数据库。
 - **离开内存。** 实体或组在 `cacheExpire`（默认 30 分钟）内无人访问就会自动过期。之后再读会重新加载，并把
   还没写入的修改叠加在数据库返回的结果上：用的是同一批实例，所以重新加载永远不会比内存里的数据旧。
-- **整表常驻。** 能放进内存又一直要读的表（例如公会）用 `preloadedRepositories(mapper, types)` 注册：build 时通过 Mapper 的
-  `loadTable` 整表读入，常驻数据不会过期。内存里没有的 id 或组就是不存在，所以读取从不查库，`all()` 列出全部实体（或组）。
+- **整表常驻。** 给 `SingleRepository` 或 `GroupRepository` 的具体子类加 `@Preload`，和按需加载的仓库一起注册。
+  `build()` 调用 Mapper 的 `loadTable` 整表读入，数据不会过期。
+  内存里没有的 id 或组就是不存在，所以读取从不查库，`all()` 列出全部实体（或组）。
   常驻组删除最后一行时释放组，之后重新插入会创建新的组 Map。
+  如果 Mapper 不支持整表加载，或日志仓库标了 `@Preload`，构建会失败。
+
+例如，公会表可以整个放进内存。把 `Guilds.class` 和 `Players.class` 一起传给 `repositories(mapper, types)`，
+就能在启动时加载全部公会，玩家仍按 id 加载。
+
+```java
+@Repository
+@Preload
+public class Guilds extends SingleRepository<Long, Guild> {}
+```
 
 ## 新数据免查库
 
@@ -358,7 +374,6 @@ for (EntityStats stats : data.stats().entities())
 | 设置 | 默认值 | |
 | --- | --- | --- |
 | `repositories(EntityMapper, Collection)` | | 实体 Repository 及保存它们的 Mapper |
-| `preloadedRepositories(EntityMapper, Collection)` | | 整表常驻内存、build 时读入的实体 Repository |
 | `logRepositories(LogWriter, Collection)` | | 日志 Repository 及写它们的 Writer |
 | `flushInterval` | 1 秒 | 两轮写入的间隔 |
 | `batchSize` | 500 | 每批的修改或日志数 |

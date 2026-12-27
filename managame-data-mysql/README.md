@@ -160,9 +160,10 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
 
 ## Reading entities
 
-The mapper prepares SQL once per table. `load` and `loadGroup` each use one SELECT. `loadTable` reads a preloaded
-table with one SELECT. Batch deletes, existence checks and joined updates reuse two SQL widths. Batches of up to 32
-rows use the shorter statement. Larger batches use up to 100 rows per statement.
+The mapper prepares SQL once per table. `load` and `loadGroup` each use one SELECT. For a repository marked with
+`@Preload`, `loadTable` reads the whole table at startup with one SELECT. Batch deletes, existence checks and
+joined updates reuse two SQL widths. Batches of up to 32 rows use the shorter statement.
+Larger batches use up to 100 rows per statement.
 
 ## Writing entities
 
@@ -233,9 +234,11 @@ public class ItemLog {
 - `@PartitionKey` splits the table: VALUE uses an integral or String field as the suffix, DAY, MONTH and YEAR format
   epoch milliseconds in the writer's partition zone (UTC by default). Within a batch, the writer reuses the
   current partition while timestamps stay in its local calendar interval. Logs may arrive out of order.
-  Before the first batch for a partition,
-  the writer checks its exact table name in JDBC metadata and creates a missing table with
-  `CREATE TABLE IF NOT EXISTS ... LIKE` outside the transaction. Later batches reuse the prepared SQL.
+  For `VALUE`, the writer groups rows by the field value and builds each table name once per batch.
+  It checks every suffix (ASCII letters, digits and underscores) and full name (up to 64 characters) before
+  preparing any new partition. On first use, the writer checks the exact table name in JDBC metadata and
+  creates a missing table with `CREATE TABLE IF NOT EXISTS ... LIKE` outside the transaction.
+  Later batches reuse the prepared SQL.
   Keep active partition tables in place while the writer is running.
 - A batch is one transaction, whatever partition tables its logs go to.
 - Without `@PartitionKey`, the writer prepares the INSERT SQL at startup and sends each batch straight to the base table.

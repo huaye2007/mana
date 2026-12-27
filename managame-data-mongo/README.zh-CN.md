@@ -63,7 +63,8 @@ MongoEntityMapper mapper = MongoEntityMapper.builder(database).createMissing(fal
 
 ## 读取
 
-`load` 按 `_id` 查文档，`loadGroup` 按分组字段查。整表常驻的 Repository 用 `loadTable` 读出全部文档。
+`load` 按 `_id` 查文档，`loadGroup` 按分组字段查。标有 `@Preload` 的仓库在启动时用 `loadTable` 读出全部文档。
+分组和整表读取都会在结束时关闭游标，解码失败也一样。
 
 ## 写入
 

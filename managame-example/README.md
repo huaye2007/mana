@@ -16,6 +16,9 @@ Reference game server application assembled with plain Spring (`spring-context`)
   ```
 - [ClientMain](src/main/java/cn/managame/example/client/ClientMain.java): sample TCP client that connects to the game server, logs in, and enters the world via RPC.
 
+The repository classes use `cn.managame.data.annotation.Repository` for discovery. `DataConfig` registers all three
+explicitly and uses `@Bean` to expose the instances created by GameData to Spring.
+
 The gateway and client both set Netty's `MESSAGE_SIZE_ESTIMATOR` to `GamePacketCodec.SIZES`. While a packet
 waits for encoding, its estimated size includes the 4-byte length, 12-byte header and serialized protobuf body.
 

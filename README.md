@@ -89,7 +89,7 @@ timer, a call to another process, whose answer continues on it.
 
 Start from the bottom and open the doors last, so a message that arrives finds everything behind it ready:
 
-1. `GameData.build()`: reads the entity classes, has each mapper check its tables, loads the preloaded ones.
+1. `GameData.Builder.build()` checks entity classes, prepares each mapper's tables and loads repositories marked with `@Preload`.
 2. `GameRuntime.build()`, then the `Dispatcher`, `EventBus`, `HttpRoutes` and `GameTimer` on it.
 3. `RpcNode.start()` with the `RpcHandler`, then `createPeer` for the nodes this one dials. What must be done with a
    peer before serving, such as registering with a world server, starts from the `RpcHandler`'s `onConnected`.

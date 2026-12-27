@@ -6,6 +6,7 @@ import cn.managame.data.SingleRepository;
 import cn.managame.data.annotation.GroupKey;
 import cn.managame.data.annotation.Id;
 import cn.managame.data.annotation.MapKey;
+import cn.managame.data.annotation.Repository;
 import cn.managame.data.mysql.JsonCodec;
 import cn.managame.data.mysql.MysqlEntityMapper;
 import cn.managame.data.mysql.annotation.Table;
@@ -85,10 +86,13 @@ final class MysqlServer implements AutoCloseable {
         }
     }
 
+    @Repository
     public static final class Players extends SingleRepository<Long, Player> {}
 
+    @Repository
     public static final class Bags extends SingleRepository<Long, Bag> {}
 
+    @Repository
     public static final class Items extends GroupRepository<Integer, Item> {}
 
     static final int BAG_ITEMS = 50;

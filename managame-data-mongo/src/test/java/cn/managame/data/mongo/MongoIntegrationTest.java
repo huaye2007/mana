@@ -14,6 +14,8 @@ import cn.managame.data.SingleRepository;
 import cn.managame.data.annotation.GroupKey;
 import cn.managame.data.annotation.Id;
 import cn.managame.data.annotation.MapKey;
+import cn.managame.data.annotation.Preload;
+import cn.managame.data.annotation.Repository;
 import cn.managame.data.mongo.annotation.Collection;
 import cn.managame.data.mongo.annotation.Field;
 import cn.managame.data.spi.EntityType;
@@ -60,7 +62,12 @@ class MongoIntegrationTest {
         }
     }
 
+    @Repository
     static final class Players extends SingleRepository<Long, Player> {}
+
+    @Repository
+    @Preload
+    static final class AllPlayers extends SingleRepository<Long, Player> {}
 
     @Test
     void insertingAnExistingIdNeverReplacesADifferentDocument() {
@@ -100,8 +107,8 @@ class MongoIntegrationTest {
                 assertEquals(Map.of(5001, 3L), players.get(7L).items);
                 assertNull(players.get(8L));
                 assertEquals(49, database.getCollection("player").countDocuments());
-                try (GameData preloaded = GameData.builder().errorHandler(failure -> {}).preloadedRepositories(new MongoEntityMapper(database), List.of(Players.class)).build()) {
-                    assertEquals(49, preloaded.repository(Players.class).all().size());
+                try (GameData preloaded = GameData.builder().errorHandler(failure -> {}).repositories(new MongoEntityMapper(database), List.of(AllPlayers.class)).build()) {
+                    assertEquals(49, preloaded.repository(AllPlayers.class).all().size());
                 }
                 players.update(9L, player -> player.level = 2);
                 database.getCollection("player").deleteOne(new Document("_id", 9L));
@@ -130,6 +137,7 @@ class MongoIntegrationTest {
         }
     }
 
+    @Repository
     static final class Items extends GroupRepository<Integer, Item> {}
 
     private static Map<Integer, Item> storedItems(MongoDatabase database, GroupKeys group) {

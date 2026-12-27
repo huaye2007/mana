@@ -8,6 +8,7 @@ import cn.managame.data.SingleRepository;
 import cn.managame.data.annotation.GroupKey;
 import cn.managame.data.annotation.Id;
 import cn.managame.data.annotation.MapKey;
+import cn.managame.data.annotation.Repository;
 import cn.managame.data.mysql.annotation.PartitionKey;
 import cn.managame.data.mysql.annotation.PartitionType;
 import cn.managame.data.mysql.annotation.Table;
@@ -100,10 +101,13 @@ final class Fixtures {
         }
     }
 
+    @Repository
     static final class Players extends SingleRepository<Long, Player> {}
 
+    @Repository
     static final class Items extends GroupRepository<Integer, Item> {}
 
+    @Repository
     static final class ItemLogs extends LogRepository<ItemLog> {}
 
     /** The application's JSON codec, here over Jackson. */

@@ -73,8 +73,8 @@ MongoEntityMapper mapper = MongoEntityMapper.builder(database).createMissing(fal
 
 ## Reading
 
-`load` finds a document by `_id` and `loadGroup` by the group fields. `loadTable` reads every document of a
-preloaded collection.
+`load` finds a document by `_id` and `loadGroup` by the group fields. `loadTable` reads the whole collection at startup
+for a repository marked with `@Preload`. Both multi-document reads close their cursor even if decoding fails.
 
 ## Writing
 

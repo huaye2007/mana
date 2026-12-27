@@ -5,13 +5,17 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import cn.managame.data.Fixtures.AllPlayers;
 import cn.managame.data.Fixtures.ItemLogs;
 import cn.managame.data.Fixtures.Players;
 import cn.managame.data.Fixtures.ReportedFailures;
 import cn.managame.data.annotation.GroupKey;
 import cn.managame.data.annotation.Id;
+import cn.managame.data.annotation.Preload;
+import cn.managame.data.annotation.Repository;
 import cn.managame.data.spi.EntityMapper;
 import cn.managame.data.spi.EntityType;
+import cn.managame.data.spi.LogWriter;
 import java.lang.reflect.ParameterizedType;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -51,12 +55,16 @@ class BuildTest {
         @GroupKey long playerId;
     }
 
+    @Repository
     static final class NoIds extends SingleRepository<Long, NoId> {}
 
+    @Repository
     static final class FinalFields extends SingleRepository<Long, FinalField> {}
 
+    @Repository
     static final class WronglyKeyed extends SingleRepository<Integer, Fixtures.Player> {}
 
+    @Repository
     static final class Groups extends GroupRepository<Long, GroupWithoutMapKey> {}
 
     static class Defaults {
@@ -82,6 +90,8 @@ class BuildTest {
         List<Integer> slots = new ArrayList<>();
     }
     static class Unsafe extends Parent { @Id long id; }
+    @Repository
+    @Preload
     static class UnsafeRows extends SingleRepository<Long, Unsafe> {}
     static class UnsafeMap { Map<String, Long> scores = new HashMap<>(); }
     static class UnsafeSet { Set<String> tags = new HashSet<>(); }
@@ -149,7 +159,7 @@ class BuildTest {
             @Override public void prepare(EntityType type) { throw new AssertionError("mapper must not be called"); }
         };
         var error = assertThrows(IllegalArgumentException.class, () -> GameData.builder().errorHandler(new ReportedFailures())
-                .preloadedRepositories(storage, List.of(UnsafeRows.class)).build().close());
+                .repositories(storage, List.of(UnsafeRows.class)).build().close());
         assertTrue(error.getMessage().contains("Parent.slots"));
         assertTrue(error.getMessage().contains("ArrayList"));
         assertTrue(error.getMessage().contains("CopyOnWriteArrayList"));
@@ -173,7 +183,7 @@ class BuildTest {
             @Override public void prepare(EntityType type) { throw new AssertionError("prepared " + type); }
         };
         var error = assertThrows(IllegalArgumentException.class, () -> GameData.builder().errorHandler(new ReportedFailures())
-                .preloadedRepositories(storage, List.of(Players.class, UnsafeRows.class)).build().close());
+                .repositories(storage, List.of(AllPlayers.class, UnsafeRows.class)).build().close());
         assertTrue(error.getMessage().contains("Parent.slots"));
         assertEquals(0, storage.tableLoads.get());
     }
@@ -185,7 +195,7 @@ class BuildTest {
             @Override public void prepare(EntityType type) { throw new IllegalStateException("cannot prepare"); }
         };
         var builder = GameData.builder().errorHandler(new ReportedFailures())
-                .preloadedRepositories(storage, List.of(Players.class)).repositories(failing, List.of(Fixtures.Items.class));
+                .repositories(storage, List.of(AllPlayers.class)).repositories(failing, List.of(Fixtures.Items.class));
         assertThrows(IllegalStateException.class, builder::build);
         assertEquals(0, storage.tableLoads.get());
     }
@@ -218,9 +228,64 @@ class BuildTest {
         assertSame(refused, assertThrows(IllegalStateException.class, () -> GameData.builder().errorHandler(new ReportedFailures()).repositories(refusing, List.of(Players.class)).build()));
     }
 
+    @Repository
+    @Preload
+    static class PreloadedLogs extends LogRepository<Fixtures.ItemLog> {}
+
+    @Test
+    void rejectsPreloadOnLogsBeforePreparingTheWriter() {
+        var writer = new LogWriter() {
+            @Override public void prepare(Class<?> type) { throw new AssertionError("prepared " + type); }
+            @Override public void write(Class<?> type, List<Object> logs) { throw new AssertionError("wrote " + type); }
+        };
+        var failure = assertThrows(IllegalArgumentException.class, () -> GameData.builder().errorHandler(new ReportedFailures())
+                .logRepositories(writer, List.of(PreloadedLogs.class)).build().close());
+        assertTrue(failure.getMessage().contains("@Preload"));
+    }
+
+    @Preload
+    static class ExplicitPlayers extends SingleRepository<Long, Fixtures.Player> {}
+
+    @Test
+    void explicitRegistrationCanPreloadWithoutTheDiscoveryMarker() {
+        try (GameData data = GameData.builder().errorHandler(new ReportedFailures())
+                .repositories(database, List.of(ExplicitPlayers.class)).build()) {
+            assertEquals(1, database.tableLoads.get());
+            assertTrue(data.repository(ExplicitPlayers.class).all().isEmpty());
+        }
+    }
+
+    @Test
+    void registrationMethodSelectsTheRoleOfADualBackend() {
+        class Store extends MemoryMapper implements LogWriter {
+            final List<Object> logs = new ArrayList<>();
+            @Override public boolean isRetryable(Throwable failure) { return false; }
+            @Override public void write(Class<?> type, List<Object> rows) { logs.addAll(rows); }
+        }
+        var store = new Store();
+        var log = new Fixtures.ItemLog(7, 10, 1);
+        try (GameData data = GameData.builder().errorHandler(new ReportedFailures())
+                .repositories(store, List.of(AllPlayers.class, Fixtures.Items.class))
+                .logRepositories(store, List.of(ItemLogs.class)).build()) {
+            assertEquals(1, store.tableLoads.get());
+            assertTrue(data.repository(AllPlayers.class).all().isEmpty());
+            assertThrows(IllegalStateException.class, () -> data.repository(Fixtures.Items.class).all());
+            data.repository(ItemLogs.class).insert(log);
+            data.flushLogs();
+            assertEquals(List.of(log), store.logs);
+        }
+        assertThrows(IllegalArgumentException.class, () -> GameData.builder().errorHandler(new ReportedFailures())
+                .repositories(store, List.of(ItemLogs.class)).build().close());
+        assertThrows(IllegalArgumentException.class, () -> GameData.builder().errorHandler(new ReportedFailures())
+                .logRepositories(store, List.of(Players.class)).build().close());
+    }
+
     @Test
     void takesRepositoriesAsACollection() {
-        List<Class<?>> scanned = List.of(Players.class);   // as a container integration finds them
+        List<Class<?>> candidates = List.of(Players.class, Fixtures.Items.class, Fixtures.Player.class);
+        List<Class<?>> scanned = candidates.stream().filter(type -> type.isAnnotationPresent(Repository.class)).toList();
+        assertEquals(List.of(Players.class, Fixtures.Items.class), scanned);
+        assertTrue(ItemLogs.class.isAnnotationPresent(Repository.class));
         try (GameData data = GameData.builder().errorHandler(new ReportedFailures()).repositories(database, scanned).build()) {
             assertEquals(Players.class, data.repository(Players.class).getClass());
         }

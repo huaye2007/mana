@@ -14,6 +14,7 @@ import cn.managame.data.SingleRepository;
 import cn.managame.data.annotation.GroupKey;
 import cn.managame.data.annotation.Id;
 import cn.managame.data.annotation.MapKey;
+import cn.managame.data.annotation.Repository;
 import cn.managame.data.mysql.annotation.Column;
 import cn.managame.data.mysql.annotation.PartitionKey;
 import cn.managame.data.mysql.annotation.PartitionType;
@@ -87,10 +88,13 @@ class MysqlIntegrationTest {
         }
     }
 
+    @Repository
     static final class Players extends SingleRepository<Long, Player> {}
 
+    @Repository
     static final class Items extends GroupRepository<Integer, Item> {}
 
+    @Repository
     static final class Logs extends LogRepository<Log> {}
 
     @Table(name = "managame_it_string")
@@ -110,6 +114,7 @@ class MysqlIntegrationTest {
         }
     }
 
+    @Repository
     static final class NamedItems extends GroupRepository<Integer, NamedItem> {}
 
     private static GameData namedItems(MysqlEntityMapper mapper, Fixtures.ReportedFailures failures) {
@@ -286,8 +291,10 @@ class MysqlIntegrationTest {
         }
     }
 
+    @Repository
     static final class Mades extends SingleRepository<Long, Made> {}
 
+    @Repository
     static final class MadeItems extends GroupRepository<Integer, MadeItem> {}
 
     @Test
