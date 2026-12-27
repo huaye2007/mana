@@ -183,3 +183,8 @@ The root `pom.xml` only aggregates: no project inherits from it, and each still 
 below it are installed, such as `cd managame-runtime && mvn install`.
 
 Tests open real loopback connections, and the data tests use an in-memory database. Conventions for contributors and coding agents are in [AGENTS.md](AGENTS.md).
+
+## License
+
+managame uses the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Section 2 excludes Anthropic and
+related parties from the license grant. Independent users may choose their own tools under Section 2(c).

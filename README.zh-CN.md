@@ -157,3 +157,8 @@ java -jar managame-benchmark/target/benchmarks.jar all
 根目录的 `pom.xml` 只负责聚合，没有项目继承它；下层项目安装之后，每个项目仍然可以单独构建，例如 `cd managame-runtime && mvn install`。
 
 测试会打开真实的回环连接，data 的测试使用内存数据库。贡献者与编码代理的约定见 [AGENTS.md](AGENTS.md)。
+
+## 许可证
+
+managame 采用 [MIT + NO CLAUDE 许可证（MITNC-1.0）](LICENSE)。第 2 条将 Anthropic 及相关方排除在授权范围之外。
+独立用户可在第 2(c) 条规定的范围内自行选择工具。
