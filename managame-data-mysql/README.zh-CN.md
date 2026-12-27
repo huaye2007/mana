@@ -157,6 +157,7 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
   MySQL 8.0.19 及以上版本对 int 或 long 主键使用 [VALUES ROW](https://dev.mysql.com/doc/refman/8.0/en/values.html)
   按 id 关联更新，每条语句最多处理 100 行。最后剩余 8 到 32 行时用短语句。少于 8 行或不支持关联更新时，
   使用批量 `UPDATE ... WHERE id = ?`。更新数为零或不确定时，在同一事务中核对 id，值未变化也算成功。
+  只核对一个 id 时只绑定一个参数，批次失败后拆成单行处理时也一样。
   只有键字段的实体跳过行编码，直接校验 id 并检查记录是否存在。待写批次可能保留原数组，更新 `byte[]` 时要整体替换。
 - **DELETE** 按单个 id 删除，或用每条最多 100 个 id 的 `IN` 语句分批删除。
 - 启动时通常每张表只读取一次索引元数据。更改索引后要重新构建 Mapper。

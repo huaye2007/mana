@@ -95,6 +95,12 @@ remaining rows individually. A write concern error never confirms a prefix. Tran
 one immediate batch retry. Retries reuse the BSON encoded for the original attempt. Updates recorded
 during the insert are written in the next round.
 
+On a single duplicate key error the mapper reads the document by `_id` and compares it with the original BSON.
+If that read fails transiently and the retry is still available, only the read is retried.
+An identical document counts as success. A different document or a failed check blocks further writes to
+the id until GameData is rebuilt. If another unique index rejected the insert and the id is free, the
+insert still fails but the id remains usable. The writer reuses this check.
+
 The default BSON codec retains the `byte[]` reference. Replace the entire array in an update, for example
 `players.update(id, p -> p.avatar = bytes.clone())` when the caller will reuse `bytes`. Modifying the old
 array in place can change an insert being retried and cause a duplicate id conflict.

@@ -500,6 +500,14 @@ class GroupRepositoryTest {
     }
 
     @Test
+    void compositeMapKeysUseSignedDecimalForEveryIntegralType() {
+        assertEquals("-9223372036854775808:-2147483648:-32768:-128:0:x:9223372036854775807",
+                MapKeys.of(Long.MIN_VALUE, Integer.MIN_VALUE, Short.MIN_VALUE, Byte.MIN_VALUE, 0, "x", Long.MAX_VALUE));
+        assertThrows(IllegalArgumentException.class, () -> MapKeys.of(1, 2.0));
+        assertThrows(IllegalArgumentException.class, () -> MapKeys.of(1, new java.util.concurrent.atomic.AtomicLong(2)));
+    }
+
+    @Test
     void compositeMapKeysKeepEmptyParts() {
         assertEquals(":axe", MapKeys.of("", "axe"));
         assertEquals("::1:", MapKeys.of("", "", 1, ""));

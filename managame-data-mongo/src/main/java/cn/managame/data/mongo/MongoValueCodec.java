@@ -49,6 +49,9 @@ interface MongoValueCodec {
 
     Object decode(BsonValue value);
 
+    /** BsonDocument delegates to a LinkedHashMap with the default load factor. */
+    static int capacity(int fields) { return (int) Math.ceil(fields / 0.75); }
+
     static MongoValueCodec of(Type type, CodecRegistry registry) {
         if (type instanceof ParameterizedType parameterized && parameterized.getRawType() instanceof Class<?> rawType) {
             Type[] arguments = parameterized.getActualTypeArguments();
@@ -134,9 +137,8 @@ interface MongoValueCodec {
             @Override public BsonValue encode(Object value) {
                 if (value == null) return BsonNull.VALUE;
                 Map<?, ?> map = (Map<?, ?>) value;
-                // BsonDocument passes the capacity to a LinkedHashMap with its default load factor.
                 BsonDocument document = map instanceof ConcurrentHashMap<?, ?>
-                        ? new BsonDocument((int) Math.ceil(map.size() / 0.75)) : new BsonDocument();
+                        ? new BsonDocument(capacity(map.size())) : new BsonDocument();
                 for (Map.Entry<?, ?> entry : map.entrySet())
                     document.append(Objects.requireNonNull(entry.getKey(), "map key").toString(), valueCodec.encode(entry.getValue()));
                 return document;

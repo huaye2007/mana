@@ -180,6 +180,7 @@ rows use the shorter statement. Larger batches use up to 100 rows per statement.
   `int` and `long` ids. Each statement handles up to 100 rows. A tail of 8–32 rows uses the short statement.
   Smaller tails and unsupported types or servers use batched `UPDATE ... WHERE id = ?`.
   When the driver reports zero or an uncertain count, the mapper checks the ids in the same transaction.
+  A single id uses one parameter, including when a failed batch is retried one row at a time.
   Unchanged rows succeed. For key-only types, the mapper validates each id and checks that it exists
   without encoding a row. Replace saved `byte[]` values as a whole because a pending batch can retain the original array.
 - **DELETE** uses one id or a batch of `IN` statements of up to 100 ids each.

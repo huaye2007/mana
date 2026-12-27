@@ -5,6 +5,7 @@ import static cn.managame.FrameworkErrorCodes.DATA_LOAD_FAILED;
 import cn.managame.data.DataException;
 import cn.managame.data.DataOperation;
 import cn.managame.data.GroupKeys;
+import cn.managame.data.internal.CheckedInsertFailure;
 import cn.managame.data.internal.EntityKeys;
 import cn.managame.data.mongo.annotation.Collection;
 import cn.managame.data.mongo.annotation.Field;
@@ -143,7 +144,7 @@ public final class MongoEntityMapper implements EntityMapper {
     @Override public Object load(EntityType type, Object id) {
         EntityKeys.requireId(type.id(), id);
         CollectionMapping mapping = mappingOf(type);
-        return mapping.decode(mapping.collection.find(new BsonDocument("_id", mapping.idField.codec.encode(id))).first());
+        return mapping.decode(mapping.collection.find(byId(mapping.idField.codec.encode(id))).first());
     }
 
     /** Every document of the collection. */
@@ -157,7 +158,7 @@ public final class MongoEntityMapper implements EntityMapper {
     @Override public List<Object> loadGroup(EntityType type, GroupKeys key) {
         EntityKeys.requireGroupKey(type, key);
         CollectionMapping mapping = mappingOf(type);
-        BsonDocument filter = new BsonDocument();
+        BsonDocument filter = new BsonDocument(MongoValueCodec.capacity(key.size()));
         for (int i = 0; i < key.size(); i++) {
             MongoField field = mapping.groupFields.get(i);
             filter.append(field.name, field.codec.encode(key.valueAt(i)));
@@ -180,9 +181,9 @@ public final class MongoEntityMapper implements EntityMapper {
                             + " of " + batch.size() + " documents");
             }
             case DELETE -> {
-                BsonArray ids = new BsonArray();
+                BsonArray ids = new BsonArray(batch.size());
                 for (Change change : batch) ids.add(mapping.idField.codec.encode(EntityKeys.requireId(type.id(), change.id())));
-                mapping.collection.deleteMany(new BsonDocument("_id", new BsonDocument("$in", ids)));
+                mapping.collection.deleteMany(byId(new BsonDocument(2).append("$in", ids)));
             }
             case LOG_INSERT -> throw new IllegalArgumentException(operation.name());
         }
@@ -212,6 +213,8 @@ public final class MongoEntityMapper implements EntityMapper {
         return mapping;
     }
 
+    private static BsonDocument byId(BsonValue id) { return new BsonDocument(2).append("_id", id); }
+
     private record MongoField(EntityField field, String name, MongoValueCodec codec, boolean key) {}
 
     /** One entity type's collection and how its fields map to document fields. */
@@ -221,6 +224,7 @@ public final class MongoEntityMapper implements EntityMapper {
         final MongoCollection<BsonDocument> collection;
         final List<MongoField> fields, groupFields;
         final MongoField idField;
+        final int capacity;
 
         CollectionMapping(EntityType type) {
             this.type = type;
@@ -245,12 +249,13 @@ public final class MongoEntityMapper implements EntityMapper {
                 }
             }
             fields = List.copyOf(mapped);
+            capacity = MongoValueCodec.capacity(fields.size());
             idField = fieldOf(type.id());
             groupFields = type.groupKeys().stream().map(this::fieldOf).toList();
         }
 
         BsonDocument encode(Change change) {
-            BsonDocument document = new BsonDocument();
+            BsonDocument document = new BsonDocument(capacity);
             for (MongoField field : fields) {
                 try {
                     Object value = field.key ? change.value(type, field.field) : field.field.get(change.entity());
@@ -306,12 +311,8 @@ public final class MongoEntityMapper implements EntityMapper {
                     if (bulk.getWriteResult().wasAcknowledged() && error.getIndex() < documents.size()
                             && error.getIndex() == bulk.getWriteResult().getInsertedCount()) inserted = error.getIndex();
                     if (documents.size() == 1 && error.getCategory() == ErrorCategory.DUPLICATE_KEY) {
-                        var document = documents.getFirst();
-                        try {
-                            if (document.equals(collection.find(new BsonDocument("_id", document.get("_id"))).first())) return;
-                        } catch (MongoException unreadable) {
-                            failure = unreadable;
-                        }
+                        checkDuplicate(documents.getFirst(), bulk);
+                        return;
                     }
                 }
                 throw new InsertFailureException(failure, inserted, () -> insertDocuments(documents),
@@ -319,11 +320,26 @@ public final class MongoEntityMapper implements EntityMapper {
             }
         }
 
+        /** A duplicate is a definite rejection. Only the read may need retrying, never the insert. */
+        private void checkDuplicate(BsonDocument document, MongoBulkWriteException duplicate) {
+            CheckedInsertFailure failure;
+            try {
+                BsonDocument stored = collection.find(byId(document.get("_id"))).first();
+                if (document.equals(stored)) return;
+                // A different unique index can reject the insert even when this id is free.
+                failure = new CheckedInsertFailure(duplicate, stored != null);
+            } catch (RuntimeException unreadable) {
+                failure = new CheckedInsertFailure(unreadable, true);
+            }
+            Runnable retry = () -> checkDuplicate(document, duplicate);
+            throw new InsertFailureException(failure, 0, retry, i -> retry.run());
+        }
+
         List<WriteModel<BsonDocument>> replaces(List<? extends Change> batch, ReplaceOptions options) {
             List<WriteModel<BsonDocument>> models = new ArrayList<>(batch.size());
             for (Change change : batch) {
                 BsonDocument document = encode(change);
-                models.add(new ReplaceOneModel<>(new BsonDocument("_id", document.get("_id")), document, options));
+                models.add(new ReplaceOneModel<>(byId(document.get("_id")), document, options));
             }
             return models;
         }

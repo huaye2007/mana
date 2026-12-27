@@ -270,11 +270,15 @@ public final class ChangeWriter {
             }
         } else {
             changes.dropped.addAndGet(batch.size());
+            var checked = cause instanceof CheckedInsertFailure check ? check : null;
             for (PendingChange row : batch) {
                 row.finished = true;
                 row.rejected = !(cause instanceof UnknownWriteResultException);
-                if (operation == INSERT && failure.split) checkRejectedInsert(changes, row.id, cause);
-                reportFailure(round, DATA_SAVE_FAILED, changes.type().entityClass(), operation, row.entityOrId(changes.keys), cause);
+                if (checked != null) {
+                    if (checked.blockWrites) changes.blockWrites(row.id);
+                } else if (operation == INSERT && failure.split) checkRejectedInsert(changes, row.id, cause);
+                reportFailure(round, DATA_SAVE_FAILED, changes.type().entityClass(), operation, row.entityOrId(changes.keys),
+                        checked == null ? cause : checked.getCause());
             }
         }
     }

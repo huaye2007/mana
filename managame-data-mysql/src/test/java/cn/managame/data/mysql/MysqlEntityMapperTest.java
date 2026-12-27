@@ -325,6 +325,8 @@ class MysqlEntityMapperTest {
                 repo.update(marker);
             }
             assertThrows(DataException.class, other::flush);
+            assertTrue(database.prepared.contains("SELECT `id` FROM `marker` WHERE `id` = ?"), database.prepared::toString);
+            assertTrue(database.prepared.stream().anyMatch(sql -> sql.startsWith("SELECT `id` FROM `marker` WHERE `id` IN (")));
             assertEquals(List.of(List.of(1L)), database.rows("SELECT id FROM marker ORDER BY id"));
             assertEquals(1, reported.all().size());
             assertEquals(2L, ((Marker) reported.all().getFirst().value()).id);

@@ -260,8 +260,9 @@ Every `flushInterval` (1 second) a round writes what changed since the last one:
   Check the destination before trying such a write again.
 - **Final failures.** The handler receives each failed entry once, even when no row succeeded or the retry
   rule itself failed. These entries leave the queue immediately. A long outage can therefore lose data.
-  The cache stays unchanged. After a definite rejection of a single insert, the writer checks the id through
-  `EntityMapper.load`. If the row already exists or that check fails, further writes to that id throw
+  The cache stays unchanged. After a definite rejection of a single insert, the writer uses the mapper's
+  verification of the id when available, otherwise it calls `EntityMapper.load`.
+  If the row already exists or that check fails, further writes to that id throw
   `IllegalStateException` until GameData is rebuilt. Reconcile the conflict before restarting. Successful inserts
   need no extra lookup. Use `getOrCreate` when a single entity may already exist.
 - **`flush()`** writes pending entity changes and waits for this round. It throws `DataException`

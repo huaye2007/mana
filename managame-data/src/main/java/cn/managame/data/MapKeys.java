@@ -15,13 +15,13 @@ public final class MapKeys {
         StringBuilder key = new StringBuilder();
         for (int i = 0; i < values.length; i++) {
             Object value = Objects.requireNonNull(values[i], "map key value");
-            if (!(value instanceof String || value instanceof Long || value instanceof Integer
-                    || value instanceof Short || value instanceof Byte))
-                throw new IllegalArgumentException("map key values are integral or String: " + value.getClass().getName());
-            String part = value.toString();
-            if (part.indexOf(':') >= 0) throw new IllegalArgumentException("map key value contains ':': " + part);
             if (i != 0) key.append(':');
-            key.append(part);
+            if (value instanceof String text) {
+                if (text.indexOf(':') >= 0) throw new IllegalArgumentException("map key value contains ':': " + text);
+                key.append(text);
+            } else if (value instanceof Long || value instanceof Integer || value instanceof Short || value instanceof Byte) {
+                key.append(((Number) value).longValue());
+            } else throw new IllegalArgumentException("map key values are integral or String: " + value.getClass().getName());
         }
         return key.toString();
     }

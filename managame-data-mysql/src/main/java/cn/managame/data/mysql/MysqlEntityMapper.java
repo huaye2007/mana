@@ -207,8 +207,8 @@ public final class MysqlEntityMapper implements EntityMapper {
     /** One entity type's table: its columns and statements. */
     private final class TableMapping {
         final EntityType type;
-        final String table, selectFrom, selectById, selectByGroup, insert, delete, update;
-        final BatchSql small, large;
+        final String table, selectFrom, selectById, selectByGroup, insert, update;
+        final BatchSql single, small, large;
         final List<MysqlColumn> columns, updateColumns;
         final MysqlColumn idColumn;
 
@@ -224,7 +224,6 @@ public final class MysqlEntityMapper implements EntityMapper {
             List<MysqlColumn> updated = columns.stream().filter(column -> !column.key).toList();
             selectFrom = "SELECT " + Jdbc.columnList(columns) + " FROM " + MysqlColumn.quote(table);
             selectById = selectFrom + " WHERE " + idColumn.quotedName() + " = ?";
-            delete = "DELETE FROM " + MysqlColumn.quote(table) + " WHERE " + idColumn.quotedName() + " = ?";
             selectByGroup = groups.isEmpty() ? null : selectFrom + " WHERE "
                     + groups.stream().map(column -> column.quotedName() + " = ?").collect(Collectors.joining(" AND "));
             insert = Jdbc.insertSql(table, columns);
@@ -233,15 +232,16 @@ public final class MysqlEntityMapper implements EntityMapper {
             update = updated.isEmpty() ? null : "UPDATE " + MysqlColumn.quote(table) + " SET "
                     + updated.stream().map(column -> column.quotedName() + " = ?").collect(Collectors.joining(", "))
                     + " WHERE " + idColumn.quotedName() + " = ?";
+            single = batchSql(1, false);
             small = batchSql(SMALL_BATCH, join);
             large = batchSql(LARGE_BATCH, join);
         }
 
-        BatchSql sqlFor(int count) { return count <= SMALL_BATCH ? small : large; }
+        BatchSql sqlFor(int count) { return count == 1 ? single : count <= SMALL_BATCH ? small : large; }
 
         private BatchSql batchSql(int width, boolean join) {
-            String byIds = " WHERE " + idColumn.quotedName() + " IN (" + String.join(", ", Collections.nCopies(width, "?")) + ")";
-            String from = " FROM " + MysqlColumn.quote(table) + byIds;
+            String predicate = width == 1 ? " = ?" : " IN (" + String.join(", ", Collections.nCopies(width, "?")) + ")";
+            String from = " FROM " + MysqlColumn.quote(table) + " WHERE " + idColumn.quotedName() + predicate;
             return new BatchSql(width, "DELETE" + from, "SELECT " + idColumn.quotedName() + from,
                     join && update != null ? joinSql(width) : null);
         }
@@ -340,10 +340,9 @@ public final class MysqlEntityMapper implements EntityMapper {
         /** Reuse one IN statement for a batch, including the deletes before a group's replacements. */
         void delete(Connection connection, List<? extends Change> batch) throws SQLException {
             BatchSql sql = sqlFor(batch.size());
-            int width = batch.size() == 1 ? 1 : sql.width;
-            try (PreparedStatement statement = connection.prepareStatement(width == 1 ? delete : sql.delete)) {
-                for (int from = 0; from < batch.size(); from += width) {
-                    bindIds(statement, batch, from, width);
+            try (PreparedStatement statement = connection.prepareStatement(sql.delete)) {
+                for (int from = 0; from < batch.size(); from += sql.width) {
+                    bindIds(statement, batch, from, sql.width);
                     statement.addBatch();
                 }
                 statement.executeBatch();

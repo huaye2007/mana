@@ -109,6 +109,10 @@ public class BatchBenchmark {
         logs.writer.write(Event.class, logs.rows);
     }
 
+    @Benchmark public void singleKeyOnlyUpdate(Markers markers) throws SQLException {
+        markers.mapper.write(markers.type, DataOperation.UPDATE, List.of(markers.rows.getFirst()));
+    }
+
     @Benchmark @OperationsPerInvocation(ROWS) public void keyOnlyUpdate(Markers markers) throws SQLException {
         markers.mapper.write(markers.type, DataOperation.UPDATE, markers.rows);
     }

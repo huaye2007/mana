@@ -81,6 +81,10 @@ MongoEntityMapper mapper = MongoEntityMapper.builder(database).createMissing(fal
 只对剩余记录逐条写入。写确认错误不能证明开头的文档已成功。临时故障允许立即整批重试一次。
 重试复用本次插入最初编码的 BSON，插入期间登记的新修改由下一轮写入。
 
+单条插入遇到重复键时，Mapper 按 `_id` 读取文档，与首次编码的 BSON 比较。读取遇到临时故障且还有重试机会时，
+只重试读取。文档完全相同视为成功。文档不同或最终核对失败时，当前 GameData 会拒绝该 id 的后续写入。
+如果其他唯一索引拒绝了插入，但已确认该 id 不存在，本次仍上报失败，该 id 可以继续使用。写线程复用核对结果。
+
 默认 BSON 编码保留 `byte[]` 引用。更新时要替换整个数组。调用方还要复用 `bytes` 时，可以写
 `players.update(id, p -> p.avatar = bytes.clone())`。原地修改旧数组可能改变重试时的文档内容，导致重复主键冲突。
 

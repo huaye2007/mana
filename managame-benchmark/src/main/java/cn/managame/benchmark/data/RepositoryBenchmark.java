@@ -7,6 +7,7 @@ import cn.managame.benchmark.data.DataFixture.Items;
 import cn.managame.benchmark.data.DataFixture.Player;
 import cn.managame.benchmark.data.DataFixture.Players;
 import cn.managame.data.GroupKeys;
+import cn.managame.data.MapKeys;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.openjdk.jmh.annotations.Benchmark;
@@ -67,6 +68,8 @@ public class RepositoryBenchmark {
     }
 
     @TearDown(Level.Trial) public void stop() { fixture.close(); }
+
+    @Benchmark public String compositeKey() { return MapKeys.of(ids[next++ & (PLAYERS - 1)], FIRST_SLOT); }
 
     @Benchmark public Player get() { return players.get(ids[next++ & (PLAYERS - 1)]); }
 
