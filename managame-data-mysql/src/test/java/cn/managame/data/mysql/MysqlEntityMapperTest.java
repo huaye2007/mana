@@ -195,7 +195,8 @@ class MysqlEntityMapperTest {
         for (long id = 1; id <= 120; id++) players.delete(id);
         data.flush();
         assertEquals(List.of(List.of(130L)), database.rows("SELECT COUNT(*) FROM player"));
-        assertEquals(1, database.prepared.stream().filter(sql -> sql.startsWith("DELETE")).count(), "one DELETE, batched");
+        assertEquals(List.of(20L, 100L), database.prepared.stream().filter(sql -> sql.startsWith("DELETE"))
+                .map(sql -> sql.chars().filter(c -> c == '?').count()).sorted().toList());
     }
 
     @Test

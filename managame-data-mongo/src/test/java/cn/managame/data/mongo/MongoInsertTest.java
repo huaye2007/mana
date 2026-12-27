@@ -101,7 +101,7 @@ class MongoInsertTest {
                     case UNREADABLE, INSERT_RETRIED -> throw new MongoTimeoutException("check");
                 };
             });
-            case "deleteMany" -> null;
+            case "deleteOne" -> null;
             default -> throw new AssertionError(method);
         });
         try (var data = game(collection, failures)) {

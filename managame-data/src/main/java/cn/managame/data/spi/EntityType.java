@@ -25,13 +25,15 @@ import java.util.function.ToIntFunction;
  */
 public final class EntityType {
     private final Class<?> entityClass;
+    private final boolean preloaded;
     private final List<EntityField> fields;
     private final EntityField id;
     private final List<EntityField> groupKeys, mapKeys;
     private final MethodHandle constructor;
 
-    private EntityType(Class<?> entityClass) {
+    private EntityType(Class<?> entityClass, boolean preloaded) {
         this.entityClass = entityClass;
+        this.preloaded = preloaded;
         if (Modifier.isAbstract(entityClass.getModifiers()) || entityClass.isInterface())
             throw new IllegalArgumentException(entityClass.getName() + " must be a concrete class");
         try {
@@ -69,7 +71,15 @@ public final class EntityType {
      * marks a field that is not saved, has two {@code @Id}s, a key field that is neither
      * integral nor String, or several {@code @GroupKey} or {@code @MapKey} fields without distinct orders.
      */
-    public static EntityType of(Class<?> entityClass) { return new EntityType(Objects.requireNonNull(entityClass, "entityClass")); }
+    public static EntityType of(Class<?> entityClass) { return of(entityClass, false); }
+
+    /** Reads the entity with the loading policy of its repository. */
+    public static EntityType of(Class<?> entityClass, boolean preloaded) {
+        return new EntityType(Objects.requireNonNull(entityClass, "entityClass"), preloaded);
+    }
+
+    /** The repository loads all rows at build time and needs no index for loading by group. */
+    public boolean preloaded() { return preloaded; }
 
     public Class<?> entityClass() { return entityClass; }
 

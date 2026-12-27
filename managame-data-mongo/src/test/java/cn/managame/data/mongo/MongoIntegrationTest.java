@@ -140,6 +140,50 @@ class MongoIntegrationTest {
     @Repository
     static final class Items extends GroupRepository<Integer, Item> {}
 
+    @Repository
+    @Preload
+    static final class AllItems extends GroupRepository<Integer, Item> {}
+
+    @Test
+    void preloadsWithoutIndexCommandsAndDeletesByOneIdOrSeveral() {
+        var commands = new ArrayList<String>();
+        record Delete(int limit, List<Long> ids) {}
+        var deletes = new ArrayList<Delete>();
+        var settings = MongoClientSettings.builder().applyConnectionString(new ConnectionString(System.getenv("MANAGAME_DATA_MONGO_URI")))
+                .addCommandListener(new CommandListener() {
+                    @Override public void commandStarted(CommandStartedEvent event) {
+                        commands.add(event.getCommandName());
+                        if (!event.getCommandName().equals("delete")) return;
+                        var entry = event.getCommand().getArray("deletes").get(0).asDocument();
+                        var id = entry.getDocument("q").get("_id");
+                        var ids = id.isInt64() ? List.of(id.asInt64().getValue())
+                                : id.asDocument().getArray("$in").stream().map(i -> i.asInt64().getValue()).sorted().toList();
+                        deletes.add(new Delete(entry.getInt32("limit").getValue(), ids));
+                    }
+                }).build();
+        try (var client = MongoClients.create(settings)) {
+            var database = client.getDatabase("managame_it_" + UUID.randomUUID().toString().replace("-", ""));
+            try (var data = GameData.builder().errorHandler(failure -> {}).repositories(new MongoEntityMapper(database), List.of(AllItems.class))
+                    .flushInterval(Duration.ofMinutes(1)).build()) {
+                assertEquals(1, commands.stream().filter("find"::equals).count());
+                assertFalse(commands.contains("listIndexes"));
+                assertFalse(commands.contains("createIndexes"));
+                var items = data.repository(AllItems.class);
+                var group = GroupKeys.of(7L);
+                for (int i = 1; i <= 3; i++) items.insert(new Item(i, 7, i));
+                data.flush();
+                items.delete(items.get(group, 1));
+                data.flush();
+                items.deleteGroup(group);
+                data.flush();
+                assertEquals(List.of(new Delete(1, List.of(1L)), new Delete(0, List.of(2L, 3L))), deletes);
+                assertEquals(0, database.getCollection("item").countDocuments());
+            } finally {
+                database.drop();
+            }
+        }
+    }
+
     private static Map<Integer, Item> storedItems(MongoDatabase database, GroupKeys group) {
         try (GameData reader = GameData.builder().errorHandler(failure -> {})
                 .repositories(new MongoEntityMapper(database), List.of(Items.class)).build()) {

@@ -58,7 +58,8 @@ public class Player {
 
 ## The index created for you
 
-While GameData is built, the mapper creates a non-unique index on the `@GroupKey` fields alone, in annotation order.
+For on-demand group loads, the mapper creates a non-unique index on the `@GroupKey` fields in annotation order.
+With `@Preload`, it skips listing and creating group indexes. Existing indexes remain in place.
 An existing index starting with all group fields can serve the same lookup. Partial and sparse indexes do not
 cover every group. The mapper logs index creation at INFO under `cn.managame.data.mongo`. With
 `createMissing(false)` it only warns if no suitable index exists.
@@ -87,7 +88,7 @@ Replacement writes include only mapped fields. An older writer can erase fields 
 | INSERT | insert documents in bulk. On an individual duplicate, accept an identical document as a replay and reject a different one |
 | DELETE_INSERT | replace the document with this `_id`, creating it when missing |
 | UPDATE | replace the document with this `_id`; fails when fewer documents matched than the batch has |
-| DELETE | `deleteMany` of the batch's ids |
+| DELETE | `deleteOne` by `_id` for one document, `deleteMany` with `$in` for several |
 
 The application assigns unique ids. An ordered INSERT can stop after writing a prefix of the batch.
 When the server confirms that prefix, the writer counts those documents once and retries only the

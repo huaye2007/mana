@@ -155,8 +155,9 @@ data.close();                                            // 写完剩下的修�
   还没写入的修改叠加在数据库返回的结果上：用的是同一批实例，所以重新加载永远不会比内存里的数据旧。
 - **整表常驻。** 给 `SingleRepository` 或 `GroupRepository` 的具体子类加 `@Preload`，和按需加载的仓库一起注册。
   `build()` 调用 Mapper 的 `loadTable` 整表读入，数据不会过期。
-  内存里没有的 id 或组就是不存在，所以读取从不查库，`all()` 列出全部实体（或组）。
-  常驻组删除最后一行时释放组，之后重新插入会创建新的组 Map。
+  内存里没有的 id 或组就是不存在，读取时不查库。`all()` 返回实时视图，只供读取。
+  分组仓库的外层 Map 会反映组的新增和删除。删除组内最后一行时释放组，重新插入会创建新的组 Map。
+  如果需要保留调用时有哪些组，可用 `Set.copyOf(items.all().keySet())`。
   如果 Mapper 不支持整表加载，或日志仓库标了 `@Preload`，构建会失败。
 
 例如，公会表可以整个放进内存。把 `Guilds.class` 和 `Players.class` 一起传给 `repositories(mapper, types)`，
@@ -344,7 +345,7 @@ for (EntityStats stats : data.stats().entities())
 ## 自己的 EntityMapper
 
 一个 `EntityMapper`（在 `cn.managame.data.spi` 包里）服务注册给它的所有实体类型：build 时每种类型调用一次
-`prepare(EntityType)`，整表常驻的 Repository 还会调用 `loadTable`（默认抛异常，让 build 失败）。按需读取用 `load` 或
+`prepare(EntityType)`，Mapper 可通过 `type.preloaded()` 判断加载方式。整表常驻的 Repository 还会调用 `loadTable`（默认抛异常，让 build 失败）。按需读取用 `load` 或
 `loadGroup`。写入用 `write(type, operation, batch)`。删除时使用 `change.id()`。编码字段用 `change.value(type, field)`，
 仓库登记的变更会返回登记时的主键、分组键和 Map 键，普通字段仍从当前实体读取。
 `EntityType` 列出要保存的字段和键，并能创建新实例。`EntityField` 提供 Java 字段、读写方法和解码类型 `valueType()`。

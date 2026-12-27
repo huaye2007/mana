@@ -25,6 +25,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 /**
@@ -165,20 +166,29 @@ public final class ChangeWriter {
     }
 
     /** Writes everything waiting, starting no new batch after the shutdown deadline. */
-    public Round writeAll() {
+    public int writeAll() {
         synchronized (roundLock) {
             long start = measure || LOG.isLoggable(System.Logger.Level.DEBUG) ? System.nanoTime() : 0;
+            if (expired()) return 0;
+            List<Consumer<Round>> writes = null;
+            for (ChangeSet changes : changeSets) {
+                if (changes.isEmpty()) continue;
+                if (writes == null) writes = new ArrayList<>();
+                writes.add(round -> writeChanges(changes, round));
+            }
+            for (LogQueue logs : logQueues) {
+                if (logs.isEmpty()) continue;
+                if (writes == null) writes = new ArrayList<>();
+                writes.add(round -> writeLogs(logs, round));
+            }
+            if (writes == null) return 0;
             Round round = new Round();
-            if (expired()) return round;
-            List<Runnable> writes = new ArrayList<>();
-            for (ChangeSet changes : changeSets) if (!changes.isEmpty()) writes.add(() -> writeChanges(changes, round));
-            for (LogQueue logs : logQueues) if (!logs.isEmpty()) writes.add(() -> writeLogs(logs, round));
             if (writePool == null || writes.size() < 2) {
-                for (Runnable write : writes) run(write, round);
+                for (var write : writes) run(write, round);
                 return report(round, start);
             }
             List<Future<?>> futures = new ArrayList<>(writes.size());
-            for (Runnable write : writes) futures.add(writePool.submit(() -> run(write, round)));
+            for (var write : writes) futures.add(writePool.submit(() -> run(write, round)));
             for (Future<?> future : futures) {
                 try {
                     await(future);
@@ -208,7 +218,7 @@ public final class ChangeWriter {
     }
 
     /** Logs at DEBUG what a round that had something to do did. */
-    private Round report(Round round, long start) {
+    private int report(Round round, long start) {
         int written = round.written.get(), dropped = round.dropped();
         if (dropped > 0)
             LOG.log(System.Logger.Level.ERROR, () -> "Gave up " + dropped + (changeSets.isEmpty() ? " log writes" : " entity writes"));
@@ -221,12 +231,12 @@ public final class ChangeWriter {
             LOG.log(System.Logger.Level.DEBUG, () -> "Wrote " + written + (changeSets.isEmpty() ? " logs" : " changes") + " in "
                     + TimeUnit.NANOSECONDS.toMillis(elapsed) + " ms, " + dropped + " dropped");
         }
-        return round;
+        return dropped;
     }
 
-    private static void run(Runnable write, Round round) {
+    private static void run(Consumer<Round> write, Round round) {
         try {
-            write.run();
+            write.accept(round);
         } catch (Throwable e) {
             round.dropped.incrementAndGet();
             LOG.log(System.Logger.Level.ERROR, "writing data failed", e);

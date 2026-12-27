@@ -126,6 +126,22 @@ class PreloadTest {
     }
 
     @Test
+    void allTracksNewGroupsAndGroupsRemovedByEitherDelete() {
+        var view = items.all();
+        var original = GroupKeys.of(1L);
+        var other = GroupKeys.of(2L);
+        Item added = new Item(21, 2, 0, 5001, 1);
+        items.insert(added);
+        assertSame(added, view.get(other).get(0));
+        items.delete(added);
+        assertEquals(Set.of(original), view.keySet());
+        items.deleteGroup(original);
+        assertEquals(Set.of(), view.keySet());
+        items.insert(new Item(31, 1, 1, 5002, 1));
+        assertEquals(31L, view.get(original).get(1).uid);
+    }
+
+    @Test
     void deletingTheLastItemReleasesTheGroup() {
         items.deleteGroup(GroupKeys.of(1L));
         for (int i = 2; i < 100; i++) {

@@ -294,8 +294,9 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   group and across a preloaded table. Restore all keys changed by an update callback and reject the change. Buffer sorted
   sets and writable key sets as lists, and sorted maps as concurrent hash maps. Reject key collisions when filling
   the constructor's sorted map. MySQL String ids and group keys use
-  utf8mb4_0900_bin. Both MySQL and MongoDB
+  utf8mb4_0900_bin. For on-demand groups MySQL and MongoDB
   create a non-unique index on the `@GroupKey` fields alone unless an existing index starts with all those fields.
+  Skip group index checks and creation for preloaded types. Keep existing indexes and id checks.
   `@MapKey` is the in-memory lookup key. The application serializes changes to one entity or the same group and map key,
   even across different ids. Order deleteGroup with all changes to that group. Reads may overlap changes.
   Only GroupRepository checks for duplicates within a group. Its delete
@@ -309,7 +310,8 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   `columnCodecs` function picks, asked once for each field at build with its `EntityField`; no codecs are built in.
   Mark concrete repositories with `@Repository` for application discovery. Explicit registration works without it.
   Use `repositories` for all entity repositories. Put `@Preload` on the repository class to read the whole table
-  through `loadTable` at build, keep it in memory without expiry and list it with `all()`. Reject `@Preload` on logs.
+  through `loadTable` at build, keep it in memory without expiry and list it with `all()`. Both levels of a grouped
+  `all()` result are live and for reading only. Pass the loading policy through `EntityType.preloaded()`. Reject `@Preload` on logs.
   The registration method selects the backend role even when one instance implements both interfaces.
   The framework wraps no database API: the application queries its own `DataSource` or
   `MongoDatabase`, calls `flush()` first to read the newest, and changes the rows repositories hold only through them,

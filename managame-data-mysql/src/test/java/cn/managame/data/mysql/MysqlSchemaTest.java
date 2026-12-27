@@ -540,6 +540,21 @@ class MysqlSchemaTest {
     }
 
     @Test
+    void preloadedGroupsNeedOnlyTheIdIndexAndKeepExistingIndexes() {
+        try (var data = build(new MysqlEntityMapper(database), List.of(AllPets.class))) {
+            assertTrue(secondaryIndexColumns("pet").isEmpty());
+            data.repository(AllPets.class).insert(new Pet(1, 100, 0));
+        }
+        try (var data = build(new MysqlEntityMapper(database), List.of(AllPets.class))) {
+            assertEquals(1L, data.repository(AllPets.class).get(GroupKeys.of(100L), 0).uid);
+            assertTrue(secondaryIndexColumns("pet").isEmpty());
+        }
+        build(new MysqlEntityMapper(database), List.of(Pets.class)).close();
+        build(new MysqlEntityMapper(database), List.of(AllPets.class)).close();
+        assertEquals(List.of(List.of("owner_id", false)), secondaryIndexColumns("pet"));
+    }
+
+    @Test
     void indexesOnlyGroupColumnsAndChecksMapKeysInMemory() {
         try (GameData data = build(new MysqlEntityMapper(database), List.of(Pets.class))) {
             Pets pets = data.repository(Pets.class);

@@ -56,6 +56,7 @@ public class Player {
 - **新增字段的列**通过一条 `ALTER TABLE ... ADD COLUMN (...)` 一起添加，`@Id` 除外。
   新增分组键或槽位时，历史数据归属由应用处理。
 - **分组查询索引**只包含 `@GroupKey` 列，按注解指定的顺序建普通索引。已有索引以全部组键列开头时直接复用。
+  只有按需加载的分组仓库需要此索引。`@Preload` 跳过分组索引检查和创建，仍会校验主键并保留已有索引。
 
 已有表的 `@Id` 列必须为 `NOT NULL`，并在完整的 id 列上单独建主键或唯一键。只有复合唯一键或字符串前缀唯一索引都不符合要求。
 缺少 id 列、id 允许为空、缺少独立唯一约束或无法读取索引信息时，构建会报 `DATA_LOAD_FAILED`，设置 `createMissing(false)` 时也一样。
@@ -103,7 +104,7 @@ public class Player {
 ```
 
 自己管理表结构的应用，用 `createMissing(false)` 构建 Mapper。这时 Mapper 什么都不建：表或列不存在时构建失败并抛
-`DataException`（`DATA_LOAD_FAILED`）；分组类型的表在组键列上没有索引时记一条 WARNING。默认建表时，如果账号没有权限执行
+`DataException`（`DATA_LOAD_FAILED`）；按需加载的分组表在组键列上没有索引时记一条 WARNING。默认建表时，如果账号没有权限执行
 某条语句，同样以这个异常让构建失败。两种方式下，JDBC URL 没带 `rewriteBatchedStatements=true` 都会记一次 WARNING。
 
 ```java
@@ -144,7 +145,8 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
 
 每张表的 SQL 在 prepare 时生成。`load` 和 `loadGroup` 各用一条 SELECT。标有 `@Preload` 的仓库在启动时通过
 `loadTable` 用一条 SELECT 读取整张表。
-批量删除、检查 id 和关联更新复用两种长度的 SQL。不超过 32 行的批次使用短语句，更大的批次每条语句最多处理 100 行。
+批量删除、核对 id 和关联更新在启动时预生成 1 到 100 行的 SQL，写入时直接按行数选取。
+例如 133 行在同一事务内使用 100 行和 33 行两条语句，只绑定实际数据。
 
 ## 写实体
 
@@ -156,8 +158,8 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
 - **INSERT** 使用 JDBC 批处理。开启 `rewriteBatchedStatements=true` 后，驱动可以把插入合并成多行语句。
 - **UPDATE** 只修改已有行的可变列。新增使用 `insert`。缺行会导致整批回滚，写线程逐行重试并将失败记录交给 `DataErrorHandler`。
   MySQL 8.0.19 及以上版本对 int 或 long 主键使用 [VALUES ROW](https://dev.mysql.com/doc/refman/8.0/en/values.html)
-  按 id 关联更新，每条语句最多处理 100 行。最后剩余 8 到 32 行时用短语句。少于 8 行或不支持关联更新时，
-  使用批量 `UPDATE ... WHERE id = ?`。更新数为零或不确定时，在同一事务中核对 id，值未变化也算成功。
+  按 id 关联更新，每条语句处理 2 到 100 行。单行使用 `UPDATE ... WHERE id = ?`。
+  不支持关联更新时，对单行 SQL 使用 JDBC 批处理。更新数为零或不确定时，在同一事务中核对 id，值未变化也算成功。
   只核对一个 id 时只绑定一个参数，批次失败后拆成单行处理时也一样。
   只有键字段的实体跳过行编码，直接校验 id 并检查记录是否存在。待写批次可能保留原数组，更新 `byte[]` 时要整体替换。
 - **DELETE** 按单个 id 删除，或用每条最多 100 个 id 的 `IN` 语句分批删除。
@@ -214,7 +216,7 @@ public class ItemLog {
 ## 日志
 
 `cn.managame.data.mysql`，经 `System.Logger` 输出：INFO 记录实体 Mapper 建的每张表、每一列和每个组键索引，以及每张新建的
-日志分表。WARNING 记录 JDBC URL 没带 `rewriteBatchedStatements=true`，以及不建表的 Mapper 发现分组类型的表在组键列上没有
+日志分表。WARNING 记录 JDBC URL 没带 `rewriteBatchedStatements=true`，以及不建表的 Mapper 发现按需加载的分组表在组键列上没有
 索引。写入轮次与失败由 managame-data 的 `cn.managame.data` 记录。
 
 ## 构建与测试

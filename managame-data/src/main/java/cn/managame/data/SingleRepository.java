@@ -7,8 +7,6 @@ import static cn.managame.data.DataOperation.UPDATE;
 
 import cn.managame.data.internal.ChangeSet;
 import cn.managame.data.internal.EntityKeys;
-import cn.managame.data.spi.EntityMapper;
-import cn.managame.data.spi.EntityType;
 import cn.managame.metrics.Meter;
 import cn.managame.metrics.Metrics;
 import com.github.benmanes.caffeine.cache.Caffeine;
@@ -50,25 +48,18 @@ public abstract class SingleRepository<ID, E> {
 
     /** By id, the entity or NOT_FOUND. */
     private LoadingCache<Object, Object> entities;
-    private EntityType entityType;
     private EntityKeys keys;
-    private EntityMapper mapper;
     private ChangeSet changes;
     /** Replaced at the start of a load so updates without overlapping loads need no second cache lookup. */
     private volatile Object loadStamp;
-    /** Whether the whole table is in memory, so an id not in memory does not exist. */
-    private boolean preloaded;
 
     protected SingleRepository() {}
 
     /** A preloaded repository's cache never expires. */
-    final void bind(ChangeSet changes, Duration cacheExpire, boolean preloaded) {
-        entityType = changes.type();
+    final void bind(ChangeSet changes, Duration cacheExpire) {
         keys = changes.keys();
-        mapper = changes.mapper();
         this.changes = changes;
-        this.preloaded = preloaded;
-        Caffeine<Object, Object> cache = preloaded ? Caffeine.newBuilder() : Caffeine.newBuilder().expireAfterAccess(cacheExpire);
+        Caffeine<Object, Object> cache = changes.type().preloaded() ? Caffeine.newBuilder() : Caffeine.newBuilder().expireAfterAccess(cacheExpire);
         entities = cache.recordStats().build(this::load);
     }
 
@@ -83,7 +74,7 @@ public abstract class SingleRepository<ID, E> {
     /** The entity, from memory or loaded while this thread waits; null when the database has none. */
     public final E get(ID id) {
         Object key = keys().checkId(id);
-        return entityOf(preloaded ? entities.getIfPresent(key) : entities.get(key));
+        return entityOf(changes.type().preloaded() ? entities.getIfPresent(key) : entities.get(key));
     }
 
     /**
@@ -93,7 +84,7 @@ public abstract class SingleRepository<ID, E> {
     @SuppressWarnings("unchecked")
     public final Collection<E> all() {
         keys();
-        if (!preloaded) throw new IllegalStateException(getClass().getName() + " loads on demand, so memory holds only some of its entities");
+        if (!changes.type().preloaded()) throw new IllegalStateException(getClass().getName() + " loads on demand, so memory holds only some of its entities");
         return (Collection<E>) (Collection<?>) entities.asMap().values();
     }
 
@@ -113,7 +104,7 @@ public abstract class SingleRepository<ID, E> {
             throw new IllegalArgumentException("factory made " + entityName() + " " + keys.idOf(created) + " for " + id);
         return entityOf(entities.asMap().compute(id, (key, current) -> {
             // The cached miss may have expired while the factory ran, along with another caller's insert.
-            if (current == null && !preloaded) current = load(key);
+            if (current == null && !changes.type().preloaded()) current = load(key);
             if (current != null && current != NOT_FOUND) return current;
             changes.add(INSERT, key, null, null, created);
             return created;
@@ -162,7 +153,7 @@ public abstract class SingleRepository<ID, E> {
             return;
         }
         entities.asMap().compute(id, (key, current) -> {
-            if (current == NOT_FOUND || current == null && preloaded) throw new IllegalStateException(entityName() + " " + key + " does not exist");
+            if (current == NOT_FOUND || current == null && changes.type().preloaded()) throw new IllegalStateException(entityName() + " " + key + " does not exist");
             changes.add(UPDATE, key, null, null, entity);
             return entity;
         });
@@ -177,9 +168,9 @@ public abstract class SingleRepository<ID, E> {
     /** Deletes the entity with this id, whether or not it is in memory; nothing when it is known not to exist. */
     public final void delete(ID id) {
         entities.asMap().compute(writableKeys().checkId(id), (key, current) -> {
-            if (current == NOT_FOUND || current == null && preloaded) return current;
+            if (current == NOT_FOUND || current == null && changes.type().preloaded()) return current;
             changes.add(DELETE, key, null, null, current);
-            return preloaded ? null : NOT_FOUND;
+            return changes.type().preloaded() ? null : NOT_FOUND;
         });
     }
 
@@ -187,12 +178,12 @@ public abstract class SingleRepository<ID, E> {
     final void cleanUp() { entities.cleanUp(); }
 
     final EntityStats stats() {
-        return new EntityStats(entityType.entityClass(), entities.estimatedSize(), changes.waiting(), changes.written(),
+        return new EntityStats(changes.type().entityClass(), entities.estimatedSize(), changes.waiting(), changes.written(),
                 changes.failures(), changes.dropped(), entities.stats());
     }
 
     /** Reports what {@link #stats} reads to {@code metrics}; GameData closes the meters. */
-    final List<Meter> report(Metrics metrics) { return DataMetrics.entity(metrics, entityType.entityClass(), entities, changes); }
+    final List<Meter> report(Metrics metrics) { return DataMetrics.entity(metrics, changes.type().entityClass(), entities, changes); }
 
     /**
      * The entity's newest state: its change not yet written, or else what the database has. Runs inside the cache, so
@@ -204,7 +195,7 @@ public abstract class SingleRepository<ID, E> {
         if (pending != null) return pending;
         Object loaded;
         try {
-            loaded = mapper.load(entityType, id);
+            loaded = changes.mapper().load(changes.type(), id);
             if (loaded != null && !keys.hasId(loaded, id))
                 throw new IllegalArgumentException("wrong @Id returned for " + entityName() + " " + id);
         } catch (Exception e) {
@@ -216,7 +207,7 @@ public abstract class SingleRepository<ID, E> {
     @SuppressWarnings("unchecked")
     private E entityOf(Object entity) { return entity == NOT_FOUND ? null : (E) entity; }
 
-    private String entityName() { return entityType.entityClass().getSimpleName(); }
+    private String entityName() { return changes.type().entityClass().getSimpleName(); }
 
     private EntityKeys writableKeys() {
         EntityKeys bound = keys();

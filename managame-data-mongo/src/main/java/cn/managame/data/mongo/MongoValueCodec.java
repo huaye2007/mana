@@ -151,12 +151,15 @@ interface MongoValueCodec {
                 for (Map.Entry<String, BsonValue> entry : document.entrySet()) {
                     String name = entry.getKey();
                     Object key = keyType == Integer.class ? Integer.valueOf(name) : keyType == Long.class ? Long.valueOf(name) : name;
-                    if (keyType != String.class && map.containsKey(key))
+                    // A custom map can accept null values, so put alone cannot identify a previous null.
+                    if (!concurrent && keyType != String.class && map.containsKey(key))
                         throw new IllegalArgumentException("duplicate numeric map key " + key + " after converting '" + name + "'");
                     Object decoded = valueCodec.decode(entry.getValue());
                     if (concurrent && decoded == null)
                         throw new IllegalArgumentException("ConcurrentHashMap cannot store null for key " + name);
-                    map.put(key, decoded);
+                    Object previous = map.put(key, decoded);
+                    if (previous != null && keyType != String.class)
+                        throw new IllegalArgumentException("duplicate numeric map key " + key + " after converting '" + name + "'");
                 }
                 return map;
             }

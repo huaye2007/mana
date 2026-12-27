@@ -71,6 +71,8 @@ public final class EntityKeys {
     }
 
     public GroupKeys groupKeyOf(Object entity) {
+        if (type.groupKeys().size() == 1)
+            return GroupKeys.of(Objects.requireNonNull(type.groupKeys().getFirst().get(entity), "@GroupKey"));
         Object[] values = new Object[type.groupKeys().size()];
         for (int i = 0; i < values.length; i++) values[i] = Objects.requireNonNull(type.groupKeys().get(i).get(entity), "@GroupKey");
         return GroupKeys.of(values);

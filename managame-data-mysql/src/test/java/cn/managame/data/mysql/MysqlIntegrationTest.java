@@ -432,7 +432,7 @@ class MysqlIntegrationTest {
             for (int slot = 0; slot < 205; slot++) items.insert(new Item(base + slot, 7, slot, 0));
             data.flush();
             GroupKeys group = GroupKeys.of(7L);
-            for (int n : List.of(8, 32, 33, 100, 101, 107, 108, 128, 201, 205, 205)) {
+            for (int n : List.of(1, 2, 7, 8, 32, 33, 99, 100, 101, 107, 108, 128, 201, 205, 205)) {
                 for (int slot = 0; slot < n; slot++) items.update(group, slot, item -> item.amount = item.slot + n);
                 data.flush();
                 assertEquals(n, count(source, "SELECT COUNT(*) FROM managame_it_item WHERE amount = slot + " + n

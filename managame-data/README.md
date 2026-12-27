@@ -175,8 +175,9 @@ data.close();                                            // writes what is left
   instances, so a reload never returns older data than memory had.
 - **Whole tables.** Mark a concrete `SingleRepository` or `GroupRepository` with `@Preload` and register it
   alongside on-demand repositories. At startup, `build()` calls the mapper's `loadTable` once. Entries never expire.
-  An id or group not in memory does not exist, so no read asks the database, and `all()` lists every
-  entity, or group. Deleting the last row removes a preloaded group. A later insert creates a new group map.
+  A missing id or group is absent. Reads stay in memory. `all()` returns a live view for reading only.
+  The outer map reflects group additions and removals. Deleting the last row removes the group. Inserting into
+  that group again creates a new inner map. Copy the outer keys if you need a snapshot of group membership.
   The build fails if the mapper lacks `loadTable` or a log repository carries `@Preload`.
 
 For example, if all guilds fit in memory, pass `Guilds.class` and `Players.class` together to `repositories(mapper, types)`.
@@ -388,6 +389,8 @@ By log repository, with the tag `log` for the log class's name:
 | `managame.data.logs.dropped` | counter | Logs a round gave up on and handed to the `DataErrorHandler` |
 
 ## Your own EntityMapper
+
+During preparation, `EntityType.preloaded()` tells a mapper whether the repository loads all rows at startup.
 
 An `EntityMapper` (in `cn.managame.data.spi`) serves the entity types registered with it: `prepare(EntityType)` once
 per type at build, `load` by id or `loadGroup` by group on demand, and `loadTable` at build for preloaded repositories

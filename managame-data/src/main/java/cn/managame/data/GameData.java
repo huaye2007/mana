@@ -126,7 +126,7 @@ public final class GameData implements AutoCloseable {
      */
     public void flush() {
         if (closed) throw new IllegalStateException("GameData is closed");
-        int dropped = writer.writeAll().dropped();
+        int dropped = writer.writeAll();
         if (dropped > 0)
             throw new DataException(DATA_SAVE_FAILED, "flush handed " + dropped + " changes to the DataErrorHandler", null);
     }
@@ -137,7 +137,7 @@ public final class GameData implements AutoCloseable {
      */
     public void flushLogs() {
         if (closed) throw new IllegalStateException("GameData is closed");
-        int dropped = logWriter.writeAll().dropped();
+        int dropped = logWriter.writeAll();
         if (dropped > 0)
             throw new DataException(DATA_LOG_SAVE_FAILED, "flushLogs handed " + dropped + " logs to the DataErrorHandler", null);
     }
@@ -342,16 +342,16 @@ public final class GameData implements AutoCloseable {
                     continue;
                 }
                 EntityMapper mapper = ((EntityRegistration) registration.getValue()).mapper();
-                EntityType entityType = EntityType.of(entityClass);
+                EntityType entityType = EntityType.of(entityClass, preload);
                 EntityKeys keys = validateKeys(type, superclass, entityType);
                 ChangeSet changes = new ChangeSet(keys, mapper);
                 changeSets.add(changes);
                 if (repository instanceof SingleRepository<?, ?> byId) {
-                    byId.bind(changes, cacheExpire, preload);
+                    byId.bind(changes, cacheExpire);
                     if (preload) preloads.add(() -> preload(mapper, entityType, byId::preload));
                 } else {
                     GroupRepository<?, ?> inGroups = (GroupRepository<?, ?>) repository;
-                    inGroups.bind(changes, cacheExpire, preload);
+                    inGroups.bind(changes, cacheExpire);
                     if (preload) preloads.add(() -> preload(mapper, entityType, inGroups::preload));
                 }
             }

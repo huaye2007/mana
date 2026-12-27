@@ -63,7 +63,8 @@ added to one, needs no SQL written by hand:
 - **Columns for new fields** other than `@Id` are added together by one `ALTER TABLE ... ADD COLUMN (...)`.
   The application assigns historical rows to the correct group and slot when adding keys.
 - **A non-unique index for group loads** on the `@GroupKey` columns alone, in annotation order. An existing index
-  that starts with all group columns already supports these lookups.
+  that starts with all group columns already supports these lookups. Only on-demand groups need this index.
+  With `@Preload`, the mapper skips the group index check and creation. It still verifies the id and keeps existing indexes.
 
 An existing table needs a `NOT NULL` id and a primary or unique key on the full `@Id` column alone. A compound key or a unique
 index on a string prefix is insufficient. Missing ids, missing uniqueness or unreadable index metadata fail the build with
@@ -119,7 +120,7 @@ created is logged at INFO. A column is created as its field's type:
 
 An application that keeps its tables itself builds the mapper with `createMissing(false)`. The mapper then creates
 nothing: a missing table or column fails the build with `DataException` (`DATA_LOAD_FAILED`), as does a statement the
-account has no right to when it does create, and a grouped type's table without an index on its group columns is warned
+account has no right to when it does create, and an on-demand grouped type's table without an index on its group columns is warned
 of. Either way a JDBC URL without `rewriteBatchedStatements=true` is warned of once.
 
 ```java
@@ -161,9 +162,9 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
 ## Reading entities
 
 The mapper prepares SQL once per table. `load` and `loadGroup` each use one SELECT. For a repository marked with
-`@Preload`, `loadTable` reads the whole table at startup with one SELECT. Batch deletes, existence checks and
-joined updates reuse two SQL widths. Batches of up to 32 rows use the shorter statement.
-Larger batches use up to 100 rows per statement.
+`@Preload`, `loadTable` reads the whole table at startup with one SELECT. For deletes, id checks and joined
+updates, the mapper builds SQL for 1 through 100 rows at startup. A batch of 133 rows uses the 100-row and
+33-row statements in one transaction. Only actual rows have parameters.
 
 ## Writing entities
 
@@ -178,8 +179,8 @@ Larger batches use up to 100 rows per statement.
 - **UPDATE** changes only mutable columns on existing rows. Use `insert` for new rows. A missing id rolls
   back the batch. The writer retries each row separately and reports failures to `DataErrorHandler`.
   MySQL 8.0.19 or later uses a [VALUES ROW](https://dev.mysql.com/doc/refman/8.0/en/values.html) join for
-  `int` and `long` ids. Each statement handles up to 100 rows. A tail of 8–32 rows uses the short statement.
-  Smaller tails and unsupported types or servers use batched `UPDATE ... WHERE id = ?`.
+  batches of 2 to 100 rows with `int` and `long` ids. Single rows use `UPDATE ... WHERE id = ?`.
+  Other id types or servers use the same single-row SQL in a JDBC batch.
   When the driver reports zero or an uncertain count, the mapper checks the ids in the same transaction.
   A single id uses one parameter, including when a failed batch is retried one row at a time.
   Unchanged rows succeed. For key-only types, the mapper validates each id and checks that it exists
@@ -247,7 +248,7 @@ public class ItemLog {
 
 `cn.managame.data.mysql`, through `System.Logger`: INFO for each table, column and group index the entity mapper created,
 and for each log partition table created. WARNING for a JDBC URL without `rewriteBatchedStatements=true`, and, from a
-mapper told to create nothing, for a grouped type's table without an index on its group columns. Rounds and failures
+mapper told to create nothing, for an on-demand grouped type's table without an index on its group columns. Rounds and failures
 are logged by managame-data's `cn.managame.data`.
 
 ## Build and test

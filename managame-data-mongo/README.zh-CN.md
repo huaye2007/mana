@@ -50,7 +50,8 @@ public class Player {
 
 ## 自动建索引
 
-构建 GameData 时，Mapper 只在 `@GroupKey` 字段上按注解指定的顺序建普通索引，用于按组加载。
+按需加载的分组仓库在构建时按注解顺序为 `@GroupKey` 字段建立普通索引。
+标有 `@Preload` 的仓库跳过分组索引的查询和创建，保留已有索引。
 如果已有索引以全部组键字段开头，Mapper 会直接复用。部分索引和稀疏索引无法覆盖所有组，不计入判断。
 建索引时 `cn.managame.data.mongo` 记录 INFO。设置 `createMissing(false)` 后，缺少可用索引时只记录 WARNING。
 
@@ -76,7 +77,7 @@ MongoEntityMapper mapper = MongoEntityMapper.builder(database).createMissing(fal
 | INSERT | 批量插入。单条遇到重复键时，文档完全一致视为重放成功，内容不同则报错并保留原文档 |
 | DELETE_INSERT | 替换这个 `_id` 的文档，不存在就创建 |
 | UPDATE | 替换这个 `_id` 的文档；匹配到的文档数少于这批的条数时失败 |
-| DELETE | 按这批的 id `deleteMany` |
+| DELETE | 单条按 `_id` 调用 `deleteOne`，多条用 `$in` 调用 `deleteMany` |
 
 应用负责分配唯一 id。有序 INSERT 在中途失败时，如果服务端确认了开头连续写入的文档，写线程会把这些文档计入成功，
 只对剩余记录逐条写入。写确认错误不能证明开头的文档已成功。临时故障允许立即整批重试一次。

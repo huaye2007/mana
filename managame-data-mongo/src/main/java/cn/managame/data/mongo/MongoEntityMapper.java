@@ -93,6 +93,7 @@ public final class MongoEntityMapper implements EntityMapper {
         /**
          * Whether to create a non-unique index on just the group fields when no existing index starts with them.
          * True by default. With false the mapper only warns about a missing group index.
+         * Preloaded repositories skip group index checks and creation.
          * MongoDB creates collections and fields by itself.
          */
         public Builder createMissing(boolean create) {
@@ -104,14 +105,14 @@ public final class MongoEntityMapper implements EntityMapper {
     }
 
     /**
-     * Maps {@code type}'s fields to document fields, and for a grouped type creates the group index its collection
+     * Maps {@code type}'s fields to document fields, and for an on-demand grouped type creates the group index its collection
      * lacks, unless told not to. IllegalArgumentException when the class has no {@code @Collection}, two fields of one
      * name, a collection the mapper cannot recreate, or a field the codec registry cannot save.
      * DataException ({@code DATA_LOAD_FAILED}) when the index cannot be created.
      */
     @Override public void prepare(EntityType type) {
         CollectionMapping mapping = new CollectionMapping(type);
-        if (database != null && !mapping.groupFields.isEmpty()) createGroupIndex(mapping);
+        if (database != null && !type.preloaded() && !mapping.groupFields.isEmpty()) createGroupIndex(mapping);
         collections.put(type, mapping);
     }
 
@@ -181,9 +182,13 @@ public final class MongoEntityMapper implements EntityMapper {
                             + " of " + batch.size() + " documents");
             }
             case DELETE -> {
-                BsonArray ids = new BsonArray(batch.size());
-                for (Change change : batch) ids.add(mapping.idField.codec.encode(EntityKeys.requireId(type.id(), change.id())));
-                mapping.collection.deleteMany(byId(new BsonDocument(2).append("$in", ids)));
+                if (batch.size() == 1) {
+                    mapping.collection.deleteOne(byId(mapping.encodedId(batch.getFirst())));
+                } else {
+                    BsonArray ids = new BsonArray(batch.size());
+                    for (Change change : batch) ids.add(mapping.encodedId(change));
+                    mapping.collection.deleteMany(byId(new BsonDocument(2).append("$in", ids)));
+                }
             }
             case LOG_INSERT -> throw new IllegalArgumentException(operation.name());
         }
@@ -252,6 +257,10 @@ public final class MongoEntityMapper implements EntityMapper {
             capacity = MongoValueCodec.capacity(fields.size());
             idField = fieldOf(type.id());
             groupFields = type.groupKeys().stream().map(this::fieldOf).toList();
+        }
+
+        BsonValue encodedId(Change change) {
+            return idField.codec.encode(EntityKeys.requireId(type.id(), change.id()));
         }
 
         BsonDocument encode(Change change) {
