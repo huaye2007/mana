@@ -4,10 +4,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import cn.managame.data.DataException;
-import cn.managame.data.DataOperation;
 import cn.managame.data.GameData;
 import cn.managame.data.GroupKeys;
 import cn.managame.data.GroupRepository;
@@ -17,11 +16,9 @@ import cn.managame.data.annotation.Id;
 import cn.managame.data.annotation.MapKey;
 import cn.managame.data.mongo.annotation.Collection;
 import cn.managame.data.mongo.annotation.Field;
-import cn.managame.data.spi.Change;
 import cn.managame.data.spi.EntityType;
 import com.mongodb.ConnectionString;
 import com.mongodb.MongoClientSettings;
-import com.mongodb.MongoException;
 import com.mongodb.event.CommandListener;
 import com.mongodb.event.CommandStartedEvent;
 import com.mongodb.client.MongoClient;
@@ -32,6 +29,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -63,6 +61,29 @@ class MongoIntegrationTest {
     }
 
     static final class Players extends SingleRepository<Long, Player> {}
+
+    @Test
+    void insertingAnExistingIdNeverReplacesADifferentDocument() {
+        try (MongoClient client = MongoClients.create(System.getenv("MANAGAME_DATA_MONGO_URI"))) {
+            var database = client.getDatabase("managame_it_" + UUID.randomUUID().toString().replace("-", ""));
+            try (var data = GameData.builder().errorHandler(failure -> {}).repositories(new MongoEntityMapper(database), List.of(Players.class))
+                    .flushInterval(Duration.ofHours(1)).build()) {
+                var collection = database.getCollection("player");
+                collection.insertOne(new Document("_id", 7L).append("name", "original"));
+                var players = data.repository(Players.class);
+                players.insert(new Player(7, "duplicate"));
+                players.insert(new Player(8, "ok"));
+                assertThrows(DataException.class, data::flush);
+                assertThrows(IllegalStateException.class, () -> players.update(7L, p -> p.name = "bad"));
+                assertThrows(IllegalStateException.class, () -> players.delete(7L));
+                data.flush();
+                assertEquals("original", collection.find(new Document("_id", 7L)).first().getString("name"));
+                assertEquals("ok", collection.find(new Document("_id", 8L)).first().getString("name"));
+            } finally {
+                database.drop();
+            }
+        }
+    }
 
     @Test
     void writesToMongo() {
@@ -98,6 +119,7 @@ class MongoIntegrationTest {
         @Id long uid;
         @GroupKey long playerId;
         @MapKey int slot;
+        int amount;
 
         Item() {}
 
@@ -114,6 +136,30 @@ class MongoIntegrationTest {
         try (GameData reader = GameData.builder().errorHandler(failure -> {})
                 .repositories(new MongoEntityMapper(database), List.of(Items.class)).build()) {
             return reader.repository(Items.class).getGroup(group);
+        }
+    }
+
+    @Test
+    void aReplacementUsesTheRecordedGroupAndSlotWhileTheCallbackIsRunning() {
+        try (MongoClient client = MongoClients.create(System.getenv("MANAGAME_DATA_MONGO_URI"))) {
+            MongoDatabase database = client.getDatabase("managame_it_" + UUID.randomUUID().toString().replace("-", ""));
+            try (var data = GameData.builder().errorHandler(failure -> {}).repositories(new MongoEntityMapper(database), List.of(Items.class))
+                    .flushInterval(Duration.ofMinutes(1)).build()) {
+                var items = data.repository(Items.class);
+                var group = GroupKeys.of(10L);
+                items.insert(new Item(1, 10, 20));
+                assertThrows(IllegalArgumentException.class, () -> items.update(group, 20, item -> {
+                    item.playerId = 33;
+                    item.slot = 44;
+                    item.uid = 99;
+                    assertTimeoutPreemptively(Duration.ofSeconds(5), data::flush);
+                }));
+                var stored = storedItems(database, group);
+                assertEquals(Set.of(20), stored.keySet());
+                assertEquals(1L, stored.get(20).uid);
+            } finally {
+                database.drop();
+            }
         }
     }
 
@@ -191,21 +237,25 @@ class MongoIntegrationTest {
         database.getCollection("item").createIndex(new Document("player_id", 1).append("slot", 1), new IndexOptions().unique(true));
     }
 
-    private record Replacement(Object id, Object entity) implements Change {}
-
     @Test
-    void independentGroupsUseBulkWritesAndAPartialBatchCanBeReplayed() {
-        AtomicInteger transactions = new AtomicInteger();
+    void anOrderedInsertReplaysOnlyTheUnconfirmedSuffix() {
+        AtomicInteger inserts = new AtomicInteger();
+        Item first = new Item(4, 100, 3), last = new Item(6, 100, 5);
         var settings = MongoClientSettings.builder().applyConnectionString(new ConnectionString(System.getenv("MANAGAME_DATA_MONGO_URI")))
                 .addCommandListener(new CommandListener() {
                     @Override public void commandStarted(CommandStartedEvent event) {
-                        if (event.getCommand().containsKey("startTransaction")) transactions.incrementAndGet();
+                        if (!event.getCommandName().equals("insert")) return;
+                        inserts.incrementAndGet();
+                        if (event.getCommand().getArray("documents").size() == 3) {
+                            first.amount++;
+                            last.amount++;
+                        }
                     }
                 }).build();
         try (MongoClient client = MongoClients.create(settings)) {
             MongoDatabase db = client.getDatabase("managame_it_" + UUID.randomUUID().toString().replace("-", ""));
             createUniqueSlotIndex(db);
-            var mapper = MongoEntityMapper.builder(db).transactions(client).build();
+            var mapper = new MongoEntityMapper(db);
             List<Object> rejected = new ArrayList<>();
             try (GameData data = GameData.builder().repositories(mapper, List.of(Items.class))
                     .errorHandler(failure -> rejected.add(failure.value())).flushInterval(Duration.ofMinutes(1)).build()) {
@@ -219,23 +269,31 @@ class MongoIntegrationTest {
                 items.insert(new Item(1, 100, 2));
                 items.insert(new Item(2, 200, 2));
                 data.flush();
-                assertEquals(0, transactions.get());
 
                 // A conflicting slot in the middle of an ordered bulk leaves an already written prefix.
                 var collection = db.getCollection("item");
                 collection.insertOne(new Document("_id", 9L).append("player_id", 100L).append("slot", 4));
-                Item conflict = new Item(4, 100, 4);
-                items.insert(new Item(3, 100, 3));
+                inserts.set(0);
+                Item conflict = new Item(5, 100, 4);
+                items.insert(first);
                 items.insert(conflict);
-                items.insert(new Item(5, 100, 5));
+                items.insert(last);
                 assertThrows(DataException.class, data::flush);
+                assertEquals(3, inserts.get(), "one batch, the conflicting document, then the remaining one");
                 assertEquals(List.of(conflict), rejected);
                 assertEquals(0, data.stats().entities().getFirst().waiting());
                 assertEquals(5, collection.countDocuments());
                 var stored = storedItems(db, GroupKeys.of(100L));
                 assertEquals(9L, stored.get(4).uid);
-                assertEquals(3L, stored.get(3).uid);
-                assertEquals(5L, stored.get(5).uid);
+                assertEquals(4L, stored.get(3).uid);
+                assertEquals(6L, stored.get(5).uid);
+                assertEquals(0, stored.get(3).amount);
+                assertEquals(0, stored.get(5).amount);
+                assertEquals(1, first.amount);
+                items.update(first);
+                items.update(last);
+                data.flush();
+                assertEquals(1, storedItems(db, GroupKeys.of(100L)).get(3).amount);
             } finally {
                 db.drop();
             }
@@ -244,13 +302,11 @@ class MongoIntegrationTest {
 
     @ParameterizedTest
     @ValueSource(ints = {1, 2})
-    void transactionsDoNotSpanBatchesAndRollBackConflicts(int batchSize) {
+    void aCustomUniqueIndexRejectsSwapsEvenInOneBatch(int batchSize) {
         try (MongoClient client = MongoClients.create(System.getenv("MANAGAME_DATA_MONGO_URI"))) {
-            Document hello = client.getDatabase("admin").runCommand(new Document("hello", 1));
-            assumeTrue(hello.containsKey("setName") || "isdbgrid".equals(hello.getString("msg")));
             MongoDatabase database = client.getDatabase("managame_it_" + UUID.randomUUID().toString().replace("-", ""));
             createUniqueSlotIndex(database);
-            MongoEntityMapper mapper = MongoEntityMapper.builder(database).transactions(client).build();
+            MongoEntityMapper mapper = new MongoEntityMapper(database);
             List<Object> rejected = new ArrayList<>();
             try (GameData data = GameData.builder().repositories(mapper, List.of(Items.class)).errorHandler(failure -> rejected.add(failure.value()))
                     .batchSize(batchSize).flushInterval(Duration.ofMinutes(1)).shutdownTimeout(Duration.ofMillis(100)).build()) {
@@ -264,26 +320,11 @@ class MongoIntegrationTest {
                 items.delete(items.get(group, 1));
                 items.insert(new Item(1, 100, 1));
                 items.insert(new Item(2, 100, 0));
-                if (batchSize == 1) {
-                    assertThrows(DataException.class, data::flush);
-                    assertEquals(2, rejected.size());
-                    var stored = storedItems(database, group);
-                    assertEquals(1, stored.get(0).uid);
-                    assertEquals(2, stored.get(1).uid);
-                    return;
-                }
-                data.flush();
+                assertThrows(DataException.class, data::flush);
+                assertEquals(2, rejected.size());
                 var stored = storedItems(database, group);
-                assertEquals(2, stored.get(0).uid);
-                assertEquals(1, stored.get(1).uid);
-
-                EntityType type = EntityType.of(Item.class);
-                mapper.prepare(type);
-                assertThrows(MongoException.class, () -> mapper.write(type, DataOperation.DELETE_INSERT, List.of(
-                        new Replacement(1L, new Item(1, 100, 0)), new Replacement(2L, new Item(2, 100, 2)))));
-                stored = storedItems(database, group);
-                assertEquals(2, stored.get(0).uid);
-                assertEquals(1, stored.get(1).uid);
+                assertEquals(1, stored.get(0).uid);
+                assertEquals(2, stored.get(1).uid);
                 assertEquals(3, stored.get(2).uid);
             } finally {
                 database.drop();

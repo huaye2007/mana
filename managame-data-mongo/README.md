@@ -44,7 +44,10 @@ public class Player {
   collection, or a synchronized wrapper, fails the build. The mapper restores the initial collection,
   including `ConcurrentHashMap.newKeySet()` and subclasses with fixed element types such as
   `Scores extends ConcurrentHashMap<String, Integer>`.
-  A sorted set field is buffered as a list until the entity's comparator can decide which values are distinct.
+  Sorted sets and `newKeySet()` decode through a list. Sorted maps decode through a concurrent hash map
+  before applying the constructor's comparator. Loading fails if the comparator merges decoded keys.
+  The mapper requires concrete collection element types at every level. Replace raw declarations and
+  `Object` elements with explicit types such as `Map<String, List<Long>>` before startup.
 - Nested `Map`, `List` and `Set` interfaces decode into `ConcurrentHashMap`, `CopyOnWriteArrayList` and
   `CopyOnWriteArraySet` respectively. A null map value cannot be loaded into `ConcurrentHashMap`.
   The decoder adds elements to copy-on-write lists and sets in one batch.
@@ -81,32 +84,22 @@ Replacement writes include only mapped fields. An older writer can erase fields 
 
 | Operation | Written as |
 | --- | --- |
-| INSERT, DELETE_INSERT | replace the document with this `_id`, creating it when missing |
+| INSERT | insert documents in bulk. On an individual duplicate, accept an identical document as a replay and reject a different one |
+| DELETE_INSERT | replace the document with this `_id`, creating it when missing |
 | UPDATE | replace the document with this `_id`; fails when fewer documents matched than the batch has |
 | DELETE | `deleteMany` of the batch's ids |
 
-With the default group index, items can swap slots without transactions, including on a standalone server.
-Replacements respect `batchSize` and are retried individually on a definite rejection. These writes are
-atomic per document. On a replica set or sharded cluster, you can enable transactions for replacement
-batches. Use the client that supplied the database and keep it open until GameData closes.
+The application assigns unique ids. An ordered INSERT can stop after writing a prefix of the batch.
+When the server confirms that prefix, the writer counts those documents once and retries only the
+remaining rows individually. A write concern error never confirms a prefix. Transient failures allow
+one immediate batch retry. Retries reuse the BSON encoded for the original attempt. Updates recorded
+during the insert are written in the next round.
 
-```java
-MongoEntityMapper mapper = MongoEntityMapper.builder(database).transactions(client).build();
-```
-
-With this option, a `DELETE_INSERT` batch containing at least two rows from the same group runs in one
-transaction. The mapper encodes the documents first, then deletes their ids and inserts the replacements.
-Transactions never span batches. A unique index on group and slot can reject a swap split across batches
-or retried one row at a time.
-Batches with one replacement per group and ordinary inserts, updates and deletes use bulk writes.
-
-Write concern errors, retryable writes and transient transaction errors allow one immediate batch retry.
-For `UnknownTransactionCommitResult`, the mapper retries only the commit once on the same session. If that
-fails, it reports `UnknownWriteResultException` without replaying the transaction.
-
-The application assigns unique ids. Inserting with an existing `_id` replaces that document.
-An UPDATE batch with missing documents is retried one document at a time. Each missing document goes to
-`DataErrorHandler`, even if it was the only document in the batch.
+The mapper writes each replacement atomically by id. Remove `.transactions(client)` from older builder
+calls. It no longer starts a multi-document transaction. With the default group index, items can swap
+slots on a standalone server. A unique index on group and slot can reject swaps even within one batch.
+Replacements respect `batchSize`. When an UPDATE matches too few documents, the writer retries each row
+and reports missing documents to `DataErrorHandler`.
 
 ## Build and test
 
@@ -119,4 +112,4 @@ server, initialized collections kept, a value stored as another type read as the
 application registered for a class the driver has one for being asked, and a class without `@Collection` refused.
 `MongoIntegrationTest` runs against a real MongoDB when given its address
 (`MANAGAME_DATA_MONGO_URI=mongodb://127.0.0.1:27017`), in a database of its own that it drops; it covers group
-index creation, swaps without transactions and transactions under an application-defined unique index.
+index creation, partially successful inserts, swaps and conflicts with an application-defined unique index.

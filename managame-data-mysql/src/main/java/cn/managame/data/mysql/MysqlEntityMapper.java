@@ -39,9 +39,8 @@ import javax.sql.DataSource;
  * JDBC URL (the README has the measurements), and keep the pool larger than GameData's write threads plus the loads
  * that run at once.
  *
- * <p>One transaction per batch. Grouped types use batched updates by id to avoid resending immutable keys.
- * Other types use a batched upsert when every unique key identifies the id. Updates by id insert any missing
- * rows in the same transaction. Rebuild the mapper after changing a table's indexes.
+ * <p>One transaction per batch. Updates write mutable columns by id. A missing row fails the batch,
+ * so the writer can isolate it. An unchanged row is a successful update.
  */
 public final class MysqlEntityMapper implements EntityMapper {
     /** Fixed widths let the connection cache the SQL for batch updates and deletes. */
@@ -205,7 +204,6 @@ public final class MysqlEntityMapper implements EntityMapper {
         final EntityType type;
         final String table, selectFrom, selectById, selectByGroup, insert, delete, update;
         final BatchSql small, large;
-        final MysqlSchema.UpdateMode mode;
         final List<MysqlColumn> columns, updateColumns;
         final MysqlColumn idColumn;
 
@@ -217,7 +215,7 @@ public final class MysqlEntityMapper implements EntityMapper {
             columns = Jdbc.columns(type, jsonCodec, columnCodecs);
             idColumn = columnOf(type.id());
             List<MysqlColumn> groups = type.groupKeys().stream().map(this::columnOf).toList();
-            mode = MysqlSchema.prepare(dataSource, table, columns, idColumn, groups, createMissing);
+            boolean join = MysqlSchema.prepare(dataSource, table, columns, idColumn, groups, createMissing);
             List<MysqlColumn> updated = columns.stream().filter(column -> !column.key).toList();
             selectFrom = "SELECT " + Jdbc.columnList(columns) + " FROM " + MysqlColumn.quote(table);
             selectById = selectFrom + " WHERE " + idColumn.quotedName() + " = ?";
@@ -225,29 +223,22 @@ public final class MysqlEntityMapper implements EntityMapper {
             selectByGroup = groups.isEmpty() ? null : selectFrom + " WHERE "
                     + groups.stream().map(column -> column.quotedName() + " = ?").collect(Collectors.joining(" AND "));
             insert = Jdbc.insertSql(table, columns);
-            if (updated.isEmpty() || mode == MysqlSchema.UpdateMode.UPSERT) {
-                updateColumns = columns;
-                update = updated.isEmpty() ? null : insert + " ON DUPLICATE KEY UPDATE "
-                        + updated.stream().map(column -> column.quotedName() + " = VALUES(" + column.quotedName() + ")").collect(Collectors.joining(", "));
-            } else {
-                updateColumns = new ArrayList<>(updated);
-                updateColumns.add(idColumn);
-                update = "UPDATE " + MysqlColumn.quote(table) + " SET "
-                        + updated.stream().map(column -> column.quotedName() + " = ?").collect(Collectors.joining(", "))
-                        + " WHERE " + idColumn.quotedName() + " = ?";
-            }
-            small = batchSql(SMALL_BATCH);
-            large = batchSql(LARGE_BATCH);
+            updateColumns = new ArrayList<>(updated);
+            updateColumns.add(idColumn);
+            update = updated.isEmpty() ? null : "UPDATE " + MysqlColumn.quote(table) + " SET "
+                    + updated.stream().map(column -> column.quotedName() + " = ?").collect(Collectors.joining(", "))
+                    + " WHERE " + idColumn.quotedName() + " = ?";
+            small = batchSql(SMALL_BATCH, join);
+            large = batchSql(LARGE_BATCH, join);
         }
 
         BatchSql sqlFor(int count) { return count <= SMALL_BATCH ? small : large; }
 
-        private BatchSql batchSql(int width) {
+        private BatchSql batchSql(int width, boolean join) {
             String byIds = " WHERE " + idColumn.quotedName() + " IN (" + String.join(", ", Collections.nCopies(width, "?")) + ")";
             String from = " FROM " + MysqlColumn.quote(table) + byIds;
-            String existing = mode == MysqlSchema.UpdateMode.UPSERT && update != null ? null : "SELECT " + idColumn.quotedName() + from;
-            String join = mode == MysqlSchema.UpdateMode.JOIN && update != null ? joinSql(width) : null;
-            return new BatchSql(width, "DELETE" + from, existing, join);
+            return new BatchSql(width, "DELETE" + from, "SELECT " + idColumn.quotedName() + from,
+                    join && update != null ? joinSql(width) : null);
         }
 
         Object readEntity(ResultSet resultSet) throws SQLException {
@@ -260,8 +251,12 @@ public final class MysqlEntityMapper implements EntityMapper {
             List<Object[]> rows = new ArrayList<>(batch.size());
             int id = encoded.indexOf(idColumn);
             for (Change change : batch) {
-                Object[] row = Jdbc.encodeRow(encoded, change.entity());
-                if (!row[id].equals(change.id()))
+                Object[] row = new Object[encoded.size()];
+                for (int i = 0; i < row.length; i++) {
+                    MysqlColumn column = encoded.get(i);
+                    row[i] = column.key ? change.value(type, column.field) : column.encode(change.entity());
+                }
+                if (!EntityKeys.requireId(type.id(), row[id]).equals(change.id()))
                     throw new IllegalArgumentException(type + " row does not match @Id " + change.id());
                 rows.add(row);
             }
@@ -279,50 +274,50 @@ public final class MysqlEntityMapper implements EntityMapper {
                     + " = v.column_" + id + " SET " + String.join(", ", assignments);
         }
 
-        /** One UPDATE per statement. Padding with nulls adds no matches on the primary key. */
-        void updateJoined(Connection connection, List<Object[]> rows, List<? extends Change> batch) throws SQLException {
-            BatchSql sql = sqlFor(rows.size());
-            try (PreparedStatement statement = connection.prepareStatement(sql.join)) {
-                for (int from = 0; from < rows.size(); from += sql.width) {
-                    int end = Math.min(from + sql.width, rows.size()), parameter = 1;
-                    for (int i = from; i < end; i++)
-                        for (Object value : rows.get(i)) statement.setObject(parameter++, value);
-                    while (parameter <= sql.width * updateColumns.size()) statement.setObject(parameter++, null);
-                    if (statement.executeUpdate() < end - from) {
-                        var part = batch.subList(from, end);
-                        insertMissing(connection, part, rows.subList(from, end), missingIds(connection, part));
-                    }
-                }
-            }
-        }
-
-        /** Zero may mean the values were unchanged. A driver may also return SUCCESS_NO_INFO. */
+        /** Use the smaller statement for the tail, or ordinary updates for fewer than eight rows. */
         void update(Connection connection, List<Object[]> rows, List<? extends Change> batch) throws SQLException {
             if (update == null) {
-                // A key-only entity still needs a row.
-                insertMissing(connection, batch, rows, missingIds(connection, batch));
+                requireRows(connection, batch);
                 return;
             }
-            if (mode == MysqlSchema.UpdateMode.UPSERT) {
-                Jdbc.executeBatch(connection, update, rows);
-                return;
+            int from = 0;
+            if (large.join != null && rows.size() >= MIN_JOIN_ROWS) {
+                int tail = rows.size() % LARGE_BATCH;
+                int end = tail <= SMALL_BATCH ? rows.size() - tail : rows.size();
+                if (end > 0) updateJoined(connection, large, rows, batch, 0, end);
+                if (end == rows.size()) return;
+                if (tail >= MIN_JOIN_ROWS) {
+                    updateJoined(connection, small, rows, batch, end, rows.size());
+                    return;
+                }
+                from = end;
             }
-            if (mode == MysqlSchema.UpdateMode.JOIN && rows.size() >= MIN_JOIN_ROWS) {
-                updateJoined(connection, rows, batch);
-                return;
-            }
-            int[] counts = Jdbc.executeBatch(connection, update, rows);
+            int[] counts = Jdbc.executeBatch(connection, update, from == 0 ? rows : rows.subList(from, rows.size()));
             List<Change> uncertain = null;
             for (int i = 0; i < counts.length; i++) {
                 if (counts[i] > 0) continue;
                 if (counts[i] == Statement.EXECUTE_FAILED) throw new SQLException("UPDATE failed on " + table);
                 if (uncertain == null) uncertain = new ArrayList<>();
-                uncertain.add(batch.get(i));
+                uncertain.add(batch.get(from + i));
             }
-            if (uncertain != null) insertMissing(connection, batch, rows, missingIds(connection, uncertain));
+            if (uncertain != null) requireRows(connection, uncertain);
         }
 
-        private Set<Object> missingIds(Connection connection, List<? extends Change> uncertain) throws SQLException {
+        private void updateJoined(Connection connection, BatchSql sql, List<Object[]> rows,
+                                  List<? extends Change> batch, int from, int limit) throws SQLException {
+            try (PreparedStatement statement = connection.prepareStatement(sql.join)) {
+                for (; from < limit; from += sql.width) {
+                    int end = Math.min(from + sql.width, limit), parameter = 1;
+                    for (int i = from; i < end; i++)
+                        for (Object value : rows.get(i)) statement.setObject(parameter++, value);
+                    while (parameter <= sql.width * updateColumns.size()) statement.setObject(parameter++, null);
+                    if (statement.executeUpdate() < end - from) requireRows(connection, batch.subList(from, end));
+                }
+            }
+        }
+
+        /** Zero can mean unchanged, and SUCCESS_NO_INFO does not establish whether a row matched. */
+        private void requireRows(Connection connection, List<? extends Change> uncertain) throws SQLException {
             Set<Object> missing = HashSet.newHashSet(uncertain.size());
             for (Change change : uncertain) missing.add(change.id());
             BatchSql sql = sqlFor(uncertain.size());
@@ -334,30 +329,7 @@ public final class MysqlEntityMapper implements EntityMapper {
                     }
                 }
             }
-            return missing;
-        }
-
-        private void insertMissing(Connection connection, List<? extends Change> batch, List<Object[]> rows, Set<Object> ids) throws SQLException {
-            if (ids.isEmpty()) return;
-            List<Object[]> missing = new ArrayList<>(ids.size());
-            for (int i = 0; i < batch.size(); i++) {
-                Change change = batch.get(i);
-                if (ids.contains(change.id())) missing.add(insertRow(change, rows.get(i)));
-            }
-            Jdbc.executeBatch(connection, insert, missing);
-        }
-
-        /** UPDATE binds mutable columns in field order followed by id. Only immutable keys can be absent. */
-        private Object[] insertRow(Change change, Object[] updated) {
-            if (updateColumns == columns) return updated;
-            Object[] row = new Object[columns.size()];
-            for (int i = 0, next = 0; i < row.length; i++) {
-                MysqlColumn column = columns.get(i);
-                if (column == idColumn) row[i] = change.id();
-                else if (column == updateColumns.get(next)) row[i] = updated[next++];
-                else row[i] = column.encode(change.entity());
-            }
-            return row;
+            if (!missing.isEmpty()) throw new SQLException("UPDATE of " + table + " found no row for @Id " + missing);
         }
 
         /** Reuse one IN statement for a batch, including the deletes before a group's replacements. */

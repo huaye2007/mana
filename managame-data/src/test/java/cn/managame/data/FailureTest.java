@@ -13,6 +13,7 @@ import cn.managame.data.Fixtures.ReportedFailures;
 import cn.managame.data.spi.Change;
 import cn.managame.data.spi.DelegatingEntityMapper;
 import cn.managame.data.spi.EntityType;
+import cn.managame.data.spi.InsertFailureException;
 import cn.managame.data.spi.UnknownWriteResultException;
 import java.net.ConnectException;
 import java.sql.SQLException;
@@ -49,6 +50,53 @@ class FailureTest {
     }
 
     private List<Object> names() { return database.rows(Player.class).stream().map(row -> row.get("name")).toList(); }
+
+    @Test
+    void aMixedRoundWritesEachRowOnceInOperationOrder() {
+        List<DataOperation> operations = new ArrayList<>();
+        var mapper = new DelegatingEntityMapper(database) {
+            @Override public void write(EntityType type, DataOperation operation, List<? extends Change> batch) throws Exception {
+                operations.add(operation);
+                super.write(type, operation, batch);
+            }
+        };
+        try (var game = GameData.builder().repositories(mapper, List.of(Players.class)).errorHandler(reported)
+                .flushInterval(Duration.ofHours(1)).build()) {
+            var repo = game.repository(Players.class);
+            for (long i = 1; i <= 3; i++) database.put(Player.class, new Player(i, "old"));
+            repo.update(1L, row -> row.level++);
+            repo.insert(new Player(4, "new"));
+            repo.delete(2L);
+            repo.insert(new Player(2, "replacement"));
+            repo.delete(3L);
+            game.flush();
+            assertEquals(List.of(DataOperation.DELETE, DataOperation.DELETE_INSERT, DataOperation.INSERT, DataOperation.UPDATE), operations);
+            assertEquals(4, game.stats().entities().getFirst().written());
+            assertEquals(0, game.stats().entities().getFirst().waiting());
+        }
+    }
+
+    @Test
+    void neverReplaysAnInsertWithAnUnknownResult() {
+        var calls = new ArrayList<String>();
+        var mapper = new DelegatingEntityMapper(new MemoryMapper()) {
+            @Override public void write(EntityType type, DataOperation operation, List<? extends Change> batch) {
+                calls.add("insert");
+                throw new InsertFailureException(new UnknownWriteResultException(new ConnectException()), 0,
+                        () -> calls.add("retry"), i -> calls.add("row"));
+            }
+        };
+        try (var game = GameData.builder().repositories(mapper, List.of(Players.class)).errorHandler(reported)
+                .flushInterval(Duration.ofHours(1)).build()) {
+            var repo = game.repository(Players.class);
+            repo.insert(new Player(1, "first"));
+            repo.insert(new Player(2, "second"));
+            assertThrows(DataException.class, game::flush);
+            assertEquals(List.of("insert"), calls);
+            assertEquals(2, reported.all().size());
+            assertInstanceOf(UnknownWriteResultException.class, reported.all().getFirst().cause());
+        }
+    }
 
     @Test
     void dropsARowItsDataBreaksAndWritesTheOthers() {
@@ -93,6 +141,50 @@ class FailureTest {
         assertEquals(List.of("ann", "bob"), names());
         assertEquals(2, reported.all().size());
         assertInstanceOf(UnknownWriteResultException.class, reported.all().getFirst().cause());
+    }
+
+    @Test
+    void aFailedInsertReportsItsRecordedIdEvenIfTheLiveEntityChanged() {
+        database.readOnly = true;
+        var row = new Player(7, "original");
+        players.insert(row);
+        row.id = 99;
+        assertThrows(DataException.class, data::flush);
+        assertEquals(7L, reported.all().getFirst().value());
+    }
+
+    @Test
+    void aRejectedRowWithoutAnIdConflictCanBeCorrected() {
+        players.insert(new Player(1, "ok"));
+        data.flush();
+        assertEquals(0, database.loads.get());
+        database.badRows = row -> ((Player) row).name.length() > 8;
+        players.insert(new Player(2, "a long name"));
+        assertThrows(DataException.class, data::flush);
+        assertEquals(1, database.loads.get());
+        players.delete(2L);
+        players.insert(new Player(2, "fixed"));
+        data.flush();
+        assertEquals(List.of("ok", "fixed"), names());
+    }
+
+    @Test
+    void aFailedConflictCheckCannotAuthorizeAnotherWrite() {
+        var store = new MemoryMapper() {
+            @Override public Object load(EntityType type, Object id) throws ConnectException {
+                throw new ConnectException("cannot check the existing id");
+            }
+        };
+        try (var game = GameData.builder().repositories(store, List.of(Players.class)).errorHandler(reported)
+                .flushInterval(Duration.ofHours(1)).build()) {
+            var users = game.repository(Players.class);
+            store.put(Player.class, new Player(7, "stored"));
+            users.insert(new Player(7, "duplicate"));
+            assertThrows(DataException.class, game::flush);
+            assertInstanceOf(ConnectException.class, reported.all().getFirst().cause().getSuppressed()[0]);
+            assertThrows(IllegalStateException.class, () -> users.delete(7L));
+            assertEquals(0, users.stats().waiting());
+        }
     }
 
     @Test

@@ -26,7 +26,7 @@ logs, and the application picks them per repository:
 | --- | --- |
 | `cn.managame.data` | what business code uses: `GameData`, the repositories, `GroupKeys`, `MapKeys`, `DataException`, `DataFailure`, `DataErrorHandler`, `DataOperation` |
 | `cn.managame.data.annotation` | `@Id`, `@GroupKey`, `@MapKey` |
-| `cn.managame.data.spi` | what a database or log destination implements: `EntityMapper`, `LogWriter`, and what they read, `EntityType`, `EntityField`, `Change`, with `RetryableFailures`, `UnknownWriteResultException` and `DelegatingEntityMapper`, for a mapper around another |
+| `cn.managame.data.spi` | what a database or log destination implements: `EntityMapper`, `LogWriter`, and what they read, `EntityType`, `EntityField`, `Change`, with `RetryableFailures`, `InsertFailureException`, `UnknownWriteResultException` and `DelegatingEntityMapper`, for a mapper around another |
 | `cn.managame.data.internal` | the implementation; public only so the other packages can reach it, not API, and it may change in any release |
 
 ## Quick start
@@ -41,6 +41,8 @@ public class Player {                // @Table(name = "player") for MySQL, @Coll
     private Map<Integer, Long> items = new ConcurrentHashMap<>();
     private transient long lastSeen;                                // not saved
     Player() {}
+    Player(long id) { this.id = id; }
+    public void levelUp() { level++; }
 }
 
 public class Item {
@@ -49,6 +51,7 @@ public class Item {
     @MapKey private int slot;        // key in the group's in-memory map
     private int configId, count;
     Item() {}
+    public void addOne() { count++; }
 }
 
 public record ItemLog(long playerId, int configId, int delta) {}    // a log can be any class
@@ -77,7 +80,10 @@ Players players = data.repository(Players.class);
 
 Player player = players.getOrCreate(id, Player::new);    // inserted when the database has none
 players.update(id, p -> p.levelUp());                    // change and record in one call
-Map<Integer, Item> bag = data.repository(Items.class).getGroup(GroupKeys.of(id));
+Items items = data.repository(Items.class);
+GroupKeys owner = GroupKeys.of(id);
+Map<Integer, Item> bag = items.getGroup(owner);
+items.update(owner, 0, Item::addOne);            // reuse the key, returns false for an empty slot
 data.repository(ItemLogs.class).insert(new ItemLog(id, 5001, -1));
 ...
 data.close();                                            // writes what is left
@@ -96,9 +102,13 @@ data.close();                                            // writes what is left
   present as elements or map values. A null field, ordinary collection or
   read-only collection fails the build with an `IllegalArgumentException` naming the field and a suggested type.
   `Collections.synchronized*` wrappers also fail because traversal requires an external lock.
-  Sorted sets are decoded through a list so only the constructor's comparator determines uniqueness.
+  Sorted sets and `newKeySet()` decode through a list. Sorted maps decode through a concurrent hash map
+  before the constructor's comparator orders the keys. The keys must remain distinct under `equals`.
+  Loading fails if the comparator merges two decoded keys.
+  Specify element types at every level. The default mappings reject raw collections and `Object` elements
+  such as `Map<String, Object>` during preparation. Use a field-specific codec for dynamic values.
   After checking all entities and repositories, GameData prepares log writers before entity mappers, then
-  preloads tables. A duplicate id in a single repository fails preload with `DATA_LOAD_FAILED`.
+  preloads tables. A repeated id fails a group load or preload with `DATA_LOAD_FAILED`. Preloading also checks across groups.
   DDL executed by a mapper can remain in effect if a later mapper fails.
 - **Keys.** `@Id`, `@GroupKey` and `@MapKey` fields are integral or String, assigned by the application (there are no
   auto-increment ids, since inserts are written later) and never changed. Several GroupKey or MapKey fields each need a
@@ -107,6 +117,8 @@ data.close();                                            // writes what is left
   With several `@MapKey` fields, `MK` is `String`.
   Prefer constructor-assigned keys without setters. An update callback that changes a key is rejected.
   The repository restores the keys even if the callback throws. Other fields are not rolled back.
+  The built-in mappers write the keys validated when the change was recorded. A callback cannot redirect
+  or cancel an earlier insert by changing its id during a flush. Ordinary fields stay live.
   Give each entity a nonzero integer or a nonblank string as its `@Id`. An invalid id fails the operation,
   including when a mapper returns one during an on-demand read or preload. Group and map keys may be zero.
   When calling a mapper directly, pass the exact boxed type for each id and group key.
@@ -240,7 +252,10 @@ Every `flushInterval` (1 second) a round writes what changed since the last one:
   Check the destination before trying such a write again.
 - **Final failures.** The handler receives each failed entry once, even when no row succeeded or the retry
   rule itself failed. These entries leave the queue immediately. A long outage can therefore lose data.
-  The cache stays unchanged. A later update or delete is a new operation on that id.
+  The cache stays unchanged. After a definite rejection of a single insert, the writer checks the id through
+  `EntityMapper.load`. If the row already exists or that check fails, further writes to that id throw
+  `IllegalStateException` until GameData is rebuilt. Reconcile the conflict before restarting. Successful inserts
+  need no extra lookup. Use `getOrCreate` when a single entity may already exist.
 - **`flush()`** writes pending entity changes and waits for this round. It throws `DataException`
   (`DATA_SAVE_FAILED`) if this round gave up any changes. Logs are independent.
 - **`close()`** refuses new changes and writes what is waiting under the same retry policy. After
@@ -248,10 +263,13 @@ Every `flushInterval` (1 second) a round writes what changed since the last one:
   It waits for calls already in progress and reports unattempted entries to `DataErrorHandler`. It throws
   `DATA_SAVE_FAILED` for entries given up during close, including those from rounds that started earlier.
   Previous failures are not counted again. Stop the business threads first. Logs inserted during close may be left unwritten.
+  Reads still work after close. Pure writes fail before loading data. `getOrCreate` can return an existing row
+  and rejects creation before invoking the factory.
 - **A crash** loses changes still in memory. A slow database or an outage can leave more than one interval pending.
 
 The `DataErrorHandler` receives a `DataFailure`: the code (`DATA_SAVE_FAILED`, or `DATA_LOG_SAVE_FAILED` for logs),
-the entity type, the operation, the entity (its id for a delete of one never in memory) or log, and the cause. It is
+the entity type, the operation, the entity or log, and the cause. For an absent entity or an id that no longer
+matches the recorded one, the handler receives the recorded id. It is
 called one failure at a time. It is required, and `build` throws `IllegalStateException` without it: logging a failure
 loses it, so save it where it can be written again, such as a local file.
 
@@ -351,7 +369,9 @@ By log repository, with the tag `log` for the log class's name:
 An `EntityMapper` (in `cn.managame.data.spi`) serves the entity types registered with it: `prepare(EntityType)` once
 per type at build, `load` by id or `loadGroup` by group on demand, and `loadTable` at build for preloaded repositories
 (the default implementation throws and fails the build). In `write(type, operation, batch)`, each `Change` gives the
-entity's id and the entity to read. `EntityType` lists the saved fields and keys and creates new instances.
+entity's id and the entity to read. Use `change.id()` for deletes and `change.value(type, field)` to encode a row.
+Repository changes return the recorded id, group and map key fields, and read ordinary fields from the live entity.
+`EntityType` lists the saved fields and keys and creates new instances.
 `EntityField` exposes the Java field, accessors and the decoding type `valueType()`. When preparing a mapping,
 use `initialClass()` for the class of the initial value (null for an uninitialized reference) and `primitiveDefault()`
 for a primitive's boxed default (null for a reference). Both come from the same sample instance.
@@ -361,8 +381,11 @@ Nested `Map`, `List` and `Set` interfaces decode
 into `ConcurrentHashMap`, `CopyOnWriteArrayList` and `CopyOnWriteArraySet` respectively. For example, the
 values of a `Map<String, List<Long>>` decode into `CopyOnWriteArrayList<Long>`.
 
-Use a transaction per batch or write each row idempotently so a retry is safe. An UPDATE of an entity whose row
-is missing may write the row again (MySQL's mapper does) or fail (MongoDB's does). `isRetryable` starts from
+Use a transaction per batch or write each row idempotently so a retry is safe. Both built-in mappers reject
+an UPDATE of a missing row. Create new rows with `insert` and assign unique ids in the application.
+For an ordered INSERT, `InsertFailureException` can report a confirmed prefix and provide the original
+encoded documents for retries. On a definite rejection, only unconfirmed rows are tried individually.
+An update recorded meanwhile is written in the next round. `isRetryable` starts from
 `RetryableFailures.isRetryable`. It checks general JDBC, network and timeout exceptions, including nested and
 suppressed causes. The database adapters recognize their own error codes and driver exceptions. Custom mappers
 that previously relied on the default to recognize MySQL error numbers or MongoDB exception names must now

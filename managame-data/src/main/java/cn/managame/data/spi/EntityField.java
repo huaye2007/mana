@@ -52,10 +52,13 @@ public final class EntityField {
 
     /**
      * The type to decode into, including the concrete concurrent types of nested collections.
-     * Always pass the result to {@link #set}. Sorted sets decode through a list so only the entity's
-     * comparator decides which elements are distinct.
+     * Always pass the result to {@link #set}. Sorted collections decode without imposing natural order first.
+     * @throws IllegalArgumentException if a raw collection or Object element needs a field-specific codec
      */
-    public Type valueType() { return valueType; }
+    public Type valueType() {
+        if (valueType == null) throw new IllegalArgumentException(field + " needs a concrete element type or a field-specific codec");
+        return valueType;
+    }
 
     public Object get(Object entity) {
         try {
@@ -93,11 +96,13 @@ public final class EntityField {
     }
 
     @SuppressWarnings("unchecked")
-    private static boolean fillCollection(Object target, Object value) {
+    private boolean fillCollection(Object target, Object value) {
         if (target == value) return true;
         if (target instanceof Map<?, ?> map && value instanceof Map<?, ?> entries) {
             map.clear();
             ((Map<Object, Object>) map).putAll(entries);
+            if (map instanceof SortedMap<?, ?> && map.size() != entries.size())
+                throw new IllegalArgumentException(field + " comparator merged distinct map keys");
             return true;
         }
         if (target instanceof Collection<?> collection && value instanceof Collection<?> elements) {

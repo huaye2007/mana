@@ -11,6 +11,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
@@ -48,7 +49,13 @@ public class CodecBenchmark {
         Map<Integer, Long> values = new ConcurrentHashMap<>();
     }
 
-    @Param({"player", "map20", "map1000", "list20", "list1000"})
+    @Collection(name = "badges")
+    public static class Badges {
+        @Id long id;
+        Set<Long> values = ConcurrentHashMap.newKeySet();
+    }
+
+    @Param({"player", "map20", "map1000", "list20", "list1000", "keySet1000", "keySet10000"})
     public String shape;
     private MethodHandle encode, decode;
     private Object entity;
@@ -62,6 +69,12 @@ public class CodecBenchmark {
             int count = Integer.parseInt(shape.substring(4));
             for (int i = 0; i < count; i++) titles.values.add("title" + i);
             entity = titles;
+        } else if (shape.startsWith("keySet")) {
+            Badges badges = new Badges();
+            badges.id = 1;
+            int count = Integer.parseInt(shape.substring(6));
+            for (long i = 0; i < count; i++) badges.values.add(i);
+            entity = badges;
         } else {
             Items items = new Items();
             items.id = 1;

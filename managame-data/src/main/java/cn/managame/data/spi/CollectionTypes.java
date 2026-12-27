@@ -18,6 +18,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CopyOnWriteArraySet;
@@ -76,6 +77,7 @@ final class CollectionTypes {
         if (raw == null) return type;
         if (!isCollection(raw)) {
             if (initial == null || initial == raw) return type;
+            if (isCollection(initial)) return null;
             if (initial.getTypeParameters().length == 0) return initial;
             if (type instanceof ParameterizedType p && initial.getTypeParameters().length == p.getActualTypeArguments().length)
                 return new SimpleParameterizedType(initial, p.getActualTypeArguments());
@@ -85,7 +87,7 @@ final class CollectionTypes {
         Class<?> implementation = initial == null ? concurrentType(field, raw) : initial;
         // A subclass can bind, reorder or nest its parameters. Decode its JDK base and fill the initial instance.
         while (concurrent(implementation.getSuperclass())) implementation = implementation.getSuperclass();
-        if (implementation == ConcurrentHashMap.KeySetView.class) implementation = CopyOnWriteArraySet.class;
+        if (implementation == ConcurrentHashMap.KeySetView.class) implementation = CopyOnWriteArrayList.class;
         requireConcurrent(field, implementation);
         if (initial == null && !raw.isAssignableFrom(implementation))
             throw new IllegalArgumentException(field + " cannot restore nested collection " + raw.getName());
@@ -102,13 +104,17 @@ final class CollectionTypes {
             arguments = new Type[parameters.length];
             for (int i = 0; i < arguments.length; i++) arguments[i] = substitute(parameters[i], bindings);
         }
-        // A temporary sorted set would apply natural ordering before the entity's own comparator.
+        // Do not apply natural ordering before the entity's own comparator.
         if (initial != null && implementation == ConcurrentSkipListSet.class) implementation = CopyOnWriteArrayList.class;
-        if (arguments.length == 0) return implementation;
+        if (initial != null && implementation == ConcurrentSkipListMap.class) implementation = ConcurrentHashMap.class;
+        // Only an application codec can know what an untyped element represents.
+        if (arguments.length == 0) return null;
         if (arguments.length != implementation.getTypeParameters().length)
             throw new IllegalArgumentException(field + " cannot resolve collection type " + type);
         int element = arguments.length - 1;
+        if (arguments[element] == Object.class) return null;
         arguments[element] = decodingType(field, arguments[element], null);
+        if (arguments[element] == null) return null;
         return new SimpleParameterizedType(implementation, arguments);
     }
 

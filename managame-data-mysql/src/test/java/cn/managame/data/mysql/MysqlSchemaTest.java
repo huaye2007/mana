@@ -349,9 +349,22 @@ class MysqlSchemaTest {
     }
 
     @SuppressWarnings("rawtypes")
-    static class Unbound {
+    static class RawMap {
         Map scores = new ConcurrentHashMap<>();
+    }
+
+    @SuppressWarnings("rawtypes")
+    static class RawList {
         Map<String, List> lists = new ConcurrentHashMap<>();
+    }
+
+    @Table(name = "daily_rewards")
+    static class Dynamic {
+        Map<String, List<Object>> lists = new ConcurrentHashMap<>();
+        @Id long id;
+    }
+
+    static class Amounts {
         Map<String, Long> amounts = new StringMap<>();
     }
 
@@ -375,14 +388,74 @@ class MysqlSchemaTest {
     }
 
     @Test
-    void jsonDoesNotFallBackToOrdinaryCollectionsWhenTypeArgumentsDiffer() {
-        var json = new Json();
-        for (var field : EntityType.of(Unbound.class).fields()) {
-            boolean lists = field.name().equals("lists");
-            Object copy = json.decode(lists ? "{\"x\":[1]}" : "{\"x\":1}", field.valueType());
-            var map = assertInstanceOf(ConcurrentHashMap.class, copy);
-            if (lists) assertInstanceOf(CopyOnWriteArrayList.class, map.get("x"));
-            if (field.name().equals("amounts")) assertEquals(1L, map.get("x"));
+    void jsonRequiresKnownElementTypesBeforeDecoding() {
+        for (var row : List.of(RawMap.class, RawList.class, Dynamic.class)) {
+            var type = EntityType.of(row);
+            var field = type.fields().getFirst();
+            assertThrows(IllegalArgumentException.class, () -> new MysqlColumn(type, field, new Json(), ignored -> null));
+        }
+        var field = EntityType.of(Amounts.class).fields().getFirst();
+        var copy = new Json().decode("{\"x\":1}", field.valueType());
+        assertEquals(1L, assertInstanceOf(ConcurrentHashMap.class, copy).get("x"));
+    }
+
+    @Test
+    void aColumnCodecCanSupplyTheTypeOfDynamicElements() throws Exception {
+        var type = EntityType.of(Dynamic.class);
+        var codec = new ColumnCodec() {
+            @Override public String columnType() { return "BIGINT"; }
+            @Override public Object encode(Object value) { return ((List<?>) ((Map<?, ?>) value).get("daily")).getFirst(); }
+            @Override public Object decode(ResultSet rows, int index) throws SQLException {
+                return new ConcurrentHashMap<>(Map.of("daily", new CopyOnWriteArrayList<>(List.of(rows.getLong(index)))));
+            }
+        };
+        var mapper = MysqlEntityMapper.builder(database).columnCodecs(ignored -> codec).build();
+        mapper.prepare(type);
+        database.execute("INSERT INTO daily_rewards (id, lists) VALUES (1, 7)");
+        var loaded = (Dynamic) mapper.load(type, 1L);
+        assertEquals(List.of(7L), loaded.lists.get("daily"));
+        assertInstanceOf(CopyOnWriteArrayList.class, loaded.lists.get("daily"));
+    }
+
+    @Table(name = "pet")
+    static class TextSlot {
+        @Id long uid;
+        @GroupKey long ownerId;
+        @MapKey String slot;
+    }
+
+    @Test
+    void requiresEnoughBitsForEachIntegerKey() {
+        for (String key : List.of("uid", "owner_id", "slot")) {
+            database.execute("CREATE TABLE pet (uid " + (key.equals("uid") ? "INT" : "BIGINT") + " DEFAULT 0 PRIMARY KEY, "
+                    + "owner_id " + (key.equals("owner_id") ? "INT" : "BIGINT") + " NOT NULL DEFAULT 0, "
+                    + "slot " + (key.equals("slot") ? "SMALLINT" : "INT") + " NOT NULL DEFAULT 0, kind INT DEFAULT 0)");
+            for (boolean create : List.of(false, true)) {
+                var mapper = MysqlEntityMapper.builder(database).createMissing(create).build();
+                var failure = assertThrows(DataException.class, () -> build(mapper, List.of(Pets.class)).close());
+                assertTrue(failure.getMessage().contains("pet." + key), failure::getMessage);
+            }
+            database.execute("DROP TABLE pet");
+        }
+    }
+
+    @Test
+    void rejectsMapKeyTypesThatWouldMergeDistinctSlots() {
+        database.execute("CREATE TABLE pet (uid BIGINT DEFAULT 0 PRIMARY KEY, owner_id BIGINT NOT NULL DEFAULT 0, "
+                + "slot VARCHAR(32) NOT NULL DEFAULT '0', kind INT NOT NULL DEFAULT 0)");
+        database.execute("INSERT INTO pet VALUES (1, 7, '1', 1), (2, 7, '01', 2)");
+        for (boolean create : List.of(true, false)) {
+            var mapper = MysqlEntityMapper.builder(database).createMissing(create).build();
+            var failure = assertThrows(DataException.class, () -> build(mapper, List.of(Pets.class)).close());
+            assertEquals(DATA_LOAD_FAILED, failure.errorCode());
+            assertTrue(failure.getMessage().contains("pet.slot"), failure::getMessage);
+        }
+        database.execute("DROP TABLE pet");
+        database.execute("CREATE TABLE pet (uid BIGINT DEFAULT 0 PRIMARY KEY, owner_id BIGINT NOT NULL DEFAULT 0, slot INT NOT NULL DEFAULT 0)");
+        for (boolean create : List.of(true, false)) {
+            var mapper = MysqlEntityMapper.builder(database).createMissing(create).build();
+            var failure = assertThrows(DataException.class, () -> mapper.prepare(EntityType.of(TextSlot.class)));
+            assertTrue(failure.getMessage().contains("pet.slot"), failure::getMessage);
         }
     }
 
@@ -439,6 +512,17 @@ class MysqlSchemaTest {
             assertNull(stored.avatar);
         }
         assertEquals(List.of(List.of(7L, "old", 1)), database.rows("SELECT id, name, level FROM hero"));
+    }
+
+    @Test
+    void theApplicationAssignsSlotsToExistingRowsBeforeLoadingTheGroup() {
+        database.execute("CREATE TABLE pet (uid BIGINT DEFAULT 0 PRIMARY KEY, owner_id BIGINT NOT NULL DEFAULT 0, kind INT NOT NULL DEFAULT 0)");
+        database.execute("INSERT INTO pet VALUES (1, 7, 1), (2, 7, 2)");
+        try (GameData data = build(new MysqlEntityMapper(database), List.of(Pets.class))) {
+            assertEquals(List.of(List.of(0), List.of(0)), database.rows("SELECT slot FROM pet ORDER BY uid"));
+            database.execute("UPDATE pet SET slot = 1 WHERE uid = 2");
+            assertEquals(Set.of(0, 1), data.repository(Pets.class).getGroup(GroupKeys.of(7L)).keySet());
+        }
     }
 
     @Test

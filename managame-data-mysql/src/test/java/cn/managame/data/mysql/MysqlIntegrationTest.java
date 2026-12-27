@@ -179,6 +179,43 @@ class MysqlIntegrationTest {
     }
 
     @Test
+    void keyColumnsMustCoverTheJavaRange() throws SQLException {
+        var source = scratchDatabase();
+        for (String slot : List.of("INT UNSIGNED", "MEDIUMINT", "SMALLINT")) {
+            execute(source, "CREATE TABLE managame_it_item (uid BIGINT DEFAULT 0 PRIMARY KEY, player_id BIGINT NOT NULL DEFAULT 0,"
+                    + " slot " + slot + " NOT NULL DEFAULT 0, amount INT NOT NULL DEFAULT 0)");
+            try {
+                var error = assertThrows(DataException.class, () -> GameData.builder().errorHandler(new Fixtures.ReportedFailures())
+                        .repositories(new MysqlEntityMapper(source), List.of(Items.class)).build().close());
+                assertTrue(error.getMessage().contains("managame_it_item.slot"), error::getMessage);
+            } finally {
+                execute(source, "DROP TABLE managame_it_item");
+            }
+        }
+    }
+
+    @Test
+    void conflictingInsertCannotTurnIntoAnUpdateOrDelete() throws SQLException {
+        var source = scratchDatabase();
+        try (var data = GameData.builder().errorHandler(new Fixtures.ReportedFailures())
+                .repositories(new MysqlEntityMapper(source, new Fixtures.Json()), List.of(Players.class))
+                .flushInterval(Duration.ofHours(1)).build()) {
+            execute(source, "INSERT INTO managame_it_player (id, name) VALUES (7, 'original')");
+            var players = data.repository(Players.class);
+            players.insert(new Player(7, "duplicate"));
+            players.insert(new Player(8, "ok"));
+            assertThrows(DataException.class, data::flush);
+            assertThrows(IllegalStateException.class, () -> players.update(7L, p -> p.name = "bad"));
+            assertThrows(IllegalStateException.class, () -> players.delete(7L));
+            players.update(8L, p -> p.level++);
+            data.flush();
+            assertEquals(2, count(source, "SELECT COUNT(*) FROM managame_it_player WHERE (id=7 AND name='original') OR (id=8 AND level=1)"));
+        } finally {
+            execute(source, "DROP TABLE IF EXISTS managame_it_player");
+        }
+    }
+
+    @Test
     void writesToMysql() throws SQLException {
         MysqlDataSource source = scratchDatabase();
         execute(source, "CREATE TABLE managame_it_player (id BIGINT DEFAULT 0 PRIMARY KEY, name VARCHAR(16), level INT NOT NULL DEFAULT 0, items JSON)");
@@ -363,6 +400,7 @@ class MysqlIntegrationTest {
                 .flushInterval(Duration.ofMinutes(1)).build()) {
             Players players = data.repository(Players.class);
             players.insert(new Player(1, "ann"));
+            for (long id = 2; id < 10; id++) players.insert(new Player(id, "p" + id));
             data.flush();
             Player other = new Player(2, "ann");
             other.level = 10;
@@ -370,34 +408,34 @@ class MysqlIntegrationTest {
             for (long id = 3; id < 10; id++) players.update(new Player(id, "p" + id));
             assertThrows(DataException.class, data::flush);
             assertEquals(0, count(source, "SELECT level FROM managame_it_player WHERE id = 1"));
-            assertEquals(8, count(source, "SELECT COUNT(*) FROM managame_it_player"));
+            assertEquals(9, count(source, "SELECT COUNT(*) FROM managame_it_player"));
         } finally {
             execute(source, "DROP TABLE IF EXISTS managame_it_player");
         }
     }
 
     @Test
-    void updatesLargeAdjacentIdsAcrossBatchesAndRestoresOnlyMissingRows() throws SQLException {
+    void updatesLargeAdjacentIdsAndChecksShortTails() throws SQLException {
         MysqlDataSource source = scratchDatabase();
         long base = 1L << 58;
+        var failures = new Fixtures.ReportedFailures();
         try (GameData data = GameData.builder().repositories(new MysqlEntityMapper(source), List.of(Items.class))
-                .errorHandler(new Fixtures.ReportedFailures()).flushInterval(Duration.ofMinutes(1)).build()) {
+                .errorHandler(failures).flushInterval(Duration.ofMinutes(1)).build()) {
             Items items = data.repository(Items.class);
             for (int slot = 0; slot < 205; slot++) items.insert(new Item(base + slot, 7, slot, 0));
             data.flush();
-            execute(source, "DELETE FROM managame_it_item WHERE slot IN (5, 197)");
             GroupKeys group = GroupKeys.of(7L);
-            for (int slot = 0; slot < 205; slot++) items.update(group, slot, item -> item.amount = item.slot + 10);
-            data.flush();
-            assertEquals(205, count(source, "SELECT COUNT(*) FROM managame_it_item WHERE amount = slot + 10 AND uid = " + base + " + slot"));
-            for (int slot = 0; slot < 205; slot++) items.update(group, slot, item -> item.amount = item.slot + 10);
-            data.flush();
-            assertEquals(205, count(source, "SELECT COUNT(*) FROM managame_it_item WHERE amount = slot + 10"));
-            execute(source, "DELETE FROM managame_it_item WHERE slot = 2");
-            for (int slot = 0; slot < 8; slot++) items.update(group, slot, item -> item.amount++);
-            data.flush();
-            assertEquals(8, count(source, "SELECT COUNT(*) FROM managame_it_item WHERE amount = slot + 11"));
-            assertEquals(197, count(source, "SELECT COUNT(*) FROM managame_it_item WHERE amount = slot + 10"));
+            for (int n : List.of(8, 32, 33, 100, 101, 107, 108, 128, 201, 205, 205)) {
+                for (int slot = 0; slot < n; slot++) items.update(group, slot, item -> item.amount = item.slot + n);
+                data.flush();
+                assertEquals(n, count(source, "SELECT COUNT(*) FROM managame_it_item WHERE amount = slot + " + n
+                        + " AND uid = " + base + " + slot"));
+            }
+            execute(source, "DELETE FROM managame_it_item WHERE slot IN (5, 197)");
+            for (int slot = 0; slot < 205; slot++) items.update(group, slot, item -> item.amount++);
+            assertThrows(DataException.class, data::flush);
+            assertEquals(203, count(source, "SELECT COUNT(*) FROM managame_it_item WHERE amount = slot + 206"));
+            assertEquals(List.of(5, 197), failures.all().stream().map(f -> ((Item) f.value()).slot).sorted().toList());
         } finally {
             execute(source, "DROP TABLE IF EXISTS managame_it_item");
         }

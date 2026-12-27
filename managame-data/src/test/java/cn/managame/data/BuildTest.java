@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CopyOnWriteArraySet;
@@ -102,6 +103,24 @@ class BuildTest {
     static class Unknown { List<?> items = new CopyOnWriteArrayList<>(); }
     static class ReadOnlyKeys { Set<Long> ids = new ConcurrentHashMap<Long, Boolean>().keySet(); }
     static class Ordered { Set<String> names = new ConcurrentSkipListSet<>(String.CASE_INSENSITIVE_ORDER); }
+    static class OrderedMap { Map<String, Long> scores = new ConcurrentSkipListMap<>(String.CASE_INSENSITIVE_ORDER); }
+    static class Dynamic { Map<String, Object> scores = new ConcurrentHashMap<>(); }
+    static class Untyped { Object scores = new ConcurrentHashMap<String, Long>(); }
+
+    @Test
+    void untypedElementsRequireAFieldSpecificCodec() {
+        var dynamic = EntityType.of(Dynamic.class).fields().getFirst();
+        assertThrows(IllegalArgumentException.class, dynamic::valueType);
+        var untyped = EntityType.of(Untyped.class).fields().getFirst();
+        assertThrows(IllegalArgumentException.class, untyped::valueType);
+    }
+
+    @Test
+    void rejectsDistinctMapKeysMergedByTheComparator() {
+        var scores = EntityType.of(OrderedMap.class).fields().getFirst();
+        var values = new ConcurrentHashMap<>(Map.of("ABC", 1L, "abc", 2L));
+        assertThrows(IllegalArgumentException.class, () -> scores.set(new OrderedMap(), values));
+    }
 
     @Test
     void loadingAConcurrentSetPreservesItsComparator() {

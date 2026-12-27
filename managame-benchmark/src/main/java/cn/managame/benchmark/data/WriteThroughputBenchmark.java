@@ -87,4 +87,18 @@ public class WriteThroughputBenchmark {
         }
         fixture.data.flush();
     }
+
+    /** One type with deletes, replacements, inserts and updates in every round. */
+    @Benchmark @OperationsPerInvocation(ROWS) public void mixed() {
+        for (int i = 0; i < ROWS; i += 4) {
+            Player old = entities[i];
+            players.delete(old.id);
+            players.delete(entities[i + 1].id);
+            players.insert(entities[i + 1]);
+            players.update(entities[i + 2]);
+            long other = old.id <= ROWS ? old.id + ROWS : old.id - ROWS;
+            players.insert(entities[i] = new Player(other));
+        }
+        fixture.data.flush();
+    }
 }

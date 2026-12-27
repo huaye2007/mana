@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import cn.managame.data.DataException;
@@ -100,6 +101,9 @@ class MysqlEntityMapperTest {
         database.execute("INSERT INTO player VALUES (1, 'original', 1, 0, NULL), (2, 'old', 1, 0, NULL)");
         players.insert(new Player(1, "dup"));
         assertThrows(DataException.class, data::flush);
+        assertThrows(IllegalStateException.class, () -> players.update(1L, player -> player.name = "lost"));
+        assertThrows(IllegalStateException.class, () -> players.update(new Player(1, "lost")));
+        assertThrows(IllegalStateException.class, () -> players.delete(1L));
         players.update(2L, player -> player.name = "new");
         players.insert(new Player(3, "ok"));
         data.flush();
@@ -306,7 +310,7 @@ class MysqlEntityMapperTest {
     }
 
     @Test
-    void anUpdateOfAKeyOnlyTableRestoresOnlyMissingRows() {
+    void anUpdateOfAKeyOnlyTableRejectsOnlyMissingRows() {
         database.execute("CREATE TABLE marker (id BIGINT DEFAULT 0 PRIMARY KEY)");
         database.execute("INSERT INTO marker VALUES (1)");
         try (var other = GameData.builder().repositories(new MysqlEntityMapper(database), List.of(Markers.class))
@@ -317,8 +321,10 @@ class MysqlEntityMapperTest {
                 marker.id = id;
                 repo.update(marker);
             }
-            other.flush();
-            assertEquals(List.of(List.of(1L), List.of(2L)), database.rows("SELECT id FROM marker ORDER BY id"));
+            assertThrows(DataException.class, other::flush);
+            assertEquals(List.of(List.of(1L)), database.rows("SELECT id FROM marker ORDER BY id"));
+            assertEquals(1, reported.all().size());
+            assertEquals(2L, ((Marker) reported.all().getFirst().value()).id);
         }
     }
 
@@ -328,7 +334,28 @@ class MysqlEntityMapperTest {
     static class Markers extends SingleRepository<Long, Marker> {}
 
     @Test
-    void restoringSelectedRowsKeepsEachGroupsKeysAndEncodedValuesTogether() {
+    void insertsAndUpdatesUseRecordedKeysDuringAnUpdate() {
+        var group = GroupKeys.of(10L);
+        items.insert(new Item(1, 10, 20, 101, 1));
+        flushDuringKeyChange(group);
+        assertEquals(List.of(List.of(1L, 10L, 20, 101, 1)), items());
+
+        items.update(group, 20, item -> item.amount++);
+        flushDuringKeyChange(group);
+        assertEquals(List.of(List.of(1L, 10L, 20, 101, 2)), items());
+    }
+
+    private void flushDuringKeyChange(GroupKeys group) {
+        assertThrows(IllegalArgumentException.class, () -> items.update(group, 20, item -> {
+            item.playerId = 33;
+            item.slot = 44;
+            item.uid = 99;
+            assertTimeoutPreemptively(Duration.ofSeconds(5), data::flush);
+        }));
+    }
+
+    @Test
+    void aMissingRowDoesNotStopUpdatesOfOtherSlots() {
         database.execute("CREATE UNIQUE INDEX uk_slot ON item(player_id, slot)");
         database.execute("INSERT INTO item VALUES (1, 10, 1, 101, 1), (2, 10, 2, 102, 2), (3, 10, 3, 103, 3)");
         try (var other = GameData.builder().repositories(new MysqlEntityMapper(database), List.of(Items.class))
@@ -336,13 +363,15 @@ class MysqlEntityMapperTest {
             var bag = other.repository(Items.class);
             for (int slot = 1; slot <= 3; slot++) bag.update(GroupKeys.of(10L), slot, item -> item.amount *= 10);
             database.execute("DELETE FROM item WHERE uid = 2");
-            other.flush();
-            assertEquals(List.of(List.of(1L, 10L, 1, 101, 10), List.of(2L, 10L, 2, 102, 20), List.of(3L, 10L, 3, 103, 30)), items());
+            assertThrows(DataException.class, other::flush);
+            assertEquals(List.of(List.of(1L, 10L, 1, 101, 10), List.of(3L, 10L, 3, 103, 30)), items());
+            assertEquals(1, reported.all().size());
+            assertEquals(2, ((Item) reported.all().getFirst().value()).slot);
         }
     }
 
     @Test
-    void restoringMissingRowsUsesTheValuesEncodedBeforeTheTransaction() {
+    void updatesEncodeValuesOnlyOnce() {
         database.execute("CREATE UNIQUE INDEX uk_name ON player(name)");
         int[] encoded = {0};
         JsonCodec codec = new JsonCodec() {
@@ -351,6 +380,7 @@ class MysqlEntityMapperTest {
         };
         try (var other = GameData.builder().repositories(new MysqlEntityMapper(database, codec), List.of(Players.class))
                 .errorHandler(reported).flushInterval(Duration.ofMinutes(1)).build()) {
+            database.execute("INSERT INTO player (id, name) VALUES (5, 'ann')");
             other.repository(Players.class).update(new Player(5, "ann"));
             other.flush();
             assertEquals(List.of(List.of(5L, "ann", "encoded1")), database.rows("SELECT id, name, items FROM player"));
@@ -359,15 +389,17 @@ class MysqlEntityMapperTest {
     }
 
     @Test
-    void writesAgainAnUpdatedRowNoLongerStored() {
+    void anUpdateNeverRecreatesARow() {
         database.execute("INSERT INTO player VALUES (1, 'ann', 1, 0, NULL)");
         Player player = players.get(1L);
         database.execute("DELETE FROM player");
         player.level = 3;
         players.update(player);
-        data.flush();
-        assertEquals(List.of(1L, "ann", 3, 0L), players().getFirst().subList(0, 4));
-        assertEquals(List.of(), reported.all());
+        assertThrows(DataException.class, data::flush);
+        assertTrue(players().isEmpty());
+        assertEquals(1, reported.all().size());
+        assertSame(player, reported.all().getFirst().value());
+        assertTrue(reported.all().getFirst().cause().getMessage().contains("@Id"));
     }
 
     @Table(name = "player")
@@ -404,7 +436,7 @@ class MysqlEntityMapperTest {
     @Test
     void anUpdateNeverWritesToAnotherIdWithTheSameUniqueValue() {
         database.execute("CREATE UNIQUE INDEX uk_name ON player(name)");
-        database.execute("INSERT INTO player VALUES (1, 'ann', 1, 100, NULL)");
+        database.execute("INSERT INTO player VALUES (1, 'ann', 1, 100, NULL), (2, 'bob', 1, 5, NULL), (3, 'cid', 1, 7, NULL)");
         try (GameData guarded = GameData.builder().repositories(new MysqlEntityMapper(database, new Json()), List.of(Players.class))
                 .errorHandler(reported).flushInterval(Duration.ofMinutes(1)).build()) {
             Players repo = guarded.repository(Players.class);
@@ -414,7 +446,7 @@ class MysqlEntityMapperTest {
             repo.update(new Player(2, "bob"));
             assertThrows(DataException.class, guarded::flush);
             assertSame(conflict, reported.all().getFirst().value());
-            assertEquals(List.of(List.of(1L, 100L), List.of(2L, 0L)), database.rows("SELECT id, gold FROM player ORDER BY id"));
+            assertEquals(List.of(List.of(1L, 100L), List.of(2L, 0L), List.of(3L, 7L)), database.rows("SELECT id, gold FROM player ORDER BY id"));
             repo.update(2L, player -> player.level = 4);
             guarded.flush();
             repo.update(2L, player -> player.level = 4);

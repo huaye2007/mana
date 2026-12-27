@@ -250,7 +250,9 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   To move a row between groups, delete the original and copy its data into a new object for the destination.
   Grouped inserts and deletes share a round boundary across segments, including when the copy retains the same id.
   When a business thread crosses that boundary, it takes only the affected group's changes for the writer.
-  Retry an INSERT as INSERT. If a write may have committed and cannot be safely replayed, throw
+  Retry an INSERT as INSERT. Applications assign unique ids. Both built-in mappers reject an UPDATE of
+  a missing row. An ordered INSERT may use InsertFailureException to report a confirmed prefix and retry
+  the remaining rows from the original encoding. If a write may have committed and cannot be safely replayed, throw
   `UnknownWriteResultException` so the batch goes to the error handler without replay or splitting.
   Applications coordinate the release and reuse of business keys outside the asynchronous writer.
   Backends handle vendor-specific retry rules and write each batch transactionally or each row idempotently.
@@ -259,11 +261,19 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   that answers some loads itself (the data of a role created minutes ago, which no table has yet) extends
   `DelegatingEntityMapper` around the real mapper, and works out what a type is once, in `prepare`, by a rule of its
   own such as the name of the key field; the framework has no annotation or concept for it.
-  Changes are recorded, not copied: the write thread reads the entity when it writes it, so business threads pay no
-  copy. At build time `EntityType.of` checks that every saved Map or Collection on entities and table logs is
+  Record the original id, group key and typed map key components. Mappers read keys with `change.value(type, field)`
+  and ordinary fields from the live entity at write time. Keep entity keys private and constructor-assigned where
+  possible. A write uses the id validated at registration even during an invalid callback. Check a definitively
+  rejected individual insert against storage. Block further writes to that id on conflict or failed verification
+  for the life of GameData. MongoDB accepts an identical insert replay and rejects a different document at the id.
+  MongoDB replacements are atomic per document. The mapper never starts a multi-document transaction.
+  Refuse pure writes after close before loading and reject creation before invoking the factory. Reads may continue.
+  At build time `EntityType.of` checks that every saved Map or Collection on entities and table logs is
   initialized to a concurrent implementation safe for traversal by the writer. Reject null, ordinary and read-only
   collections and synchronized wrappers. `EntityField.valueType()` resolves inherited element types and selects
-  concurrent implementations for nested Map, List and Set interfaces. `EntityField.set` restores subclasses and rejects
+  concurrent implementations for nested Map, List and Set interfaces. Require concrete element types at every level
+  for default decoding. A field-specific codec must restore nested concurrent collections itself.
+  `EntityField.set` restores subclasses and rejects
   plain collections from codecs on load without scanning every decoded element. A BSON null for a map or
   collection field keeps its constructor value. Codecs iterate over lists
   because a concurrent clear can invalidate an index. The caches are plain Caffeine, `Caffeine.newBuilder()
@@ -277,16 +287,18 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   existence through database metadata. Prepare a new log partition outside the write transaction.
   Use JDBC exception types for retries. Only an explicit transaction rollback permits replay after a failed commit.
   MongoDB group and map keys must be stored explicitly, even when zero. Validate all repository and entity
-  declarations, prepare log writers before entity mappers, then preload. Reject duplicate ids during a single
-  repository preload. Restore all keys changed by an update callback and reject the change. Let the entity's
-  comparator determine sorted set membership during decoding. MySQL String ids and group keys use
+  declarations, prepare log writers before entity mappers, then preload. Reject duplicate ids within each loaded
+  group and across a preloaded table. Restore all keys changed by an update callback and reject the change. Buffer sorted
+  sets and writable key sets as lists, and sorted maps as concurrent hash maps. Reject key collisions when filling
+  the constructor's sorted map. MySQL String ids and group keys use
   utf8mb4_0900_bin. Both MySQL and MongoDB
   create a non-unique index on the `@GroupKey` fields alone unless an existing index starts with all those fields.
   `@MapKey` is the in-memory lookup key. The application serializes changes to one entity or the same group and map key,
   even across different ids. Order deleteGroup with all changes to that group. Reads may overlap changes.
   Only GroupRepository checks for duplicates within a group. Its delete
-  checks that the slot still holds the supplied id. MySQL validates integer and string lookup column types for
-  `@Id` and `@GroupKey` at build, including with `createMissing(false)`. The mappers
+  checks that the slot still holds the supplied id. MySQL validates integer and string column types for
+  `@Id`, `@GroupKey` and `@MapKey` at build, including with `createMissing(false)`. Integer columns for keys must
+  cover the full signed Java range. The application assigns old rows to groups and slots when adding columns. The mappers
   never drop or change existing indexes, and `createMissing(false)` leaves schema management to the application. Log
   tables stay the application's, but for MySQL log partitions created `LIKE` their base table. A MySQL column is the
   type of its field (a field kept as JSON is MEDIUMTEXT), `@Column` naming a type or a DEFAULT for one field, and a NULL
@@ -303,7 +315,7 @@ These come from the maintainer. Follow them, and ask when a change would bend on
 - data's packages split by who uses them: `cn.managame.data` for business code (GameData, repositories, keys,
   failures), `annotation` for the entity annotations (`mysql.annotation`, `mongo.annotation` in the backend projects),
   `spi` for what a backend implements and reads (`EntityMapper`, `LogWriter`, `EntityType`, `EntityField`, read-only
-  `Change`, `RetryableFailures`, `UnknownWriteResultException`, `DelegatingEntityMapper`), and `internal` for the implementation: public only to be
+  `Change`, `RetryableFailures`, `InsertFailureException`, `UnknownWriteResultException`, `DelegatingEntityMapper`), and `internal` for the implementation: public only to be
   reachable across packages, marked not API, with no `module-info.java`. A helper used by one package stays
   package-private there.
 - ai names and decisions: `managame-ai` depends only on `common` and `network` and knows nothing of `GameRuntime`; one

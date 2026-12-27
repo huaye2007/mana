@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CopyOnWriteArraySet;
@@ -35,6 +36,23 @@ class JacksonJsonCodecTest {
         var loaded = new Scores();
         field.set(loaded, codec.decode(codec.encode(scores.values), field.valueType()));
         assertEquals(values, List.copyOf(loaded.values));
+    }
+
+    static class Prices {
+        Map<BigDecimal, Long> values = new ConcurrentSkipListMap<>(Comparator.comparing(BigDecimal::toPlainString));
+    }
+
+    @Test
+    void loadingPricesPreservesKeysWithDifferentScales() {
+        var codec = new JacksonJsonCodec();
+        var field = EntityType.of(Prices.class).fields().getFirst();
+        var prices = new Prices();
+        prices.values.put(new BigDecimal("1.0"), 7L);
+        prices.values.put(new BigDecimal("1.00"), 8L);
+        var loaded = new Prices();
+        field.set(loaded, codec.decode(codec.encode(prices.values), field.valueType()));
+        assertEquals(prices.values, loaded.values);
+        assertEquals(List.copyOf(prices.values.keySet()), List.copyOf(loaded.values.keySet()));
     }
 
     static class Keys {

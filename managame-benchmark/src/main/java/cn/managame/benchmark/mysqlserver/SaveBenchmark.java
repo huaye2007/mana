@@ -82,6 +82,14 @@ public class SaveBenchmark {
 
     @Benchmark @OperationsPerInvocation(32) public void updateThirtyTwoItems() { updateItems(32); }
 
+    @Benchmark @OperationsPerInvocation(33) public void updateThirtyThreeItems() { updateItems(33); }
+
+    @Benchmark @OperationsPerInvocation(101) public void update101Items() { updateItems(101); }
+
+    @Benchmark @OperationsPerInvocation(128) public void update128Items() { updateItems(128); }
+
+    @Benchmark @OperationsPerInvocation(201) public void update201Items() { updateItems(201); }
+
     @Benchmark @OperationsPerInvocation(ROWS) public void updateItems() { updateItems(ROWS); }
 
     private void updateItems(int count) {

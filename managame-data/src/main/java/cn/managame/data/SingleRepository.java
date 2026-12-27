@@ -7,7 +7,6 @@ import static cn.managame.data.DataOperation.UPDATE;
 
 import cn.managame.data.internal.ChangeSet;
 import cn.managame.data.internal.EntityKeys;
-import cn.managame.data.internal.PendingChange;
 import cn.managame.data.spi.EntityMapper;
 import cn.managame.data.spi.EntityType;
 import cn.managame.metrics.Meter;
@@ -107,6 +106,8 @@ public abstract class SingleRepository<ID, E> {
         Objects.requireNonNull(factory, "factory");
         E existing = get(id);
         if (existing != null) return existing;
+        changes.checkOpen();
+        changes.checkConflict(id);
         E created = Objects.requireNonNull(factory.apply(id), "factory returned null");
         if (!keys.hasId(created, id))
             throw new IllegalArgumentException("factory made " + entityName() + " " + keys.idOf(created) + " for " + id);
@@ -126,9 +127,11 @@ public abstract class SingleRepository<ID, E> {
      */
     public final boolean update(ID id, Consumer<? super E> change) {
         Objects.requireNonNull(change, "change");
+        writableKeys();
         Object stamp = loadStamp;
         E entity = get(id);
         if (entity == null) return false;
+        changes.checkConflict(id);
         boolean changedId;
         try { change.accept(entity); }
         finally { changedId = keys.restoreId(entity, id); }
@@ -139,7 +142,7 @@ public abstract class SingleRepository<ID, E> {
 
     /** Adds a new entity; IllegalStateException when one with its id is in memory. */
     public final void insert(E entity) {
-        Object id = keys().idOf(entity);
+        Object id = writableKeys().idOf(entity);
         entities.asMap().compute(id, (key, current) -> {
             if (current != null && current != NOT_FOUND) throw new IllegalStateException(entityName() + " " + key + " already exists");
             changes.add(INSERT, key, null, null, entity);
@@ -152,7 +155,7 @@ public abstract class SingleRepository<ID, E> {
      * becomes the one in memory for its id. IllegalStateException when the id is known not to exist.
      */
     public final void update(E entity) {
-        Object id = keys().idOf(entity);
+        Object id = writableKeys().idOf(entity);
         Object stamp = loadStamp;
         if (entities.asMap().get(id) == entity) {   // the usual case: the entity in memory changed
             recordUpdate(id, entity, stamp);
@@ -173,7 +176,7 @@ public abstract class SingleRepository<ID, E> {
 
     /** Deletes the entity with this id, whether or not it is in memory; nothing when it is known not to exist. */
     public final void delete(ID id) {
-        entities.asMap().compute(keys().checkId(id), (key, current) -> {
+        entities.asMap().compute(writableKeys().checkId(id), (key, current) -> {
             if (current == NOT_FOUND || current == null && preloaded) return current;
             changes.add(DELETE, key, null, null, current);
             return preloaded ? null : NOT_FOUND;
@@ -197,8 +200,8 @@ public abstract class SingleRepository<ID, E> {
      */
     private Object load(Object id) {
         loadStamp = new Object();
-        PendingChange change = changes.find(id);
-        if (change != null) return change.operation() == DELETE ? NOT_FOUND : change.entity();
+        Object pending = changes.find(id, NOT_FOUND);
+        if (pending != null) return pending;
         Object loaded;
         try {
             loaded = mapper.load(entityType, id);
@@ -214,6 +217,12 @@ public abstract class SingleRepository<ID, E> {
     private E entityOf(Object entity) { return entity == NOT_FOUND ? null : (E) entity; }
 
     private String entityName() { return entityType.entityClass().getSimpleName(); }
+
+    private EntityKeys writableKeys() {
+        EntityKeys bound = keys();
+        changes.checkOpen();
+        return bound;
+    }
 
     private EntityKeys keys() {
         if (keys == null) throw new IllegalStateException(getClass().getName() + " was not built by GameData");

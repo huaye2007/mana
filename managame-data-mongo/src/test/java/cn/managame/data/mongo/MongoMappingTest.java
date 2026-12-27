@@ -15,7 +15,6 @@ import cn.managame.data.annotation.MapKey;
 import cn.managame.data.mongo.annotation.Collection;
 import cn.managame.data.mongo.annotation.Field;
 import cn.managame.data.spi.EntityType;
-import cn.managame.data.spi.UnknownWriteResultException;
 import com.mongodb.MongoBulkWriteException;
 import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoException;
@@ -24,8 +23,6 @@ import com.mongodb.MongoTimeoutException;
 import com.mongodb.ServerAddress;
 import com.mongodb.bulk.BulkWriteResult;
 import com.mongodb.bulk.WriteConcernError;
-import com.mongodb.client.ClientSession;
-import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.util.Collections;
 import java.util.Comparator;
@@ -55,6 +52,18 @@ import org.junit.jupiter.api.Test;
 /** How entities become documents and back, without a server. */
 class MongoMappingTest {
     private final MongoEntityMapper mapper = new MongoEntityMapper(null, MongoClientSettings.getDefaultCodecRegistry());
+
+    @Collection(name = "dynamic")
+    static class Dynamic {
+        @Id long id;
+        Map<String, Object> values = new ConcurrentHashMap<>();
+    }
+
+    @Test
+    void rejectsDynamicValuesWhilePreparingTheMapping() {
+        var type = EntityType.of(Dynamic.class);
+        assertThrows(IllegalArgumentException.class, () -> mapper.prepare(type));
+    }
 
     @Collection(name = "scores")
     static class SortedScores {
@@ -163,7 +172,7 @@ class MongoMappingTest {
     void usesResolvedTypesForConcreteSubclassesAndKeySetViews() {
         var type = EntityType.of(Direct.class);
         mapper.prepare(type);
-        var loaded = (Direct) mapper.decode(type, BsonDocument.parse("{_id:1,rewards:{a:[7]},badges:[3,4]}"));
+        var loaded = (Direct) mapper.decode(type, BsonDocument.parse("{_id:1,rewards:{a:[7]},badges:[3,4,3]}"));
         assertInstanceOf(NestedLists.class, loaded.rewards);
         assertInstanceOf(CopyOnWriteArrayList.class, loaded.rewards.get("a"));
         assertEquals(List.of(7L), loaded.rewards.get("a"));
@@ -403,28 +412,5 @@ class MongoMappingTest {
         wrapped.addSuppressed(new MongoTimeoutException("no primary"));
         assertTrue(mapper.isRetryable(wrapped));
         assertTrue(mapper.isRetryable(new MongoServerUnavailableException("server away")));
-        MongoException commit = new MongoException("uncertain commit");
-        commit.addLabel(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL);
-        assertFalse(mapper.isRetryable(commit));
-    }
-
-    @Test
-    void anUnknownCommitIsRetriedOnceOnTheSameSession() {
-        for (int failures : List.of(1, 2)) {
-            int[] commits = {0};
-            ClientSession session = (ClientSession) Proxy.newProxyInstance(ClientSession.class.getClassLoader(),
-                    new Class<?>[] {ClientSession.class}, (proxy, method, args) -> {
-                        assertEquals("commitTransaction", method.getName());
-                        if (++commits[0] <= failures) {
-                            MongoException failure = new MongoException("lost commit reply");
-                            failure.addLabel(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL);
-                            throw failure;
-                        }
-                        return null;
-                    });
-            if (failures == 1) MongoEntityMapper.commit(session);
-            else assertThrows(UnknownWriteResultException.class, () -> MongoEntityMapper.commit(session));
-            assertEquals(2, commits[0]);
-        }
     }
 }

@@ -100,7 +100,7 @@ class MemoryMapper implements EntityMapper {
     /** Reads the entities first, as a mapper encodes its rows before it sends them, then waits at the write gate. */
     @Override public void write(EntityType type, DataOperation operation, List<? extends Change> batch) throws ConnectException, InterruptedException {
         List<Map<String, Object>> read = new ArrayList<>(batch.size());
-        for (Change change : batch) read.add(change.entity() == null ? null : rowOf(type, change.entity()));
+        for (Change change : batch) read.add(operation == DataOperation.DELETE ? null : rowOf(type, change));
         writes.incrementAndGet();
         CountDownLatch gate = writeGate;
         if (gate != null) gate.await();
@@ -142,7 +142,11 @@ class MemoryMapper implements EntityMapper {
     /** Stores a row as the application would have written it before this process started. */
     synchronized void put(Class<?> entityClass, Object entity) {
         for (Map.Entry<EntityType, Map<Object, Map<String, Object>>> table : tables.entrySet())
-            if (table.getKey().entityClass() == entityClass) table.getValue().put(table.getKey().id().get(entity), rowOf(table.getKey(), entity));
+            if (table.getKey().entityClass() == entityClass) {
+                record Row(Object id, Object entity) implements Change {}
+                Object id = table.getKey().id().get(entity);
+                table.getValue().put(id, rowOf(table.getKey(), new Row(id, entity)));
+            }
     }
 
     /** Removes a row as another process would. */
@@ -151,9 +155,9 @@ class MemoryMapper implements EntityMapper {
             if (table.getKey().entityClass() == entityClass) table.getValue().remove(id);
     }
 
-    private static Map<String, Object> rowOf(EntityType type, Object entity) {
+    private static Map<String, Object> rowOf(EntityType type, Change change) {
         Map<String, Object> row = new LinkedHashMap<>();
-        for (EntityField field : type.fields()) row.put(field.name(), copy(field.get(entity)));
+        for (EntityField field : type.fields()) row.put(field.name(), copy(change.value(type, field)));
         return row;
     }
 

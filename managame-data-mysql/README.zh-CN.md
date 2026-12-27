@@ -34,7 +34,9 @@ public class Player {
   `JsonCodec` 存成 JSON 列，`JsonCodec` 由应用提供，例如用 Jackson 实现。解码器接收 `EntityField.valueType()` 选择的类型，
   例如 `Scores extends ConcurrentHashMap<String, Integer>` 会先解码为 `ConcurrentHashMap<String, Integer>`，
   再由 `EntityField.set` 填入初始化好的 `Scores` 实例。
-  排序集合字段解码时传入列表类型，保留所有元素，回填时由实体指定的比较器去重。
+  排序 Set 和 `newKeySet()` 先按列表解码。排序 Map 先解码成 `ConcurrentHashMap`，再按实体的比较器排序，
+  不同键必须能用 `equals` 区分。默认 JSON 映射要求各层集合都有明确的元素类型。
+  `Map<String, Object>` 等动态字段可以指定 `ColumnCodec`，由它恢复每层并发集合。
 - 实体和日志表的 Map 和集合字段都要用并发集合初始化。未初始化、普通集合、只读集合和同步包装类都会让构建失败。
   自定义 `JsonCodec` 或 `ColumnCodec` 给集合字段返回普通集合时，加载失败，该行不会进入缓存。
   对于大列表，解码器可以先读到临时列表，再一次性构造 `CopyOnWriteArrayList`。
@@ -51,7 +53,8 @@ public class Player {
 构建 GameData 时，`MysqlEntityMapper` 会把实体的表缺的东西建出来，所以新增一个实体类、或给类加一个字段，都不用手写 SQL：
 
 - **表**：没有就建，`@Id` 列作主键。
-- **新增字段的列**通过 `ALTER TABLE ... ADD COLUMN` 逐个添加，`@Id` 除外。
+- **新增字段的列**通过一条 `ALTER TABLE ... ADD COLUMN (...)` 一起添加，`@Id` 除外。
+  新增分组键或槽位时，历史数据归属由应用处理。
 - **分组查询索引**只包含 `@GroupKey` 列，按注解指定的顺序建普通索引。已有索引以全部组键列开头时直接复用。
 
 已有表的 `@Id` 列必须为 `NOT NULL`，并在完整的 id 列上单独建主键或唯一键。只有复合唯一键或字符串前缀唯一索引都不符合要求。
@@ -66,8 +69,10 @@ public class Player {
 数值主键的 `DEFAULT 0` 只用于表结构占位。包括直接执行 SQL 在内，插入时都应显式指定有效主键。
 加载时会逐行拒绝零主键和空白主键。按需加载的表不会在启动时扫描所有数据，请在升级前清理这些记录。
 
-启动时也会检查 `@Id` 和 `@GroupKey` 的列类型，设置 `createMissing(false)` 时仍会检查。整数查询键需要整数列，
-避免用数字查询文本列时同时匹配 `'1'` 和 `'01'`。类型不兼容时构建报 `DATA_LOAD_FAILED`，Mapper 不自动转换已有列。
+启动时检查 `@Id`、`@GroupKey` 和 `@MapKey` 的列类型，设置 `createMissing(false)` 时仍会检查。
+整数键需要能覆盖 Java 类型范围的有符号整数列，例如 `long` 对应 `BIGINT`，`int` 对应 `INT` 或 `BIGINT`。
+字符串键需要变长文本列，避免数字转换把 `'1'` 和 `'01'` 合并。
+类型不兼容时构建报 `DATA_LOAD_FAILED`。升级前请先迁移已有列，Mapper 不自动转换。
 
 字符串类型的 `@Id` 和 `@GroupKey` 默认使用变长列和 `utf8mb4_0900_bin` 排序规则，区分大小写、重音和尾随空格。
 使用字符串查询键的 MySQL 服务器需要支持该规则。已有列不符合时构建失败，由应用迁移表结构。普通文本列不受影响。
@@ -148,12 +153,11 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
   重试时保留原操作，插入仍按插入执行。替换时在同一事务内先执行所有删除，再插入新行。
   同组替换也按 `batchSize` 分批。应用如果在组键和槽位上建了唯一索引，换位跨批次或拆成单行重试时可能发生唯一键冲突。
 - **INSERT** 使用 JDBC 批处理。开启 `rewriteBatchedStatements=true` 后，驱动可以把插入合并成多行语句。
-- **UPDATE** 按 id 写入。分组类型只更新可变列，避免重复传输组键等固定字段。对于非分组类型，当 id 唯一且所有唯一索引都包含 id 时，
-  使用批量 `INSERT ... ON DUPLICATE KEY UPDATE`。分组类型及存在其他唯一键的表在 MySQL 8.0.19 及以上版本，
-  至少 8 行且 id 为 int 或 long 的批次使用
-  [VALUES ROW](https://dev.mysql.com/doc/refman/8.0/en/values.html) 构造数据表，按 id 关联更新，每条语句最多 100 行。
-  其他情况使用批量 `UPDATE ... WHERE id = ?`。更新数量不确定时，在同一事务中批量核对 id
-  并补插缺失行，复用事务开始前编码的字段值。只有键字段的实体也会检查 id，只补插缺失的行。唯一值被其他 id 占用时会报告冲突。
+- **UPDATE** 只修改已有行的可变列。新增使用 `insert`。缺行会导致整批回滚，写线程逐行重试并将失败记录交给 `DataErrorHandler`。
+  MySQL 8.0.19 及以上版本对 int 或 long 主键使用 [VALUES ROW](https://dev.mysql.com/doc/refman/8.0/en/values.html)
+  按 id 关联更新，每条语句最多处理 100 行。最后剩余 8 到 32 行时用短语句。少于 8 行或不支持关联更新时，
+  使用批量 `UPDATE ... WHERE id = ?`。更新数为零或不确定时，在同一事务中核对 id，值未变化也算成功。
+  只有键字段的实体只检查 id 是否存在。
 - **DELETE** 按单个 id 删除，或用每条最多 100 个 id 的 `IN` 语句分批删除。
 - 启动时通常每张表只读取一次索引元数据。更改索引后要重新构建 Mapper。
 - **哪些失败会重试。** 提交前根据 JDBC 异常类型识别连接失败、超时和事务回滚，原批次立即重试一次。
@@ -165,11 +169,11 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
 
 ## 驱动设置
 
-在同一台机器上的 MySQL 9.7 上测得，每轮修改 1,000 行，用的是 managame-benchmark 的 `mysqlserver` 基准：
+以下为原 upsert 实现使用同机 MySQL 9.7 的历史测量结果，每轮修改 1,000 行，用的是 managame-benchmark 的 `mysqlserver` 基准：
 
 | URL 参数 | 作用 |
 | --- | --- |
-| `rewriteBatchedStatements=true` | 驱动可以将一批 INSERT 或 upsert 合并成一条多行语句 |
+| `rewriteBatchedStatements=true` | 驱动可以将一批 INSERT 合并成一条多行语句 |
 | `cachePrepStmts=true&prepStmtCacheSqlLimit=1000000` | 驱动缓存每条语句的解析结果，列多的表语句会超过默认的 256 个字符上限：写入线程的 CPU 降了三分之二，分配降了 40% |
 | `prepStmtCacheSize=250` | 给每张表的语句都留出缓存位置 |
 | `useServerPrepStmts=true` | 服务器也缓存语句：每秒行数不变，客户端开销更少，例如 JSON 背包每行从 7.0 µs、7.7 KB 降到 3.0 µs、4.9 KB |
@@ -217,7 +221,7 @@ mvn -o clean install "-DargLine=-Djdk.net.unixdomain.tmpdir=D:\tmp"
 先安装 managame-common 和 managame-data。测试通过 GameData 运行在 MySQL 模式的 H2 上，这是一个真正的内存数据库，覆盖：带
 JSON 列的行，JSON 加载成初始化时的集合，整表常驻，批量删除和更新，分组以及先删后插使唯一的格子
 可以复用，普通组键索引下的跨批次换位，唯一键冲突时回滚，坏行丢弃而其他照常写入，
-数据库拒绝连接后立即重试，最终失败逐条上报，提交结果未知时避免重复写入，更新已不存在的行时把它重新写入，构建时拒绝不合适的映射，
+数据库拒绝连接后立即重试，最终失败逐条上报，提交结果未知时避免重复写入，更新已不存在的行时报错，构建时拒绝不合适的映射，
 为没有表的实体建表，为之后新增的字段加列、之前存的行读出构造器的值，只为组键列建普通索引、表上已有的组键索引保持原样，
 被告知不动表的 Mapper 什么都不建，字段按应用的 codec 存，列按注解创建，以及按分区
 时区切分的按天分区日志在一批里写入。提供一个可以丢弃的库时，`MysqlIntegrationTest` 会在真实 MySQL 上运行：

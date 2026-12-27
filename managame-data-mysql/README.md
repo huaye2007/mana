@@ -36,8 +36,10 @@ public class Player {
   provides, for example over Jackson. The codec receives the decoding type from `EntityField.valueType()`.
   For `Scores extends ConcurrentHashMap<String, Integer>`, the codec reads a `ConcurrentHashMap<String, Integer>`
   and `EntityField.set` fills the initialized `Scores` instance.
-  For a sorted set field the JSON codec receives a list type. Keep all elements until the entity's
-  comparator can decide which ones are distinct.
+  Sorted sets and `newKeySet()` fields decode through a list. A sorted map decodes through a
+  `ConcurrentHashMap` before the entity's comparator orders its keys. Keep keys distinct under `equals`.
+  The default JSON mapping requires concrete element types, including nested values. For dynamic fields
+  such as `Map<String, Object>`, supply a `ColumnCodec` that restores concurrent collections at every level.
 - Initialize each map and collection field on entities and table logs with a concurrent implementation.
   A null, ordinary or read-only collection, or a synchronized wrapper, fails the build. Custom codecs must
   return concurrent collections as well. A plain collection returned by a custom `JsonCodec` or `ColumnCodec`
@@ -58,7 +60,8 @@ While GameData is built, `MysqlEntityMapper` creates what an entity's table lack
 added to one, needs no SQL written by hand:
 
 - **The table**, when there is none, with the `@Id` column as its primary key.
-- **Columns for new fields** other than `@Id`, each with `ALTER TABLE ... ADD COLUMN`.
+- **Columns for new fields** other than `@Id` are added together by one `ALTER TABLE ... ADD COLUMN (...)`.
+  The application assigns historical rows to the correct group and slot when adding keys.
 - **A non-unique index for group loads** on the `@GroupKey` columns alone, in annotation order. An existing index
   that starts with all group columns already supports these lookups.
 
@@ -75,9 +78,11 @@ with `createMissing(false)`. The framework leaves existing columns unchanged.
 `DEFAULT 0` on a numeric id is a schema placeholder. Supply a valid id on every insert, including direct SQL.
 Fix zero or blank ids before loading existing rows. Only preloaded tables are scanned at startup.
 
-The mapper also checks the SQL types of `@Id` and `@GroupKey` during startup, even with `createMissing(false)`.
-Integer fields require integer columns. A numeric lookup on a text column could otherwise match both `'1'`
-and `'01'`. An incompatible key fails the build with `DATA_LOAD_FAILED`. The mapper never converts existing columns.
+The mapper checks the SQL types of `@Id`, `@GroupKey` and `@MapKey` at startup, even with `createMissing(false)`.
+Integer keys require signed columns covering the Java type's range, for example `BIGINT` for `long` and
+`INT` or `BIGINT` for `int`. String keys require variable-length text columns. Numeric conversion
+can merge distinct values such as `'1'` and `'01'`. Incompatible keys fail the build with `DATA_LOAD_FAILED`.
+Migrate existing columns before upgrading. The mapper leaves them unchanged.
 
 For String `@Id` and `@GroupKey` fields, the mapper creates variable-length columns with MySQL's
 `utf8mb4_0900_bin` collation. This preserves differences in case, accents and trailing spaces. The server must
@@ -169,14 +174,13 @@ rows use the shorter statement. Larger batches use up to 100 rows per statement.
   precede all inserts in one transaction. Replacements also respect `batchSize`. An application-defined
   unique index on group and slot can reject a swap split across batches or retried one row at a time.
 - **INSERT** uses a JDBC batch. With `rewriteBatchedStatements=true`, the driver can combine the rows.
-- **UPDATE** writes by id. Grouped types update only mutable columns. For other types the mapper batches
-  `INSERT ... ON DUPLICATE KEY UPDATE` when the id is unique and every unique index includes it.
-  For grouped types and tables with other unique keys, MySQL 8.0.19 or later can join the table with
-  [VALUES ROW](https://dev.mysql.com/doc/refman/8.0/en/values.html) by id for batches of eight or more integer or
-  long ids. Each statement updates up to 100 rows. For other cases the mapper
-  batches `UPDATE ... WHERE id = ?`. When counts are uncertain, the mapper checks ids in batches and inserts missing
-  rows in the same transaction, reusing the values encoded before the transaction. For types with only key fields,
-  an update checks which ids exist and inserts only the missing rows. A unique value owned by another id causes a conflict.
+- **UPDATE** changes only mutable columns on existing rows. Use `insert` for new rows. A missing id rolls
+  back the batch. The writer retries each row separately and reports failures to `DataErrorHandler`.
+  MySQL 8.0.19 or later uses a [VALUES ROW](https://dev.mysql.com/doc/refman/8.0/en/values.html) join for
+  `int` and `long` ids. Each statement handles up to 100 rows. A tail of 8–32 rows uses the short statement.
+  Smaller tails and unsupported types or servers use batched `UPDATE ... WHERE id = ?`.
+  When the driver reports zero or an uncertain count, the mapper checks the ids in the same transaction.
+  Unchanged rows succeed. For key-only types, an update checks only that the id exists.
 - **DELETE** uses one id or a batch of `IN` statements of up to 100 ids each.
 - The mapper normally reads index metadata once per table at startup. Rebuild it after changing the indexes.
 - **What is tried again.** JDBC exception types identify connection failures, timeouts and rollbacks.
@@ -189,12 +193,12 @@ rows use the shorter statement. Larger batches use up to 100 rows per statement.
 
 ## Driver settings
 
-Measured against MySQL 9.7 on the same machine, 1,000 rows changed a round, with managame-benchmark's `mysqlserver`
+Earlier measurements with the former upsert path used MySQL 9.7 on the same machine, 1,000 rows changed a round, with managame-benchmark's `mysqlserver`
 benchmarks:
 
 | URL option | Why |
 | --- | --- |
-| `rewriteBatchedStatements=true` | the driver can combine batches of INSERTs and upserts into multi-row statements |
+| `rewriteBatchedStatements=true` | the driver can combine batches of INSERTs into multi-row statements |
 | `cachePrepStmts=true&prepStmtCacheSqlLimit=1000000` | the driver keeps its parse of each statement, which for a wide table is longer than the default limit of 256 characters: the writing thread's CPU fell by two thirds and its allocation by 40% |
 | `prepStmtCacheSize=250` | room for every table's statements |
 | `useServerPrepStmts=true` | the server keeps the statements too: as many rows a second with less client work, such as 3.0 instead of 7.0 µs and 4.9 instead of 7.7 KB a row for bags of JSON |
@@ -250,7 +254,7 @@ through GameData, covering rows with JSON columns, loading JSON into the initial
 batch deletes and updates, group loads, slot swaps across batches with a plain group index, rollback on a unique constraint
 violation, a bad row dropped and the others written,
 immediate retries after connection failures, final failure reporting, no replay after an uncertain commit,
-an updated row no longer stored written again, mappings refused at build, a table created for an entity
+missing rows rejected on update, mappings refused at build, a table created for an entity
 that has none, the columns of fields added since with the constructor's values in the rows stored before, a grouped
 type's non-unique index created and an index the table has on its group left as it is, nothing created by a mapper told to
 leave the tables alone, a field kept by a codec of the application's, a column created as its annotation says, and

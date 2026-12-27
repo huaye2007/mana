@@ -10,11 +10,15 @@ import cn.managame.data.GroupKeys;
 import cn.managame.data.spi.EntityMapper;
 import cn.managame.data.spi.EntityType;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 
 /**
  * One entity type's changes not yet written, one per row, and the mapper that writes them. A new change of a row goes
@@ -39,6 +43,8 @@ public final class ChangeSet {
     final EntityMapper mapper;
     private final boolean grouped;
     private final Segment[] segments = new Segment[SEGMENTS];
+    /** An insert rejected for an existing id must not turn into an update or delete of that row. */
+    private volatile Set<Object> conflicts;
     /** What the rounds did since GameData was built, counted by the write thread; read by stats. */
     final AtomicLong written = new AtomicLong(), failures = new AtomicLong(), dropped = new AtomicLong();
     private volatile boolean closed;
@@ -66,13 +72,13 @@ public final class ChangeSet {
             byGroup = grouped ? new HashMap<>() : null;
         }
 
-        void takeGroups(long round, List<PendingChange> taken) {
+        void takeGroups(long round, Consumer<PendingChange> takeRow) {
             if (captured == null) {
-                if (size != 0) for (var changes : byGroup.values()) take(changes, taken);
+                if (size != 0) for (var changes : byGroup.values()) take(changes, takeRow);
             } else {
-                for (var rows : captured.values()) taken.addAll(rows);
+                for (var rows : captured.values()) rows.forEach(takeRow);
                 for (var entry : byGroup.entrySet())
-                    if (!captured.containsKey(entry.getKey())) take(entry.getValue(), taken);
+                    if (!captured.containsKey(entry.getKey())) take(entry.getValue(), takeRow);
                 captured = null;
             }
             capturedRound = round;
@@ -108,31 +114,50 @@ public final class ChangeSet {
     /** Changes handed to the DataErrorHandler since GameData was built. */
     public long dropped() { return dropped.get(); }
 
+    public void checkOpen() {
+        if (closed) throw new IllegalStateException("GameData is closed");
+    }
+
+    /** Only the writer for this type records conflicts. */
+    void blockWrites(Object id) {
+        if (conflicts == null) conflicts = ConcurrentHashMap.newKeySet();
+        conflicts.add(id);
+    }
+
+    public void checkConflict(Object id) {
+        if (conflicts != null && conflicts.contains(id)) throw new IllegalStateException(type() + " cannot write @Id " + id + " after an insert conflict");
+    }
+
+    public void checkGroupDelete(Iterable<?> rows) {
+        if (conflicts != null) for (Object row : rows) checkConflict(keys.idOf(row));
+    }
+
     /**
      * Adds a change of a row, into the one waiting when there is one. Throws IllegalStateException, changing nothing,
      * when the change cannot follow the waiting one (an insert of a row waiting to be inserted or updated, an update of
      * a row waiting to be deleted) or the change set is closed.
      *
-     * @param mapKey the row's map key within {@code group} as its entity has it now; null for an ungrouped type
+     * @param slot the row's map key or its typed components, null for deletes and ungrouped rows
      * @param entity the entity to write; null only for a delete of a row not in memory
      */
-    public void add(DataOperation operation, Object id, GroupKeys group, Object mapKey, Object entity) {
+    public void add(DataOperation operation, Object id, GroupKeys group, Object slot, Object entity) {
         Segment segment = segmentOf(grouped ? group : id);
         synchronized (segment) {
-            if (closed) throw new IllegalStateException("GameData is closed");
-            HashMap<Object, PendingChange> changes = grouped ? segment.byGroup.computeIfAbsent(group, key -> new HashMap<>()) : segment.byId;
+            checkOpen();
+            checkConflict(id);
+            HashMap<Object, PendingChange> changes = grouped ? segment.byGroup.computeIfAbsent(group, key -> new HashMap<>(4)) : segment.byId;
             if (grouped && operation != UPDATE && segment.capturedRound != groupRound) {
                 // Preserve the boundary for this group only. The writer takes the rest of the segment.
                 if (segment.captured == null) segment.captured = new HashMap<>();
                 if (!segment.captured.containsKey(group)) {
                     List<PendingChange> rows = new ArrayList<>(changes.size());
-                    take(changes, rows);
+                    take(changes, rows::add);
                     segment.captured.put(group, rows);
                 }
             }
             PendingChange waiting = changes.get(id);
             if (waiting == null) {
-                changes.put(id, new PendingChange(operation, id, mapKey, entity));
+                changes.put(id, new PendingChange(operation, id, group, slot, entity));
                 segment.size++;
                 return;
             }
@@ -141,7 +166,7 @@ public final class ChangeSet {
                 boolean inserting = waiting.operation == INSERT || waiting.operation == DELETE_INSERT;
                 DataOperation next = merge(inserting ? UPDATE : waiting.operation, operation);
                 if (next == DELETE && waiting.operation == DELETE) return;
-                PendingChange successor = new PendingChange(next, id, mapKey, entity != null ? entity : waiting.entity);
+                PendingChange successor = new PendingChange(next, id, group, slot, entity != null ? entity : waiting.entity);
                 if (inserting) successor.priorInsert = waiting;
                 changes.put(id, successor);
                 return;
@@ -154,29 +179,34 @@ public final class ChangeSet {
                 return;
             }
             waiting.operation = next;
-            waiting.mapKey = mapKey;
+            waiting.slot = slot;
             if (entity != null) waiting.entity = entity;
         }
     }
 
-    /** A copy of the change of an ungrouped row, waiting or being written, or null when it has none. */
-    public PendingChange find(Object id) {
+    /** The unwritten entity, the repository's marker for a deletion, or null when the id has no change. */
+    public Object find(Object id, Object deleted) {
         Segment segment = segmentOf(id);
         synchronized (segment) {
             PendingChange change = segment.byId.get(id);
-            return change == null ? null : change.copy();
+            if (change == null) return null;
+            return change.operation == DELETE ? deleted : change.entity;
         }
     }
 
-    /** Copies of the changes of a group's rows, waiting or being written, by id; empty when it has none. */
-    public Map<Object, PendingChange> findGroup(GroupKeys group) {
+    /** A group reload only needs the recorded slot and the live entity. */
+    public record GroupRow(Object slot, Object entity) {}
+
+    /** Unwritten rows by id, with null for a deletion so the database row is skipped. */
+    public Map<Object, GroupRow> findGroup(GroupKeys group) {
         Segment segment = segmentOf(group);
         synchronized (segment) {
             HashMap<Object, PendingChange> changes = segment.byGroup.get(group);
             if (changes == null) return Map.of();
-            Map<Object, PendingChange> copies = new HashMap<>();
-            for (PendingChange change : changes.values()) copies.put(change.id, change.copy());
-            return copies;
+            Map<Object, GroupRow> rows = HashMap.newHashMap(changes.size());
+            for (PendingChange change : changes.values())
+                rows.put(change.id, change.operation == DELETE ? null : new GroupRow(change.slot, change.entity));
+            return rows;
         }
     }
 
@@ -189,14 +219,15 @@ public final class ChangeSet {
      * Starts a round: every change waiting, which stays here while it is written. The caller sets
      * {@link PendingChange#finished} on those it wrote or gave up, then calls {@link #endRound} before taking again.
      */
-    List<PendingChange> takeAll() {
-        List<PendingChange> taken = new ArrayList<>();
+    Map<DataOperation, List<PendingChange>> takeAll() {
+        var taken = new EnumMap<DataOperation, List<PendingChange>>(DataOperation.class);
+        Consumer<PendingChange> takeRow = row -> taken.computeIfAbsent(row.operation, key -> new ArrayList<>()).add(row);
         long round = grouped ? ++groupRound : 0;
         for (Segment segment : segments) {
             synchronized (segment) {
                 if (!grouped) {
-                    if (segment.size > 0) take(segment.byId, taken);
-                } else segment.takeGroups(round, taken);
+                    if (segment.size > 0) take(segment.byId, takeRow);
+                } else segment.takeGroups(round, takeRow);
             }
         }
         return taken;
@@ -256,10 +287,10 @@ public final class ChangeSet {
         return new IllegalStateException("cannot " + next + " a row waiting to " + waiting);
     }
 
-    private static void take(HashMap<Object, PendingChange> changes, List<PendingChange> taken) {
+    private static void take(HashMap<Object, PendingChange> changes, Consumer<PendingChange> takeRow) {
         for (PendingChange change : changes.values()) {
             change.writing = true;
-            taken.add(change);
+            takeRow.accept(change);
         }
     }
 

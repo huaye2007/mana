@@ -12,10 +12,10 @@ import cn.managame.data.DataErrorHandler;
 import cn.managame.data.DataFailure;
 import cn.managame.data.DataOperation;
 import cn.managame.data.spi.EntityMapper;
+import cn.managame.data.spi.InsertFailureException;
 import cn.managame.data.spi.LogWriter;
 import cn.managame.data.spi.UnknownWriteResultException;
 import java.util.ArrayList;
-import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
@@ -85,7 +85,10 @@ public final class ChangeWriter {
                 try {
                     Throwable unknown = WriteFailures.find(cause, ignored -> false);
                     if (unknown != null) return new Failure(unknown, false);
-                    if (!retryable.test(cause)) return new Failure(cause, true);
+                    if (cause instanceof InsertFailureException insert) {
+                        if (insert.inserted() > 0 || !retryable.test(insert.getCause())) return new Failure(insert, true);
+                        write = insert::retry;
+                    } else if (!retryable.test(cause)) return new Failure(cause, true);
                 } catch (Throwable e) {
                     LOG.log(System.Logger.Level.ERROR, "Cannot classify write failure", e);
                     return new Failure(cause, false);
@@ -129,11 +132,12 @@ public final class ChangeWriter {
     public void dropAll(Throwable cause) {
         synchronized (roundLock) {
             for (ChangeSet changes : changeSets) {
-                List<PendingChange> waiting = changes.takeAll();
-                changes.dropped.addAndGet(waiting.size());
-                for (PendingChange change : waiting) {
-                    change.finished = true;
-                    reportFailure(null, DATA_SAVE_FAILED, changes.type().entityClass(), change.operation, change.entityOrId(), cause);
+                for (var rows : changes.takeAll().values()) {
+                    changes.dropped.addAndGet(rows.size());
+                    for (PendingChange change : rows) {
+                        change.finished = true;
+                        reportFailure(null, DATA_SAVE_FAILED, changes.type().entityClass(), change.operation, change.entityOrId(changes.keys), cause);
+                    }
                 }
                 changes.endRound();
             }
@@ -230,16 +234,15 @@ public final class ChangeWriter {
     }
 
     private void writeChanges(ChangeSet changes, Round round) {
-        List<PendingChange> taken = changes.takeAll();
+        Map<DataOperation, List<PendingChange>> byOperation = changes.takeAll();
         try {
-            if (taken.isEmpty()) return;
-            Map<DataOperation, List<PendingChange>> byOperation = byOperation(taken);
             for (DataOperation operation : WRITE_ORDER) {
                 List<PendingChange> rows = byOperation.getOrDefault(operation, List.of());
                 for (int from = 0, to; from < rows.size(); from = to) {
                     if (expired()) return;
                     to = from + Math.min(batchSize, rows.size() - from);
-                    writeEntities(round, changes, operation, rows.subList(from, to));
+                    var batch = rows.subList(from, to);
+                    writeEntities(round, changes, operation, batch, () -> changes.mapper.write(changes.type(), operation, batch));
                 }
             }
         } finally {
@@ -247,44 +250,49 @@ public final class ChangeWriter {
         }
     }
 
-    private void writeEntities(Round round, ChangeSet changes, DataOperation operation, List<PendingChange> batch) {
-        Failure failure = attempt(changes.failures, changes.mapper::isRetryable, () -> {
-            if (operation != DataOperation.DELETE) {
-                for (PendingChange row : batch)
-                    if (!changes.keys.hasId(row.entity, row.id))
-                        throw new IllegalArgumentException(changes.type() + " changed @Id after recording " + row.id);
-            }
-            changes.mapper.write(changes.type(), operation, batch);
-        });
+    private void writeEntities(Round round, ChangeSet changes, DataOperation operation, List<PendingChange> batch, Write write) {
+        Failure failure = attempt(changes.failures, changes.mapper::isRetryable, write);
         if (failure == null) {
-            changes.written.addAndGet(batch.size());
-            round.written.addAndGet(batch.size());
-            for (PendingChange row : batch) row.finished = true;
-        } else if (failure.split && batch.size() > 1) {
-            for (PendingChange row : batch) {
+            written(round, changes, batch);
+            return;
+        }
+        var insert = operation == INSERT && failure.cause instanceof InsertFailureException e ? e : null;
+        Throwable cause = insert == null ? failure.cause : insert.getCause();
+        if (failure.split && batch.size() > 1) {
+            int start = insert == null ? 0 : insert.inserted();
+            if (start > 0) written(round, changes, batch.subList(0, start));
+            for (int i = start; i < batch.size(); i++) {
                 if (expired()) return;
-                writeEntities(round, changes, operation, List.of(row));
+                int index = i;
+                var single = List.of(batch.get(i));
+                writeEntities(round, changes, operation, single, insert == null
+                        ? () -> changes.mapper.write(changes.type(), operation, single) : () -> insert.retryOne(index));
             }
         } else {
             changes.dropped.addAndGet(batch.size());
             for (PendingChange row : batch) {
                 row.finished = true;
-                row.rejected = !(failure.cause instanceof UnknownWriteResultException);
-                reportFailure(round, DATA_SAVE_FAILED, changes.type().entityClass(), operation, row.entityOrId(), failure.cause);
+                row.rejected = !(cause instanceof UnknownWriteResultException);
+                if (operation == INSERT && failure.split) checkRejectedInsert(changes, row.id, cause);
+                reportFailure(round, DATA_SAVE_FAILED, changes.type().entityClass(), operation, row.entityOrId(changes.keys), cause);
             }
         }
     }
 
-    /** A round of updates alone already has the list it needs, even for a long backlog. */
-    private static Map<DataOperation, List<PendingChange>> byOperation(List<PendingChange> taken) {
-        DataOperation first = taken.getFirst().operation;
-        for (PendingChange change : taken) {
-            if (change.operation == first) continue;
-            Map<DataOperation, List<PendingChange>> groups = new EnumMap<>(DataOperation.class);
-            for (PendingChange row : taken) groups.computeIfAbsent(row.operation, key -> new ArrayList<>()).add(row);
-            return groups;
+    private static void written(Round round, ChangeSet changes, List<PendingChange> batch) {
+        changes.written.addAndGet(batch.size());
+        round.written.addAndGet(batch.size());
+        for (PendingChange row : batch) row.finished = true;
+    }
+
+    /** Only a rejected individual insert needs a lookup. Never let a later change overwrite an unverified row. */
+    private static void checkRejectedInsert(ChangeSet changes, Object id, Throwable failure) {
+        try {
+            if (changes.mapper.load(changes.type(), id) == null) return;
+        } catch (Exception unreadable) {
+            if (failure != unreadable) failure.addSuppressed(unreadable);
         }
-        return Map.of(first, taken);
+        changes.blockWrites(id);
     }
 
     /** Hold the queue capacity until each batch, including any retry, is finished. */

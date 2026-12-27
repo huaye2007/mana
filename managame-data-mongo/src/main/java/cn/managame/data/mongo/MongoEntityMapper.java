@@ -12,8 +12,9 @@ import cn.managame.data.spi.Change;
 import cn.managame.data.spi.EntityField;
 import cn.managame.data.spi.EntityMapper;
 import cn.managame.data.spi.EntityType;
+import cn.managame.data.spi.InsertFailureException;
 import cn.managame.data.spi.RetryableFailures;
-import cn.managame.data.spi.UnknownWriteResultException;
+import com.mongodb.ErrorCategory;
 import com.mongodb.MongoBulkWriteException;
 import com.mongodb.MongoConnectionPoolClearedException;
 import com.mongodb.MongoException;
@@ -25,8 +26,6 @@ import com.mongodb.MongoSocketException;
 import com.mongodb.MongoTimeoutException;
 import com.mongodb.MongoWriteConcernException;
 import com.mongodb.bulk.BulkWriteResult;
-import com.mongodb.client.ClientSession;
-import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.IndexOptions;
@@ -54,17 +53,14 @@ import org.bson.codecs.configuration.CodecRegistry;
  * as arrays and documents; other classes through the database's codec registry, where the application registers its
  * own. A missing ordinary field keeps its constructor value. Each id, group key and map key must be present and non-null.
  *
- * <p>Every write is idempotent, so a batch that failed part way is simply written again: an insert, and a delete
- * followed by an insert, replace the document with its {@code _id} or create it, so an insert also replaces a document
- * another writer stored with that {@code _id}; an update replaces the document and fails when it is missing; a delete
- * removes the documents.
+ * <p>Inserts never overwrite a different document. A replay of an identical insert succeeds. An explicit delete
+ * followed by an insert replaces the document or creates it. An update fails when its document is missing.
  */
 public final class MongoEntityMapper implements EntityMapper {
     private static final Pattern NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
     private static final ReplaceOptions REPLACE_EXISTING = new ReplaceOptions(), REPLACE_OR_CREATE = new ReplaceOptions().upsert(true);
     private static final System.Logger LOG = System.getLogger("cn.managame.data.mongo");
     private final MongoDatabase database;
-    private final MongoClient transactions;
     private final CodecRegistry codecRegistry;
     private final boolean createMissing;
     private final ConcurrentHashMap<EntityType, CollectionMapping> collections = new ConcurrentHashMap<>();
@@ -75,11 +71,10 @@ public final class MongoEntityMapper implements EntityMapper {
     }
 
     /** {@code database} may be null for a mapper that only encodes and decodes. */
-    MongoEntityMapper(MongoDatabase database, CodecRegistry codecRegistry) { this(database, codecRegistry, true, null); }
+    MongoEntityMapper(MongoDatabase database, CodecRegistry codecRegistry) { this(database, codecRegistry, true); }
 
-    private MongoEntityMapper(MongoDatabase database, CodecRegistry codecRegistry, boolean createMissing, MongoClient transactions) {
+    private MongoEntityMapper(MongoDatabase database, CodecRegistry codecRegistry, boolean createMissing) {
         this.database = database;
-        this.transactions = transactions;
         this.codecRegistry = codecRegistry;
         this.createMissing = createMissing;
     }
@@ -90,7 +85,6 @@ public final class MongoEntityMapper implements EntityMapper {
     public static final class Builder {
         private final MongoDatabase database;
         private boolean createMissing = true;
-        private MongoClient transactions;
 
         private Builder(MongoDatabase database) { this.database = database; }
 
@@ -104,17 +98,7 @@ public final class MongoEntityMapper implements EntityMapper {
             return this;
         }
 
-        /**
-         * Uses one transaction per batch replacing multiple rows in the same group. A transaction never spans
-         * batches or single-row retries. Pass the client that owns this database and keep it open until GameData
-         * closes. Requires a replica set or sharded cluster. The default group index permits swaps without transactions.
-         */
-        public Builder transactions(MongoClient client) {
-            transactions = Objects.requireNonNull(client, "client");
-            return this;
-        }
-
-        public MongoEntityMapper build() { return new MongoEntityMapper(database, database.getCodecRegistry(), createMissing, transactions); }
+        public MongoEntityMapper build() { return new MongoEntityMapper(database, database.getCodecRegistry(), createMissing); }
     }
 
     /**
@@ -187,11 +171,8 @@ public final class MongoEntityMapper implements EntityMapper {
     @Override public void write(EntityType type, DataOperation operation, List<? extends Change> batch) {
         CollectionMapping mapping = mappingOf(type);
         switch (operation) {
-            case INSERT, DELETE_INSERT -> {
-                if (operation == DataOperation.DELETE_INSERT && transactions != null && mapping.replacesOneGroupTwice(batch))
-                    mapping.replaceTogether(batch);
-                else mapping.collection.bulkWrite(mapping.replaces(batch, REPLACE_OR_CREATE));
-            }
+            case INSERT -> mapping.insert(batch);
+            case DELETE_INSERT -> mapping.collection.bulkWrite(mapping.replaces(batch, REPLACE_OR_CREATE));
             case UPDATE -> {
                 BulkWriteResult result = mapping.collection.bulkWrite(mapping.replaces(batch, REPLACE_EXISTING));
                 if (result.getMatchedCount() != batch.size())
@@ -215,25 +196,13 @@ public final class MongoEntityMapper implements EntityMapper {
                 || cause instanceof MongoConnectionPoolClearedException || cause instanceof MongoServerUnavailableException
                 || cause instanceof MongoWriteConcernException
                 || cause instanceof MongoBulkWriteException bulk && bulk.getWriteConcernError() != null
-                || cause instanceof MongoException mongo && (mongo.hasErrorLabel("RetryableWriteError")
-                || mongo.hasErrorLabel(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)));
+                || cause instanceof MongoException mongo && mongo.hasErrorLabel("RetryableWriteError"));
     }
 
-    /** Retry an uncertain commit on its original transaction, without replaying its deletes and inserts. */
-    static void commit(ClientSession session) {
-        try {
-            session.commitTransaction();
-        } catch (MongoException e) {
-            if (!e.hasErrorLabel(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL)) throw e;
-            try {
-                session.commitTransaction();
-            } catch (RuntimeException failed) {
-                throw new UnknownWriteResultException(failed);
-            }
-        }
+    BsonDocument encode(EntityType type, Object entity) {
+        record Row(Object id, Object entity) implements Change {}
+        return mappingOf(type).encode(new Row(type.id().get(entity), entity));
     }
-
-    BsonDocument encode(EntityType type, Object entity) { return mappingOf(type).encode(entity, type.id().get(entity)); }
 
     Object decode(EntityType type, BsonDocument document) { return mappingOf(type).decode(document); }
 
@@ -280,14 +249,14 @@ public final class MongoEntityMapper implements EntityMapper {
             groupFields = type.groupKeys().stream().map(this::fieldOf).toList();
         }
 
-        BsonDocument encode(Object entity, Object id) {
+        BsonDocument encode(Change change) {
             BsonDocument document = new BsonDocument();
             for (MongoField field : fields) {
                 try {
-                    Object value = field.field.get(entity);
+                    Object value = field.key ? change.value(type, field.field) : field.field.get(change.entity());
                     if (field.key && value == null) throw new IllegalArgumentException("null BSON key " + field.name);
-                    if (field == idField && !EntityKeys.requireId(type.id(), value).equals(id))
-                        throw new IllegalArgumentException(type + " document does not match @Id " + id);
+                    if (field == idField && !EntityKeys.requireId(type.id(), value).equals(change.id()))
+                        throw new IllegalArgumentException(type + " document does not match @Id " + change.id());
                     document.append(field.name, field.codec.encode(value));
                 } catch (RuntimeException e) {
                     throw new IllegalArgumentException("cannot encode " + field.field.field() + " as BSON", e);
@@ -318,44 +287,42 @@ public final class MongoEntityMapper implements EntityMapper {
             return entity;
         }
 
-        /** A transaction is only needed for replacements within the same group when the application opts in. */
-        boolean replacesOneGroupTwice(List<? extends Change> batch) {
-            if (groupFields.isEmpty() || batch.size() < 2) return false;
-            Set<Object> groups = new HashSet<>();
-            for (Change change : batch) {
-                Object entity = change.entity();
-                if (groupFields.size() == 1) {
-                    if (!groups.add(groupFields.getFirst().field.get(entity))) return true;
-                } else {
-                    Object[] values = new Object[groupFields.size()];
-                    for (int i = 0; i < values.length; i++) values[i] = groupFields.get(i).field.get(entity);
-                    if (!groups.add(GroupKeys.of(values))) return true;
-                }
-            }
-            return false;
+        void insert(List<? extends Change> batch) {
+            var documents = new ArrayList<BsonDocument>(batch.size());
+            for (Change change : batch) documents.add(encode(change));
+            insertDocuments(documents);
         }
 
-        /** Encode first, then free every old unique key before inserting any of the new documents. */
-        void replaceTogether(List<? extends Change> batch) {
-            List<BsonDocument> documents = new ArrayList<>(batch.size());
-            BsonArray ids = new BsonArray();
-            for (Change change : batch) {
-                BsonDocument document = encode(change.entity(), change.id());
-                documents.add(document);
-                ids.add(document.get("_id"));
-            }
-            try (ClientSession session = transactions.startSession()) {
-                session.startTransaction();
-                collection.deleteMany(session, new BsonDocument("_id", new BsonDocument("$in", ids)));
-                collection.insertMany(session, documents);
-                commit(session);
+        /** Keep the encoded documents for retries. Business threads may have changed the entities meanwhile. */
+        private void insertDocuments(List<BsonDocument> documents) {
+            try {
+                collection.insertMany(documents);
+            } catch (MongoException failure) {
+                int inserted = 0;
+                if (failure instanceof MongoBulkWriteException bulk && bulk.getWriteConcernError() == null
+                        && bulk.getWriteErrors().size() == 1) {
+                    var error = bulk.getWriteErrors().getFirst();
+                    // Ordered insertMany stops at the first error. Only trust an acknowledged, contiguous prefix.
+                    if (bulk.getWriteResult().wasAcknowledged() && error.getIndex() < documents.size()
+                            && error.getIndex() == bulk.getWriteResult().getInsertedCount()) inserted = error.getIndex();
+                    if (documents.size() == 1 && error.getCategory() == ErrorCategory.DUPLICATE_KEY) {
+                        var document = documents.getFirst();
+                        try {
+                            if (document.equals(collection.find(new BsonDocument("_id", document.get("_id"))).first())) return;
+                        } catch (MongoException unreadable) {
+                            failure = unreadable;
+                        }
+                    }
+                }
+                throw new InsertFailureException(failure, inserted, () -> insertDocuments(documents),
+                        i -> insertDocuments(List.of(documents.get(i))));
             }
         }
 
         List<WriteModel<BsonDocument>> replaces(List<? extends Change> batch, ReplaceOptions options) {
             List<WriteModel<BsonDocument>> models = new ArrayList<>(batch.size());
             for (Change change : batch) {
-                BsonDocument document = encode(change.entity(), change.id());
+                BsonDocument document = encode(change);
                 models.add(new ReplaceOneModel<>(new BsonDocument("_id", document.get("_id")), document, options));
             }
             return models;

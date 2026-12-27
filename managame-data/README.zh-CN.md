@@ -24,7 +24,7 @@
 | --- | --- |
 | `cn.managame.data` | 业务代码使用的：`GameData`、各 Repository、`GroupKeys`、`MapKeys`、`DataException`、`DataFailure`、`DataErrorHandler`、`DataOperation` |
 | `cn.managame.data.annotation` | `@Id`、`@GroupKey`、`@MapKey` |
-| `cn.managame.data.spi` | 数据库或日志去处要实现的：`EntityMapper`、`LogWriter`，以及它们读取的 `EntityType`、`EntityField`、`Change`，还有 `RetryableFailures`、`UnknownWriteResultException` 和用来包住另一个 Mapper 的 `DelegatingEntityMapper` |
+| `cn.managame.data.spi` | 数据库或日志去处要实现的：`EntityMapper`、`LogWriter`，以及它们读取的 `EntityType`、`EntityField`、`Change`，还有 `RetryableFailures`、`InsertFailureException`、`UnknownWriteResultException` 和用来包住另一个 Mapper 的 `DelegatingEntityMapper` |
 | `cn.managame.data.internal` | 内部实现；只是为了让其他包能调用才是 public，不是 API，任何版本都可能变 |
 
 ## 快速上手
@@ -39,6 +39,8 @@ public class Player {                // 存 MySQL 时加 @Table(name = "player")
     private Map<Integer, Long> items = new ConcurrentHashMap<>();
     private transient long lastSeen;                                // 不保存
     Player() {}
+    Player(long id) { this.id = id; }
+    public void levelUp() { level++; }
 }
 
 public class Item {
@@ -47,6 +49,7 @@ public class Item {
     @MapKey private int slot;        // 组内查找用的内存 Map 键
     private int configId, count;
     Item() {}
+    public void addOne() { count++; }
 }
 
 public record ItemLog(long playerId, int configId, int delta) {}    // 日志可以是任意类
@@ -74,7 +77,10 @@ Players players = data.repository(Players.class);
 
 Player player = players.getOrCreate(id, Player::new);    // 数据库里没有时创建并插入
 players.update(id, p -> p.levelUp());                    // 修改和登记一步完成
-Map<Integer, Item> bag = data.repository(Items.class).getGroup(GroupKeys.of(id));
+Items items = data.repository(Items.class);
+GroupKeys owner = GroupKeys.of(id);
+Map<Integer, Item> bag = items.getGroup(owner);
+items.update(owner, 0, Item::addOne);            // 复用已有的组键，空槽位返回 false
 data.repository(ItemLogs.class).insert(new ItemLog(id, 5001, -1));
 ...
 data.close();                                            // 写完剩下的修改
@@ -92,12 +98,17 @@ data.close();                                            // 写完剩下的修�
   也可以用 `ConcurrentHashMap.newKeySet()`。普通的 `map.keySet()` 无法在加载时添加元素，启动检查会拒绝它。
   未初始化、普通集合、只读集合都会让构建失败，抛出的 `IllegalArgumentException` 会指出字段和建议类型。
   `Collections.synchronized*` 包装类在遍历时仍需外部加锁，也无法通过检查。
-  排序集合解码时先保留列表中的所有元素，由实体构造器指定的比较器决定哪些元素重复。
+  排序 Set 和 `newKeySet()` 先按列表解码，回填时由目标集合去重。排序 Map 通过并发哈希表中转，
+  再按构造器指定的比较器排序。不同的键必须能用 `equals` 区分。比较器若把解码后的两个键合并，加载会报错。
+  每层集合都要明确元素类型。默认映射会在准备阶段拒绝缺少泛型参数的集合和 `Map<String, Object>` 等
+  元素类型为 `Object` 的字段。需要动态结构时，使用能恢复嵌套并发集合的字段级编解码器。
 - **Key。** `@Id`、`@GroupKey`、`@MapKey` 字段是整数类型或 String，由应用分配（没有自增 id，因为插入是之后才写的），且永不
   修改。多个 GroupKey 或 MapKey 字段各需一个不同的 `order`：组 key 按这个顺序写成 `GroupKeys.of(a, b)`，map key 写成
   `MapKeys.of(a, b)`，即各值用 `':'` 连接。空字符串也保留位置，例如 `MapKeys.of("", "axe")` 返回 `":axe"`。
   多个 `@MapKey` 字段组成联合键时，`MK` 使用 `String`。
   建议在构造时指定键值，不公开键的 setter。更新回调改键会被拒绝，即使回调抛异常也会恢复原键，其他字段不回滚。
+  内置 Mapper 写入登记时已校验的主键、分组键和槽位。回调临时改键不会改变之前插入的目标，也不会取消插入。
+  普通字段仍在写入时读取。
   `@Id` 必须是非零整数或非空白字符串。传入 null、数值 0、空串或纯空白字符串会被拒绝。
   按需加载和预加载读到无效主键都会失败。分组键和 Map 键可以为 0。
   直接调用 Mapper 时，主键、各分组键的类型必须与字段装箱后的类型一致。
@@ -211,17 +222,20 @@ GameData data = GameData.builder()
   即使它被其他异常包装，或出现在 suppressed 异常、JDBC 异常链中，也优先于临时故障处理。
   整批逐条上报，跳过重试和拆批。应用补写前应先核对数据库。
 - **最终失败的记录**每条上报一次并移出待写队列。整批都失败或重试判断本身抛异常时也这样处理。
-  数据库长时间不可用可能丢数据。缓存保持原样，此后业务主动发起的更新或删除会作为该 id 的新操作执行。
+  数据库长时间不可用可能丢数据。缓存保持原样。单行插入被明确拒绝后，写线程通过 `EntityMapper.load` 核对该主键。
+  如果原行已存在或核对失败，当前 GameData 拒绝对该 id 的后续写入并抛出 `IllegalStateException`。
+  应用核对冲突后重新构建 GameData 即可恢复。正常插入没有额外查询。可能已存在的单实体可以用 `getOrCreate`。
 - **`flush()`** 立即写入待保存的实体修改，等待本轮结束。本轮有记录被放弃时抛
   `DataException`（`DATA_SAVE_FAILED`）。日志单独处理。
 - **`close()`** 拒绝新修改，按相同策略保存待写数据。`shutdownTimeout`（默认 30 秒）到期后，正在执行的轮次和关闭轮次都停止发起新批次和重试，
   等待已发出的调用结束，将尚未尝试的记录逐条交给 `DataErrorHandler`。关闭期间有记录被放弃时抛出
   `DATA_SAVE_FAILED`，包括关闭前已经开始、在关闭期间才放弃的写入。之前已上报的失败不会重复计算。
-  关闭前先停业务线程，关闭过程中插入的日志可能无法写入。
+  关闭前先停业务线程，关闭过程中插入的日志可能无法写入。关闭后仍可读取，纯写操作在查库前被拒绝。
+  `getOrCreate` 仍可返回已有实体，缺失时会在调用工厂前拒绝创建。
 - **崩溃**会丢失尚在内存中等待写入的修改。数据库变慢或发生故障时，积压可能超过一个 flush 间隔。
 
 `DataErrorHandler` 收到一个 `DataFailure`：错误码（`DATA_SAVE_FAILED`，日志是 `DATA_LOG_SAVE_FAILED`）、实体类型、操作、
-实体（删除一个从未进过内存的实体时是它的 id）或日志，以及原因。它一次只处理一个失败。它是必填的，没有设置时 `build` 抛
+实体或日志，以及原因。实体不在内存或主键与登记值不一致时，传入登记时的主键。它一次只处理一个失败。它是必填的，没有设置时 `build` 抛
 `IllegalStateException`：只记日志等于丢掉数据，所以要存到之后还能重写的地方，例如本地文件。
 
 ## 日志
@@ -308,19 +322,22 @@ for (EntityStats stats : data.stats().entities())
 
 一个 `EntityMapper`（在 `cn.managame.data.spi` 包里）服务注册给它的所有实体类型：build 时每种类型调用一次
 `prepare(EntityType)`，整表常驻的 Repository 还会调用 `loadTable`（默认抛异常，让 build 失败）。按需读取用 `load` 或
-`loadGroup`。写入用 `write(type, operation, batch)`，批里的每个 `Change` 给出实体的 id 和
-要读取的实体。`EntityType` 列出要保存的字段和键，并能创建新实例。`EntityField` 提供 Java 字段、读写方法和解码类型 `valueType()`。
+`loadGroup`。写入用 `write(type, operation, batch)`。删除时使用 `change.id()`。编码字段用 `change.value(type, field)`，
+仓库登记的变更会返回登记时的主键、分组键和 Map 键，普通字段仍从当前实体读取。
+`EntityType` 列出要保存的字段和键，并能创建新实例。`EntityField` 提供 Java 字段、读写方法和解码类型 `valueType()`。
 准备映射时，`initialClass()` 返回字段初始值的实际类，未初始化的引用返回 null。`primitiveDefault()` 返回基本类型的装箱默认值，
 引用类型返回 null。这些信息都来自同一个样本实例。
 构建时先检查全部实体和仓库，再依次准备日志 Writer、实体 Mapper，最后预加载。
-单实体仓库预加载遇到重复主键会报 `DATA_LOAD_FAILED`。后续 Mapper 准备失败时，之前已执行的建表操作仍可能保留。
+按需加载同一组时发现重复主键会报 `DATA_LOAD_FAILED`，整表预加载还会检查跨组重复。后续 Mapper 准备失败时，之前已执行的建表操作仍可能保留。
 `valueType()` 在构建时解析集合继承链的泛型参数。自定义子类会按并发集合基类解码，
 再通过 `EntityField.set` 把内容填入构造器初始化的子类实例。
 嵌套的 `Map`、`List`、`Set` 接口分别按 `ConcurrentHashMap`、
 `CopyOnWriteArrayList`、`CopyOnWriteArraySet` 解码。例如 `Map<String, List<Long>>` 中的值会解码为 `CopyOnWriteArrayList<Long>`。
 
-一批在一个事务里写，或者每个实体都幂等地写，确保失败后可以安全重试。更新一个数据库里已没有的
-实体时，可以把这一行重新写入（MySQL 的 Mapper 是这样），也可以失败（MongoDB 的是这样）。`isRetryable` 的默认规则是
+一批在一个事务里写，或者每个实体都幂等地写，确保失败后可以安全重试。两个内置 Mapper 在 UPDATE 缺行时都会报错。
+新增请使用 `insert`，由应用分配唯一 id。有序 INSERT 可以通过 `InsertFailureException` 告知写线程开头已确认成功的行数，
+并提供原始编码用于重试。明确拒绝时只对未确认的行逐条写入，期间登记的新修改留到下一轮。
+`isRetryable` 的默认规则是
 `RetryableFailures.isRetryable`，检查通用 JDBC 异常、网络异常与超时，包括异常链和被抑制的异常。
 各数据库适配器补充自己的错误码和驱动异常。以前依赖默认规则识别 MySQL 错误码或 MongoDB 异常类名的自定义 Mapper，
 现在需要自行判断，或把判断交给相应的数据库 Mapper。可通过 `RetryableFailures.isRetryable(failure, predicate)` 在同一次遍历中应用自己的规则。

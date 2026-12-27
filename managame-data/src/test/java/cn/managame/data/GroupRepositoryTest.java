@@ -64,6 +64,34 @@ class GroupRepositoryTest {
     }
 
     @Test
+    void clearingAnOnDemandGroupDoesNotCountAsAnotherLoad() {
+        var group = GroupKeys.of(1L);
+        for (int i = 0; i < 3; i++) {
+            items.insert(new Item(7, 1, 2, 1, 1));
+            data.flush();
+            items.deleteGroup(group);
+            assertTrue(items.getGroup(group).isEmpty());
+        }
+        assertEquals(1, items.stats().cache().loadSuccessCount());
+    }
+
+    @Test
+    void closeRefusesTheCallbackBeforeItChangesTheCachedRow() {
+        var group = GroupKeys.of(1L);
+        items.insert(new Item(7, 1, 2, 1, 1));
+        data.close();
+        assertThrows(IllegalStateException.class, () -> items.update(group, 2, row -> row.amount++));
+        assertEquals(1, items.get(group, 2).amount);
+        int loads = database.loads.get();
+        var cold = GroupKeys.of(2L);
+        assertThrows(IllegalStateException.class, () -> items.update(cold, 1, row -> row.amount++));
+        assertThrows(IllegalStateException.class, () -> items.insert(new Item(8, 2, 1, 1, 1)));
+        assertThrows(IllegalStateException.class, () -> items.delete(new Item(8, 2, 1, 1, 1)));
+        assertThrows(IllegalStateException.class, () -> items.deleteGroup(cold));
+        assertEquals(loads, database.loads.get());
+    }
+
+    @Test
     void changingKeysInACallbackRestoresTheOriginalSlotEvenIfTheCallbackThrows() {
         var group = GroupKeys.of(1L);
         var item = new Item(7, 1, 2, 1, 1);
@@ -99,6 +127,38 @@ class GroupRepositoryTest {
         data.flush();
         assertThrows(IllegalArgumentException.class, () -> items.update(GroupKeys.of(0L), 0, row -> row.uid = 0));
         assertEquals(7, items.get(GroupKeys.of(0L), 0).uid);
+    }
+
+    @Test
+    void aGroupLoadCannotPutTheSameIdInTwoSlots() {
+        var duplicate = new MemoryMapper() {
+            @Override public List<Object> loadGroup(EntityType type, GroupKeys key) {
+                return List.of(new Item(7, 1, 10, 1, 1), new Item(7, 1, 11, 1, 2));
+            }
+        };
+        try (var game = GameData.builder().repositories(duplicate, List.of(Items.class)).errorHandler(new ReportedFailures()).build()) {
+            var bag = game.repository(Items.class);
+            var failure = assertThrows(DataException.class, () -> bag.getGroup(GroupKeys.of(1L)));
+            assertTrue(failure.getMessage().contains("@Id 7"));
+            assertEquals(0, bag.stats().waiting());
+        }
+    }
+
+    @Test
+    void aRejectedInsertInAnotherGroupCannotDeleteTheOriginalRow() {
+        database.put(Item.class, new Item(7, 1, 1, 1, 1));
+        var duplicate = new Item(7, 2, 2, 1, 1);
+        items.insert(duplicate);
+        items.insert(new Item(8, 2, 1, 1, 1));
+        assertThrows(DataException.class, data::flush);
+        assertThrows(IllegalStateException.class, () -> items.update(GroupKeys.of(2L), 2, row -> row.amount++));
+        assertThrows(IllegalStateException.class, () -> items.delete(duplicate));
+        assertThrows(IllegalStateException.class, () -> items.deleteGroup(GroupKeys.of(2L)));
+        assertEquals(0, items.stats().waiting());
+        assertEquals(1, duplicate.amount);
+        assertTrue(items.update(GroupKeys.of(2L), 1, row -> row.amount++));
+        data.flush();
+        assertEquals(2, database.rows(Item.class).size());
     }
 
     @Test
@@ -420,6 +480,23 @@ class GroupRepositoryTest {
         quests.insert(new Quest(4, 100, 1, 8, 1));
         assertEquals(3, group.size(), "the view is live");
         assertNull(quests.get(GroupKeys.of(100L, 2), MapKeys.of(7, 2)));
+    }
+
+    @Test
+    void aFlushDuringAnInvalidCallbackKeepsEveryRecordedKeyComponent() {
+        var quests = data.repository(Quests.class);
+        var group = GroupKeys.of(100L, 1);
+        quests.insert(new Quest(1, 100, 1, 7, 2));
+        assertThrows(IllegalArgumentException.class, () -> quests.update(group, MapKeys.of(7, 2), row -> {
+            row.playerId = 200;
+            row.kind = 3;
+            row.questId = 8;
+            row.step = 4;
+            row.progress = 10;
+            data.flush();
+        }));
+        assertEquals(List.of(Map.of("id", 1L, "playerId", 100L, "kind", 1, "questId", 7, "step", 2, "progress", 10)),
+                database.rows(Quest.class));
     }
 
     @Test

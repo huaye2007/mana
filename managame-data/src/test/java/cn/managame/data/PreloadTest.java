@@ -66,6 +66,20 @@ class PreloadTest {
     }
 
     @Test
+    void rejectsRepeatedIdsInDifferentSlotsOrGroupsDuringPreload() {
+        for (long owner : List.of(1L, 2L)) {
+            var repeated = new MemoryMapper() {
+                @Override public List<Object> loadTable(EntityType type) {
+                    return List.of(new Item(11, 1, 0, 1, 1), new Item(11, owner, 1, 1, 1));
+                }
+            };
+            var failure = assertThrows(DataException.class, () -> GameData.builder().errorHandler(new ReportedFailures())
+                    .preloadedRepositories(repeated, List.of(Items.class)).build().close());
+            assertEquals(DATA_LOAD_FAILED, failure.errorCode());
+        }
+    }
+
+    @Test
     void rejectsDuplicateMapKeysDuringDirectPreload() {
         MemoryMapper repeated = new MemoryMapper() {
             @Override public List<Object> loadTable(EntityType type) {

@@ -1,16 +1,20 @@
 package cn.managame.data.internal;
 
 import cn.managame.data.DataOperation;
+import cn.managame.data.GroupKeys;
 import cn.managame.data.spi.Change;
+import cn.managame.data.spi.EntityField;
+import cn.managame.data.spi.EntityType;
 
 /**
  * A row's change waiting in its {@link ChangeSet}, the only one of its row. Its operation, map key and entity change
  * only while it waits, under the change set's lock, never while a round writes it: a row changed meanwhile gets another
  * change in its place. Not API: it may change in any release.
  */
-public final class PendingChange implements Change {
+final class PendingChange implements Change {
     final Object id;
-    Object mapKey;
+    final GroupKeys group;
+    Object slot;
     DataOperation operation;
     Object entity;
     /** Whether the round in progress took it; set and cleared under the change set's lock. */
@@ -22,10 +26,11 @@ public final class PendingChange implements Change {
     /** An insert or replacement in progress when this change arrived. Cleared at the end of that round. */
     PendingChange priorInsert;
 
-    PendingChange(DataOperation operation, Object id, Object mapKey, Object entity) {
+    PendingChange(DataOperation operation, Object id, GroupKeys group, Object slot, Object entity) {
         this.operation = operation;
         this.id = id;
-        this.mapKey = mapKey;
+        this.group = group;
+        this.slot = slot;
         this.entity = entity;
     }
 
@@ -33,13 +38,17 @@ public final class PendingChange implements Change {
 
     @Override public Object entity() { return entity; }
 
-    public DataOperation operation() { return operation; }
+    @Override public Object value(EntityType type, EntityField field) {
+        if (field == type.id()) return id;
+        if (group != null) {
+            int index = type.groupKeys().indexOf(field);
+            if (index >= 0) return group.valueAt(index);
+            index = type.mapKeys().indexOf(field);
+            if (index >= 0) return slot instanceof Object[] parts ? parts[index] : slot;
+        }
+        return field.get(entity);
+    }
 
-    /** The row's map key within its group, as its entity has it now; null for an ungrouped type. */
-    public Object mapKey() { return mapKey; }
-
-    /** What a failure report names: the entity, or its id when there is none. */
-    Object entityOrId() { return entity != null ? entity : id; }
-
-    PendingChange copy() { return new PendingChange(operation, id, mapKey, entity); }
+    /** Never identify a failed write by a callback's temporarily changed id. */
+    Object entityOrId(EntityKeys keys) { return entity != null && keys.hasId(entity, id) ? entity : id; }
 }

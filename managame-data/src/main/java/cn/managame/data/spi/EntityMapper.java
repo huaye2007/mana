@@ -35,9 +35,11 @@ public interface EntityMapper {
     List<Object> loadGroup(EntityType type, GroupKeys key) throws Exception;
 
     /**
-     * Writes one batch of changes with the same operation. An UPDATE of a missing row may recreate it or fail.
+     * Writes one batch of changes with the same operation. An UPDATE of a missing row must fail.
+     * Read keys through {@link Change#value} so a concurrent callback cannot redirect a write.
      * Use a transaction or idempotent writes. Throw {@link UnknownWriteResultException} if an unconfirmed write
-     * cannot safely be replayed.
+     * cannot safely be replayed. An ordered INSERT can report a confirmed prefix and supply the encoded
+     * rows for replay with {@link InsertFailureException}.
      */
     void write(EntityType type, DataOperation operation, List<? extends Change> batch) throws Exception;
 

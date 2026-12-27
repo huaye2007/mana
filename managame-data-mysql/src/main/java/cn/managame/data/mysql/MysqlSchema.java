@@ -31,7 +31,8 @@ final class MysqlSchema {
 
     private MysqlSchema() {}
 
-    static UpdateMode prepare(DataSource source, String table, List<MysqlColumn> columns, MysqlColumn id,
+    /** Returns whether this table supports joined updates by id. */
+    static boolean prepare(DataSource source, String table, List<MysqlColumn> columns, MysqlColumn id,
                               List<MysqlColumn> groups, boolean create) {
         try (Connection connection = source.getConnection()) {
             Map<String, MysqlColumn> keys = keys(columns);
@@ -66,8 +67,7 @@ final class MysqlSchema {
             }
 
             if (!groups.isEmpty()) checkGroupIndex(connection, table, indexes, groups, create);
-            else if (indexes.stream().allMatch(index -> !index.unique || index.columns.contains(primary))) return UpdateMode.UPSERT;
-            return updateById(connection, id);
+            return canJoin(connection, id);
         } catch (SQLException e) {
             throw new DataException(DATA_LOAD_FAILED, "cannot prepare table " + table + ": " + e.getMessage(), e);
         }
@@ -103,40 +103,50 @@ final class MysqlSchema {
                 if (column == null) continue;
                 if (meta.isNullable(i) != ResultSetMetaData.columnNoNulls)
                     throw new DataException(DATA_LOAD_FAILED, "Key column " + table + "." + column.name + " must be NOT NULL", null);
-                if (!column.lookup) continue;
-                // Binding a number against a text column can match both "1" and "01".
-                boolean text = column.field.type() == String.class;
-                boolean compatible = switch (meta.getColumnType(i)) {
-                    case Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT -> !text;
-                    case Types.VARCHAR, Types.LONGVARCHAR, Types.NVARCHAR, Types.LONGNVARCHAR -> text;
-                    default -> false;
-                };
-                if (!compatible)
-                    throw new DataException(DATA_LOAD_FAILED, "Lookup key " + table + "." + column.name
+                // Numeric conversion can merge distinct keys such as "1" and "01".
+                Class<?> type = EntityType.boxed(column.field.type());
+                if (!fitsKey(type, meta, i))
+                    throw new DataException(DATA_LOAD_FAILED, "Key column " + table + "." + column.name
                             + " has type " + meta.getColumnTypeName(i) + ", expected "
-                            + (text ? "a variable-length string" : "an integer"), null);
+                            + (type == String.class ? "a variable-length string" : "a signed integer covering " + type.getSimpleName()), null);
             }
             return names;
         }
     }
 
+    private static boolean fitsKey(Class<?> type, ResultSetMetaData meta, int index) throws SQLException {
+        int sqlType = meta.getColumnType(index);
+        if (type == String.class) return sqlType == Types.VARCHAR || sqlType == Types.LONGVARCHAR
+                || sqlType == Types.NVARCHAR || sqlType == Types.LONGNVARCHAR;
+        if (!meta.isSigned(index)) return false;
+        int bits = switch (sqlType) {
+            case Types.TINYINT -> 8;
+            case Types.SMALLINT -> 16;
+            case Types.INTEGER -> "MEDIUMINT".equalsIgnoreCase(meta.getColumnTypeName(index)) ? 24 : 32;
+            case Types.BIGINT -> 64;
+            default -> 0;
+        };
+        return bits >= (type == Long.class ? Long.SIZE : type == Integer.class ? Integer.SIZE : type == Short.class ? Short.SIZE : Byte.SIZE);
+    }
+
     private static boolean addMissingColumns(Connection connection, String table, List<MysqlColumn> columns,
                                              Set<String> existing, Set<String> stringKeys) throws SQLException {
-        boolean missing = false;
-        for (MysqlColumn column : columns) {
-            if (existing.contains(column.name.toLowerCase(Locale.ROOT))) continue;
-            missing = true;
-            boolean stringKey = stringKeys.contains(column.name);
-            String sql = "ALTER TABLE " + MysqlColumn.quote(table) + " ADD COLUMN " + column.definition(stringKey);
-            try {
-                execute(connection, sql);
-                LOG.log(System.Logger.Level.INFO, "Added column " + column.name + " to table " + table);
-            } catch (SQLSyntaxErrorException e) {
-                // Another process may have added the column. Verify it before accepting the race.
-                if (!readColumns(connection, table, "*", Map.of()).contains(column.name.toLowerCase(Locale.ROOT))) throw e;
-            }
+        List<MysqlColumn> missing = columns.stream()
+                .filter(column -> !existing.contains(column.name.toLowerCase(Locale.ROOT))).toList();
+        if (missing.isEmpty()) return false;
+        String definitions = missing.stream().map(column -> column.definition(stringKeys.contains(column.name)))
+                .collect(Collectors.joining(", "));
+        String sql = "ALTER TABLE " + MysqlColumn.quote(table) + " ADD COLUMN (" + definitions + ")";
+        try {
+            execute(connection, sql);
+            LOG.log(System.Logger.Level.INFO, () -> "Added columns " + columnList(missing) + " to table " + table);
+        } catch (SQLSyntaxErrorException e) {
+            // A concurrent builder might have added only some of our columns.
+            Set<String> now = readColumns(connection, table, "*", Map.of());
+            if (missing.stream().noneMatch(column -> now.contains(column.name.toLowerCase(Locale.ROOT)))) throw e;
+            addMissingColumns(connection, table, missing, now, stringKeys);
         }
-        return missing;
+        return true;
     }
 
     private static void checkDefinitions(Connection connection, String table, List<MysqlColumn> columns,
@@ -166,8 +176,6 @@ final class MysqlSchema {
         }
     }
 
-    enum UpdateMode { UPSERT, JOIN, BATCH }
-
     private static void checkGroupIndex(Connection connection, String table, List<Index> indexes,
                                         List<MysqlColumn> group, boolean create) throws SQLException {
         Set<String> prefix = group.stream().map(column -> column.name.toLowerCase(Locale.ROOT)).collect(Collectors.toSet());
@@ -185,15 +193,14 @@ final class MysqlSchema {
         } else LOG.log(System.Logger.Level.WARNING, "Table " + table + " has no index starting with " + prefix);
     }
 
-    /** Updating by id avoids binding the immutable group columns on every update of a grouped row. */
-    private static UpdateMode updateById(Connection connection, MysqlColumn id) {
+    private static boolean canJoin(Connection connection, MysqlColumn id) {
         Class<?> key = EntityType.boxed(id.field.type());
         try {
-            if ((key == Long.class || key == Integer.class) && supportsValues(connection.getMetaData())) return UpdateMode.JOIN;
+            return (key == Long.class || key == Integer.class) && supportsValues(connection.getMetaData());
         } catch (SQLException e) {
             LOG.log(System.Logger.Level.WARNING, "Cannot check support for VALUES, using updates by id", e);
+            return false;
         }
-        return UpdateMode.BATCH;
     }
 
     private record Index(boolean unique, List<String> columns) {
@@ -202,12 +209,11 @@ final class MysqlSchema {
         }
     }
 
-    /** Read ordered index columns once for both group lookups and the choice of update statement. */
+    /** Read ordered index columns once for both group lookups and id validation. */
     private static List<Index> indexes(Connection connection, String table) throws SQLException {
         Map<String, TreeMap<Integer, String>> columns = new HashMap<>();
         Set<String> unique = new HashSet<>();
-        // JDBC getIndexInfo does not distinguish a prefix of an id from the whole id. A prefix can
-        // collide on a different row during an upsert, so count only full columns as identifying a row.
+        // JDBC getIndexInfo does not distinguish a prefix of an id from the whole id. Only full columns identify a row.
         DatabaseMetaData metadata = connection.getMetaData();
         boolean mysql = "MySQL".equals(metadata.getDatabaseProductName());
         try (Statement statement = mysql ? connection.createStatement() : null;

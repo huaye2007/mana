@@ -4,7 +4,6 @@ import static cn.managame.FrameworkErrorCodes.DATA_LOAD_FAILED;
 
 import cn.managame.data.DataException;
 import cn.managame.data.GroupKeys;
-import cn.managame.data.MapKeys;
 import cn.managame.data.spi.EntityField;
 import cn.managame.data.spi.EntityType;
 import java.util.Objects;
@@ -77,12 +76,9 @@ public final class EntityKeys {
         return GroupKeys.of(values);
     }
 
-    public Object mapKeyOf(Object entity) {
+    /** Keep composite keys typed for storage. Only the repository's map uses the joined string. */
+    public Object slotOf(Object entity) {
         if (type.mapKeys().size() == 1) return Objects.requireNonNull(type.mapKeys().getFirst().get(entity), "@MapKey");
-        return MapKeys.of(mapKeyParts(entity));
-    }
-
-    public Object[] mapKeyParts(Object entity) {
         Object[] values = new Object[type.mapKeys().size()];
         for (int i = 0; i < values.length; i++) values[i] = type.mapKeys().get(i).get(entity);
         return values;

@@ -37,7 +37,9 @@ public class Player {
 - 每个 Map 和集合字段都要用并发集合初始化。未初始化、普通集合、只读集合和同步包装类都会让构建失败。
   解码时保留初始集合类型，包括 `ConcurrentHashMap.newKeySet()` 和固定泛型参数的子类，
   如 `Scores extends ConcurrentHashMap<String, Integer>`。
-  排序集合字段先按列表解码，回填时由实体指定的比较器去重。
+  排序 Set 和 `newKeySet()` 先按列表解码。排序 Map 通过并发哈希表中转，再按实体构造器指定的比较器排序。
+  比较器若合并解码后的两个键，加载会报错。启动检查要求每层集合都明确元素类型，
+  缺少类型参数或以 `Object` 为元素的字段应改成 `Map<String, List<Long>>` 等明确类型。
 - 嵌套的 `Map`、`List`、`Set` 接口分别按 `ConcurrentHashMap`、`CopyOnWriteArrayList`、`CopyOnWriteArraySet` 解码。
   `ConcurrentHashMap` 不接受 null 值，读取到这样的条目会报错。
   解码写时复制列表和集合时先收集元素，再一次性加入，避免每个元素触发一次复制。
@@ -70,28 +72,18 @@ MongoEntityMapper mapper = MongoEntityMapper.builder(database).createMissing(fal
 
 | 操作 | 写法 |
 | --- | --- |
-| INSERT、DELETE_INSERT | 替换这个 `_id` 的文档，不存在就创建 |
+| INSERT | 批量插入。单条遇到重复键时，文档完全一致视为重放成功，内容不同则报错并保留原文档 |
+| DELETE_INSERT | 替换这个 `_id` 的文档，不存在就创建 |
 | UPDATE | 替换这个 `_id` 的文档；匹配到的文档数少于这批的条数时失败 |
 | DELETE | 按这批的 id `deleteMany` |
 
-使用默认的组键索引时，同组物品互换槽位无需事务，单机部署也支持。此时只保证单个文档写入的原子性。
-同组替换也遵守 `batchSize`，明确拒绝的批次会逐条写入。
-副本集或分片集群上可以为替换批次启用事务。传入创建该 database 的同一个客户端，在 GameData 关闭后再关闭客户端。
+应用负责分配唯一 id。有序 INSERT 在中途失败时，如果服务端确认了开头连续写入的文档，写线程会把这些文档计入成功，
+只对剩余记录逐条写入。写确认错误不能证明开头的文档已成功。临时故障允许立即整批重试一次。
+重试复用本次插入最初编码的 BSON，插入期间登记的新修改由下一轮写入。
 
-```java
-MongoEntityMapper mapper = MongoEntityMapper.builder(database).transactions(client).build();
-```
-
-启用后，只有 `DELETE_INSERT` 批次中至少两条记录属于同一组时，才在编码后用一个事务删除旧文档并插入新文档。
-事务只覆盖当前批次。应用如果在组键和槽位上建了唯一索引，换位跨批次或拆成单行重试时可能发生唯一键冲突。
-每组仅替换一条记录的批次、普通插入、更新和删除都使用批量操作。换位时 Mapper 不会单独提交删除操作。
-
-写确认错误、驱动标记的可重试写入或临时事务错误会触发一次整批重试。
-遇到 `UnknownTransactionCommitResult` 时，只在原会话中重试一次提交。
-仍然失败时上报 `UnknownWriteResultException`，跳过事务重放。
-
-应用负责分配唯一 id。插入已有 `_id` 的文档会替换原文档。UPDATE 批次中有文档缺失时会逐条写入，
-缺失的文档交给 `DataErrorHandler`，单条更新失败也会立即上报。
+替换按 id 逐文档原子写入，仍遵守 `batchSize`。升级时请从 Builder 调用中移除 `.transactions(client)`。
+Mapper 不再开启多文档事务。默认普通组键索引支持单机换位。应用自建的组键与槽位联合唯一索引可能导致同批换位也失败。
+UPDATE 匹配的文档不足时逐条重试，将缺失的文档交给 `DataErrorHandler`。
 
 ## 构建与测试
 
@@ -102,4 +94,4 @@ mvn -o clean install "-DargLine=-Djdk.net.unixdomain.tmpdir=D:\tmp"
 先安装 managame-common 和 managame-data。测试在不需要服务器的情况下覆盖各种字段的编码和解码、保留初始化时的集合类、存成另一种类型的值按驱动的方式读出、应用为驱动已有 codec 的类注册的
 codec 会被用到，以及拒绝
 没有 `@Collection` 的类。提供地址时（`MANAGAME_DATA_MONGO_URI=mongodb://127.0.0.1:27017`），`MongoIntegrationTest` 会在真实
-MongoDB 上运行，使用自己新建的库并在结束后删除；它还覆盖组键索引的创建、无事务换位，以及应用自建唯一索引下的事务换位。
+MongoDB 上运行，使用自己新建的库并在结束后删除；它还覆盖组键索引的创建、部分成功的插入、换位和应用自建唯一索引下的冲突。

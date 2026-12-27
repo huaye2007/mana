@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import cn.managame.data.Fixtures.Player;
@@ -101,13 +102,26 @@ class SingleRepositoryTest {
     }
 
     @Test
-    void changingAnIdAfterRegistrationCannotWriteTheWrongRow() {
+    void onlyTheIdValidatedAtRegistrationCanReachStorage() {
         var player = new Player(7, "p");
         players.insert(player);
         player.id = 0;
-        assertThrows(DataException.class, data::flush);
-        assertTrue(database.rows(Player.class).isEmpty());
-        assertEquals(1, data.stats().entities().getFirst().dropped());
+        assertThrows(IllegalArgumentException.class, () -> players.update(player));
+        data.flush();
+        assertEquals(7L, database.rows(Player.class).getFirst().get("id"));
+    }
+
+    @Test
+    void anInvalidCallbackCannotCancelAnEarlierInsert() {
+        var player = new Player(7, "p");
+        players.insert(player);
+        assertThrows(IllegalArgumentException.class, () -> players.update(7L, row -> {
+            row.id = 99;
+            assertTimeoutPreemptively(Duration.ofSeconds(5), data::flush);
+        }));
+        assertEquals(7L, player.id);
+        assertEquals(7L, database.rows(Player.class).getFirst().get("id"));
+        assertEquals(0, data.stats().entities().getFirst().dropped());
     }
 
     @Test
@@ -272,6 +286,12 @@ class SingleRepositoryTest {
         data.close();
         assertEquals(1, database.rows(Player.class).size());
         assertThrows(IllegalStateException.class, () -> players.update(player));
+        assertThrows(IllegalStateException.class, () -> players.update(1L, row -> row.name = "changed"));
+        assertEquals("ann", player.name);
+        assertThrows(IllegalStateException.class, () -> players.update(3L, row -> row.level++));
+        assertEquals(0, database.loads.get());
+        assertThrows(IllegalStateException.class, () -> players.getOrCreate(2L, id -> { throw new AssertionError("factory ran"); }));
+        assertSame(player, players.getOrCreate(1L, id -> { throw new AssertionError("factory ran"); }));
         assertSame(player, players.get(1L), "reads keep working");
     }
 
