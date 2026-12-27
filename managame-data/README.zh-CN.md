@@ -52,7 +52,7 @@ public class Item {
     public void addOne() { count++; }
 }
 
-public record ItemLog(long playerId, int configId, int delta) {}    // 日志可以是任意类
+public record ItemLog(long playerId, int slot, int delta) {}    // 日志可以是任意类
 ```
 
 Repository 是只带类型参数、不用写方法的子类：
@@ -78,10 +78,13 @@ Players players = data.repository(Players.class);
 Player player = players.getOrCreate(id, Player::new);    // 数据库里没有时创建并插入
 players.update(id, p -> p.levelUp());                    // 修改和登记一步完成
 Items items = data.repository(Items.class);
+ItemLogs logs = data.repository(ItemLogs.class);
 GroupKeys owner = GroupKeys.of(id);
-Map<Integer, Item> bag = items.getGroup(owner);
-items.update(owner, 0, Item::addOne);            // 复用已有的组键，空槽位返回 false
-data.repository(ItemLogs.class).insert(new ItemLog(id, 5001, -1));
+for (int slot = 0; slot < 2; slot++) {
+    if (items.update(owner, slot, Item::addOne)) {     // 复用组键，跳过空槽位
+        logs.insert(new ItemLog(id, slot, 1));
+    }
+}
 ...
 data.close();                                            // 写完剩下的修改
 ```
@@ -125,9 +128,12 @@ data.close();                                            // 写完剩下的修�
   Repository。
 - **读取多个 id 时逐个调用 `get(id)`。** 同一仓库内并发读取同一个 id 时共用一次成功的加载。不同的 id 如果都没命中缓存，
   可能各查一次数据库。加载失败后，下次读取可以重试。
-- **修改实体后要登记**：`update(entity)`，或通过 `update(id, change)` / `update(groupKey, mapKey, change)` 修改，这样不会
-  忘记登记。业务回调在缓存锁外执行。登记前若有其他线程因缓存过期重新加载，两种更新方式都会让缓存指向修改后的实例。
+- **已有键时优先按键修改。** 同一组的多个槽位复用一个 `GroupKeys`，逐个调用 `update(groupKey, mapKey, change)`。
+  空槽位返回 false，跳过回调。这个方法和 `update(id, change)` 都会自动登记修改。直接修改实体后仍需调用 `update(entity)`。
+  业务回调在缓存锁外执行。登记前若有其他线程因缓存过期重新加载，两种更新方式都会让缓存指向修改后的实例。
   分组插入和删除也会同步到重新加载的组。写入线程在写入时读取实体当时的状态。
+- **保存的字节数组要整体替换。** 把 `byte[]` 交给实体后，后台写入或重试仍可能读取它。即使只改一个字节，也应赋一个新数组。
+  集合里的字节数组同样遵守这条约定。调用方还要复用缓冲区时，先复制再赋值。
 - **并发创建。** 如果其他调用者在 `getOrCreate` 的工厂执行期间先插入了同一 id，返回先插入的数据。
   如果缓存中记录的“不存在”已过期，按需加载的仓库会重新检查待写修改，必要时再查询数据库。
 - **集合必须支持并发遍历。** 业务修改实体时，后台写入线程可能正在读取它，`putAll` 等批量操作的中间状态也可能被读到。

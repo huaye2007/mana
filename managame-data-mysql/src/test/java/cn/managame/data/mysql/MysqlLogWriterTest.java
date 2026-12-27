@@ -14,6 +14,8 @@ import cn.managame.data.mysql.Fixtures.Database;
 import cn.managame.data.mysql.Fixtures.ItemLog;
 import cn.managame.data.mysql.Fixtures.ItemLogs;
 import cn.managame.data.mysql.Fixtures.ReportedFailures;
+import cn.managame.data.mysql.annotation.PartitionKey;
+import cn.managame.data.mysql.annotation.PartitionType;
 import cn.managame.data.mysql.annotation.Table;
 import cn.managame.data.spi.UnknownWriteResultException;
 import java.time.Duration;
@@ -170,6 +172,91 @@ class MysqlLogWriterTest {
             data.flushLogs();
         }
         assertEquals(1, database.rows("SELECT * FROM item_log_20261031").size());
+    }
+
+    @Test
+    void reusesLocalDaysAcrossDaylightSavingChangesAndOutOfOrderRows() throws Exception {
+        var writer = new MysqlLogWriter(database, null, ZoneId.of("America/New_York"));
+        writer.prepare(ItemLog.class);
+        for (String suffix : List.of("20260308", "20260309", "20261101", "20261102"))
+            database.execute("CREATE TABLE item_log_" + suffix + " AS SELECT * FROM item_log WHERE 1 = 0");
+
+        long spring = Instant.parse("2026-03-09T04:00:00Z").toEpochMilli();
+        long fall = Instant.parse("2026-11-02T05:00:00Z").toEpochMilli();
+        writer.write(ItemLog.class, List.of(
+                new ItemLog(1, 1, 1, spring - Duration.ofHours(23).toMillis()),
+                new ItemLog(2, 1, 1, spring),
+                new ItemLog(3, 1, 1, spring - 1),
+                new ItemLog(4, 1, 1, fall - Duration.ofHours(25).toMillis()),
+                new ItemLog(5, 1, 1, fall - 1),
+                new ItemLog(6, 1, 1, fall)));
+        assertEquals(List.of(List.of(1L), List.of(3L)), database.rows("SELECT player_id FROM item_log_20260308 ORDER BY player_id"));
+        assertEquals(List.of(List.of(2L)), database.rows("SELECT player_id FROM item_log_20260309"));
+        assertEquals(List.of(List.of(4L), List.of(5L)), database.rows("SELECT player_id FROM item_log_20261101 ORDER BY player_id"));
+        assertEquals(List.of(List.of(6L)), database.rows("SELECT player_id FROM item_log_20261102"));
+    }
+
+    @Table(name = "period_log")
+    static class Monthly {
+        @PartitionKey(type = PartitionType.MONTH) long createdAt;
+        Monthly() {}
+        Monthly(long time) { createdAt = time; }
+    }
+
+    @Table(name = "period_log")
+    static class Yearly {
+        @PartitionKey(type = PartitionType.YEAR) long createdAt;
+        Yearly() {}
+        Yearly(long time) { createdAt = time; }
+    }
+
+    @Test
+    void cutsMonthsAndYearsAtLocalMidnightInBothDirections() throws Exception {
+        for (String suffix : List.of("", "_202612", "_202701", "_2026", "_2027"))
+            database.execute("CREATE TABLE period_log" + suffix + " (created_at BIGINT DEFAULT 0)");
+        var writer = new MysqlLogWriter(database, null, ZoneId.of("Asia/Shanghai"));
+        writer.prepare(Monthly.class);
+        writer.prepare(Yearly.class);
+        long midnight = Instant.parse("2026-12-31T16:00:00Z").toEpochMilli();
+        writer.write(Monthly.class, List.of(new Monthly(midnight), new Monthly(midnight - 1), new Monthly(midnight + 1)));
+        writer.write(Yearly.class, List.of(new Yearly(midnight), new Yearly(midnight - 1), new Yearly(midnight + 1)));
+        for (String suffix : List.of("2026", "202612"))
+            assertEquals(List.of(List.of(midnight - 1)), database.rows("SELECT created_at FROM period_log_" + suffix));
+        for (String suffix : List.of("2027", "202701"))
+            assertEquals(List.of(List.of(midnight), List.of(midnight + 1)),
+                    database.rows("SELECT created_at FROM period_log_" + suffix + " ORDER BY created_at"));
+    }
+
+    @Test
+    void clocksCanMoveBackIntoThePreviousMonth() throws Exception {
+        for (String suffix : List.of("", "_200910", "_200911"))
+            database.execute("CREATE TABLE period_log" + suffix + " (created_at BIGINT DEFAULT 0)");
+        var writer = new MysqlLogWriter(database, null, ZoneId.of("America/St_Johns"));
+        writer.prepare(Monthly.class);
+        // At 00:01 on November 1 the clock returned to 23:01 on October 31.
+        long transition = Instant.parse("2009-11-01T02:31:00Z").toEpochMilli();
+        writer.write(Monthly.class, List.of(new Monthly(transition - 1), new Monthly(transition)));
+        assertEquals(List.of(List.of(transition - 1)), database.rows("SELECT created_at FROM period_log_200911"));
+        assertEquals(List.of(List.of(transition)), database.rows("SELECT created_at FROM period_log_200910"));
+    }
+
+    @Table(name = "region_log")
+    static class Region {
+        @PartitionKey String region;
+        Region() {}
+        Region(String region) { this.region = region; }
+    }
+
+    @Test
+    void valuePartitionsStillUseEachRowsValidatedKey() throws Exception {
+        for (String suffix : List.of("", "_a", "_b"))
+            database.execute("CREATE TABLE region_log" + suffix + " (region VARCHAR(16))");
+        var writer = new MysqlLogWriter(database);
+        writer.prepare(Region.class);
+        writer.write(Region.class, List.of(new Region("a"), new Region("b"), new Region("a")));
+        assertThrows(IllegalArgumentException.class, () -> writer.write(Region.class, List.of(new Region("b"), new Region("b!"))));
+        assertEquals(List.of(List.of("a"), List.of("a")), database.rows("SELECT region FROM region_log_a"));
+        assertEquals(List.of(List.of("b")), database.rows("SELECT region FROM region_log_b"));
     }
 
     @Test

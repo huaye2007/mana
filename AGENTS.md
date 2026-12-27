@@ -275,7 +275,10 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   for default decoding. A field-specific codec must restore nested concurrent collections itself.
   `EntityField.set` restores subclasses and rejects
   plain collections from codecs on load without scanning every decoded element. A BSON null for a map or
-  collection field keeps its constructor value. Codecs iterate over lists
+  collection field keeps its constructor value. Treat saved byte arrays as immutable once published,
+  including arrays inside collections. Replace the array to update its contents so a writer or a retry
+  can keep reading the original bytes. When changing several slots, reuse the group's `GroupKeys` and
+  prefer `update(groupKey, mapKey, change)` when the caller already has both keys. Codecs iterate over lists
   because a concurrent clear can invalidate an index. The caches are plain Caffeine, `Caffeine.newBuilder()
   .expireAfterAccess(cacheExpire)` with no further tuning or wrapper. Read individual ids with `get(id)` so concurrent
   readers share a load for each key. Keep `loadGroup` for groups and `loadTable` for preloading.

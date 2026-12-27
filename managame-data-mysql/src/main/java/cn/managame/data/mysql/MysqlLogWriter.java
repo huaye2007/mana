@@ -8,6 +8,7 @@ import cn.managame.data.spi.EntityType;
 import cn.managame.data.spi.LogWriter;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
@@ -61,8 +62,7 @@ public final class MysqlLogWriter implements LogWriter {
             Jdbc.inTransaction(dataSource, connection -> Jdbc.executeBatch(connection, table.insert, rows));
             return;
         }
-        Map<String, List<Object[]>> rowsByTable = new LinkedHashMap<>();
-        for (Object log : logs) rowsByTable.computeIfAbsent(table.tableOf(log), key -> new ArrayList<>()).add(Jdbc.encodeRow(table.columns, log));
+        Map<String, List<Object[]>> rowsByTable = table.partition(logs);
         // DDL commits in MySQL. Prepare new partitions before starting the batch transaction.
         for (String name : rowsByTable.keySet()) table.preparePartition(name);
         Jdbc.inTransaction(dataSource, connection -> {
@@ -75,7 +75,8 @@ public final class MysqlLogWriter implements LogWriter {
     private final class LogTable {
         final String baseTable;
         final List<MysqlColumn> columns;
-        final EntityField partitionField;
+        final int partitionIndex;
+        final PartitionType partitionType;
         /** Formats a time partition's suffix; null for VALUE partitions. */
         final DateTimeFormatter suffixFormat;
         final String insert;
@@ -88,10 +89,11 @@ public final class MysqlLogWriter implements LogWriter {
             columns = Jdbc.columns(type, jsonCodec, field -> null);
             List<EntityField> partitionFields = type.fields().stream().filter(field -> field.field().isAnnotationPresent(PartitionKey.class)).toList();
             if (partitionFields.size() > 1) throw new IllegalArgumentException(type + " has more than one @PartitionKey");
-            partitionField = partitionFields.isEmpty() ? null : partitionFields.getFirst();
+            EntityField partitionField = partitionFields.isEmpty() ? null : partitionFields.getFirst();
+            partitionIndex = partitionField == null ? -1 : type.fields().indexOf(partitionField);
             insert = partitionField == null ? Jdbc.insertSql(baseTable, columns) : null;
             insertSqlByTable = partitionField == null ? null : new ConcurrentHashMap<>();
-            PartitionType partitionType = partitionField == null ? PartitionType.VALUE : partitionField.field().getAnnotation(PartitionKey.class).type();
+            partitionType = partitionField == null ? PartitionType.VALUE : partitionField.field().getAnnotation(PartitionKey.class).type();
             if (partitionField != null) {
                 Class<?> fieldType = EntityType.boxed(partitionField.type());
                 boolean valid = partitionType == PartitionType.VALUE
@@ -101,17 +103,54 @@ public final class MysqlLogWriter implements LogWriter {
                         + " must be a long of epoch milliseconds for " + partitionType + ", or integral or String for VALUE");
             }
             suffixFormat = switch (partitionType) {
-                case DAY -> DateTimeFormatter.ofPattern("uuuuMMdd", Locale.ROOT).withZone(partitionZone);
-                case MONTH -> DateTimeFormatter.ofPattern("uuuuMM", Locale.ROOT).withZone(partitionZone);
-                case YEAR -> DateTimeFormatter.ofPattern("uuuu", Locale.ROOT).withZone(partitionZone);
+                case DAY -> DateTimeFormatter.ofPattern("uuuuMMdd", Locale.ROOT);
+                case MONTH -> DateTimeFormatter.ofPattern("uuuuMM", Locale.ROOT);
+                case YEAR -> DateTimeFormatter.ofPattern("uuuu", Locale.ROOT);
                 case VALUE -> null;
             };
         }
 
-        /** The table a log goes to; IllegalArgumentException for a partition value that makes no table name. */
-        String tableOf(Object log) {
-            Object value = Objects.requireNonNull(partitionField.get(log), "@PartitionKey");
-            String suffix = suffixFormat == null ? value.toString() : suffixFormat.format(Instant.ofEpochMilli((Long) value));
+        /** Reuse the current time partition within this batch. Timestamps need not arrive in order. */
+        Map<String, List<Object[]>> partition(List<Object> logs) {
+            Map<String, List<Object[]>> partitions = new LinkedHashMap<>();
+            List<Object[]> rows = null;
+            long from = 0, until = 0;
+            for (Object log : logs) {
+                Object[] row = Jdbc.encodeRow(columns, log);
+                Object value = Objects.requireNonNull(row[partitionIndex], "@PartitionKey");
+                if (partitionType == PartitionType.VALUE) {
+                    partitions.computeIfAbsent(tableName(value.toString()), key -> new ArrayList<>()).add(row);
+                    continue;
+                }
+                // A clock change can cross midnight in either direction. Compare local calendar days.
+                Instant time = Instant.ofEpochMilli((Long) value);
+                int offset = partitionZone.getRules().getOffset(time).getTotalSeconds();
+                long day = Math.floorDiv(time.getEpochSecond() + offset, 86_400);
+                if (rows == null || day < from || day >= until) {
+                    LocalDate date = LocalDate.ofEpochDay(day);
+                    String name = tableName(suffixFormat.format(date));
+                    rows = partitions.computeIfAbsent(name, key -> new ArrayList<>());
+                    switch (partitionType) {
+                        case MONTH -> {
+                            from = date.withDayOfMonth(1).toEpochDay();
+                            until = from + date.lengthOfMonth();
+                        }
+                        case YEAR -> {
+                            from = date.withDayOfYear(1).toEpochDay();
+                            until = from + date.lengthOfYear();
+                        }
+                        default -> {
+                            from = day;
+                            until = day + 1;
+                        }
+                    }
+                }
+                rows.add(row);
+            }
+            return partitions;
+        }
+
+        private String tableName(String suffix) {
             for (int i = 0; i < suffix.length(); i++) {
                 char c = suffix.charAt(i);
                 if (!(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'))

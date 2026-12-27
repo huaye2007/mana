@@ -81,6 +81,9 @@ MongoEntityMapper mapper = MongoEntityMapper.builder(database).createMissing(fal
 只对剩余记录逐条写入。写确认错误不能证明开头的文档已成功。临时故障允许立即整批重试一次。
 重试复用本次插入最初编码的 BSON，插入期间登记的新修改由下一轮写入。
 
+默认 BSON 编码保留 `byte[]` 引用。更新时要替换整个数组。调用方还要复用 `bytes` 时，可以写
+`players.update(id, p -> p.avatar = bytes.clone())`。原地修改旧数组可能改变重试时的文档内容，导致重复主键冲突。
+
 替换按 id 逐文档原子写入，仍遵守 `batchSize`。升级时请从 Builder 调用中移除 `.transactions(client)`。
 Mapper 不再开启多文档事务。默认普通组键索引支持单机换位。应用自建的组键与槽位联合唯一索引可能导致同批换位也失败。
 UPDATE 匹配的文档不足时逐条重试，将缺失的文档交给 `DataErrorHandler`。

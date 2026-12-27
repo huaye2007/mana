@@ -173,8 +173,13 @@ public final class MysqlEntityMapper implements EntityMapper {
                 Jdbc.inTransaction(dataSource, connection -> Jdbc.executeBatch(connection, mapping.insert, rows));
             }
             case UPDATE -> {
-                List<Object[]> rows = mapping.encodeRows(mapping.updateColumns, batch);
-                Jdbc.inTransaction(dataSource, connection -> mapping.update(connection, rows, batch));
+                if (mapping.update == null) {
+                    for (Change change : batch) mapping.checkId(change, change.value(type, type.id()));
+                    Jdbc.inTransaction(dataSource, connection -> mapping.requireRows(connection, batch));
+                } else {
+                    List<Object[]> rows = mapping.encodeRows(mapping.updateColumns, batch);
+                    Jdbc.inTransaction(dataSource, connection -> mapping.update(connection, rows, batch));
+                }
             }
             case DELETE -> {
                 for (Change change : batch) EntityKeys.requireId(type.id(), change.id());
@@ -256,11 +261,15 @@ public final class MysqlEntityMapper implements EntityMapper {
                     MysqlColumn column = encoded.get(i);
                     row[i] = column.key ? change.value(type, column.field) : column.encode(change.entity());
                 }
-                if (!EntityKeys.requireId(type.id(), row[id]).equals(change.id()))
-                    throw new IllegalArgumentException(type + " row does not match @Id " + change.id());
+                checkId(change, row[id]);
                 rows.add(row);
             }
             return rows;
+        }
+
+        private void checkId(Change change, Object value) {
+            if (!EntityKeys.requireId(type.id(), value).equals(change.id()))
+                throw new IllegalArgumentException(type + " row does not match @Id " + change.id());
         }
 
         /** Match integral ids exactly even with server-side parameters and ids beyond double precision. */
@@ -276,10 +285,6 @@ public final class MysqlEntityMapper implements EntityMapper {
 
         /** Use the smaller statement for the tail, or ordinary updates for fewer than eight rows. */
         void update(Connection connection, List<Object[]> rows, List<? extends Change> batch) throws SQLException {
-            if (update == null) {
-                requireRows(connection, batch);
-                return;
-            }
             int from = 0;
             if (large.join != null && rows.size() >= MIN_JOIN_ROWS) {
                 int tail = rows.size() % LARGE_BATCH;

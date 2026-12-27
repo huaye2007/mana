@@ -103,8 +103,11 @@ interface MongoValueCodec {
         return new MongoValueCodec() {
             @Override public BsonValue encode(Object value) {
                 if (value == null) return BsonNull.VALUE;
-                BsonArray array = new BsonArray();
-                for (Object element : (Collection<?>) value) array.add(elementCodec.encode(element));
+                Collection<?> elements = (Collection<?>) value;
+                // Some concurrent queues walk the entire collection to count it.
+                BsonArray array = elements instanceof CopyOnWriteArrayList<?> || elements instanceof CopyOnWriteArraySet<?>
+                        || elements instanceof ConcurrentHashMap.KeySetView<?, ?> ? new BsonArray(elements.size()) : new BsonArray();
+                for (Object element : elements) array.add(elementCodec.encode(element));
                 return array;
             }
 
@@ -130,8 +133,11 @@ interface MongoValueCodec {
         return new MongoValueCodec() {
             @Override public BsonValue encode(Object value) {
                 if (value == null) return BsonNull.VALUE;
-                BsonDocument document = new BsonDocument();
-                for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet())
+                Map<?, ?> map = (Map<?, ?>) value;
+                // BsonDocument passes the capacity to a LinkedHashMap with its default load factor.
+                BsonDocument document = map instanceof ConcurrentHashMap<?, ?>
+                        ? new BsonDocument((int) Math.ceil(map.size() / 0.75)) : new BsonDocument();
+                for (Map.Entry<?, ?> entry : map.entrySet())
                     document.append(Objects.requireNonNull(entry.getKey(), "map key").toString(), valueCodec.encode(entry.getValue()));
                 return document;
             }

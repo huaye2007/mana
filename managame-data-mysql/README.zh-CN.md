@@ -157,7 +157,7 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
   MySQL 8.0.19 及以上版本对 int 或 long 主键使用 [VALUES ROW](https://dev.mysql.com/doc/refman/8.0/en/values.html)
   按 id 关联更新，每条语句最多处理 100 行。最后剩余 8 到 32 行时用短语句。少于 8 行或不支持关联更新时，
   使用批量 `UPDATE ... WHERE id = ?`。更新数为零或不确定时，在同一事务中核对 id，值未变化也算成功。
-  只有键字段的实体只检查 id 是否存在。
+  只有键字段的实体跳过行编码，直接校验 id 并检查记录是否存在。待写批次可能保留原数组，更新 `byte[]` 时要整体替换。
 - **DELETE** 按单个 id 删除，或用每条最多 100 个 id 的 `IN` 语句分批删除。
 - 启动时通常每张表只读取一次索引元数据。更改索引后要重新构建 Mapper。
 - **哪些失败会重试。** 提交前根据 JDBC 异常类型识别连接失败、超时和事务回滚，原批次立即重试一次。
@@ -201,7 +201,8 @@ public class ItemLog {
 
 - 日志类遵守实体的规则（字段不能是 final、有无参构造器），但没有 key。
 - `@PartitionKey` 用于分表：VALUE 直接用整数或 String 字段作为后缀，DAY、MONTH、YEAR 把毫秒时间戳按 Writer 的分区时区
-  （默认 UTC）格式化。首次写入分表前，Writer 通过 JDBC 元数据核对完整表名。缺表时在事务外用
+  （默认 UTC）格式化。同一批内，时间戳仍在当前分表的本地日历区间时复用分表，允许乱序写入。
+  首次写入分表前，Writer 通过 JDBC 元数据核对完整表名。缺表时在事务外用
   `CREATE TABLE IF NOT EXISTS ... LIKE` 基表创建。后续批次复用已准备的 SQL，运行期间请保留仍在写入的分表。
 - 一批日志一个事务，不管它们分到几张分区表。
 - 没有 `@PartitionKey` 时，启动时生成 INSERT 语句，每批日志直接写入基表。

@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import cn.managame.data.DataException;
+import cn.managame.data.DataOperation;
 import cn.managame.data.GameData;
 import cn.managame.data.GroupKeys;
 import cn.managame.data.SingleRepository;
@@ -22,6 +23,8 @@ import cn.managame.data.mysql.Fixtures.Player;
 import cn.managame.data.mysql.Fixtures.Players;
 import cn.managame.data.mysql.Fixtures.ReportedFailures;
 import cn.managame.data.mysql.annotation.Table;
+import cn.managame.data.spi.Change;
+import cn.managame.data.spi.EntityType;
 import cn.managame.data.spi.UnknownWriteResultException;
 import java.sql.BatchUpdateException;
 import java.sql.SQLException;
@@ -326,6 +329,21 @@ class MysqlEntityMapperTest {
             assertEquals(1, reported.all().size());
             assertEquals(2L, ((Marker) reported.all().getFirst().value()).id);
         }
+    }
+
+    @Test
+    void keyOnlyUpdatesValidateTheRecordedIdBeforeOpeningAConnection() {
+        record Row(Long id, Marker entity) implements Change {}
+        var mapper = new MysqlEntityMapper(database);
+        var type = EntityType.of(Marker.class);
+        mapper.prepare(type);
+        var marker = new Marker();
+        marker.id = 1;
+        database.refuseNextConnection = true;
+        assertThrows(IllegalArgumentException.class, () -> mapper.write(type, DataOperation.UPDATE, List.of(new Row(2L, marker))));
+        marker.id = 0;
+        assertThrows(IllegalArgumentException.class, () -> mapper.write(type, DataOperation.UPDATE, List.of(new Row(0L, marker))));
+        assertTrue(database.refuseNextConnection);
     }
 
     @Table(name = "marker")

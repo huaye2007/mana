@@ -54,7 +54,7 @@ public class Item {
     public void addOne() { count++; }
 }
 
-public record ItemLog(long playerId, int configId, int delta) {}    // a log can be any class
+public record ItemLog(long playerId, int slot, int delta) {}    // a log can be any class
 ```
 
 A repository is a subclass with its type arguments and nothing else:
@@ -81,10 +81,13 @@ Players players = data.repository(Players.class);
 Player player = players.getOrCreate(id, Player::new);    // inserted when the database has none
 players.update(id, p -> p.levelUp());                    // change and record in one call
 Items items = data.repository(Items.class);
+ItemLogs logs = data.repository(ItemLogs.class);
 GroupKeys owner = GroupKeys.of(id);
-Map<Integer, Item> bag = items.getGroup(owner);
-items.update(owner, 0, Item::addOne);            // reuse the key, returns false for an empty slot
-data.repository(ItemLogs.class).insert(new ItemLog(id, 5001, -1));
+for (int slot = 0; slot < 2; slot++) {
+    if (items.update(owner, slot, Item::addOne)) {     // reuse owner, skip empty slots
+        logs.insert(new ItemLog(id, slot, 1));
+    }
+}
 ...
 data.close();                                            // writes what is left
 ```
@@ -138,11 +141,16 @@ data.close();                                            // writes what is left
   change entities and groups through the repository.
 - **Read multiple ids with `get(id)` for each one.** Concurrent reads of the same id share a successful load in that
   repository. Each distinct id missing from memory may require its own query. A failed load can be retried.
-- **After changing an entity, record it**: `update(entity)`, or change it through `update(id, change)` /
-  `update(groupKey, mapKey, change)`, which cannot forget. A change is written with the state the entity has when its
+- **Update by key when you have the keys.** Reuse one `GroupKeys` for the group and call
+  `update(groupKey, mapKey, change)` for each slot. An empty slot returns false and skips the callback.
+  Both this form and `update(id, change)` record the change for you. If you change an entity directly, call
+  `update(entity)` afterwards. A change is written with the state the entity has when its
   round writes it, read then by a write thread. The callback runs outside the cache lock. If a read reloads an
   expired entry before the change is recorded, both update forms keep the changed instance in the cache.
   Group inserts and deletes also apply to the reloaded group.
+- **Replace saved byte arrays as a whole.** Once an entity holds a `byte[]`, a writer or a retry may still
+  be reading it. Assign a new array even when only one byte changes. This also applies to arrays in collections.
+  If the caller might reuse its buffer, copy it before assigning it.
 - **Concurrent creation.** If another caller inserts the id while a `getOrCreate` factory runs, its row wins.
   When the cached miss has expired, an on-demand repository checks pending changes and, if needed, the database again.
 - **Keep collections safe for concurrent traversal.** The writer can read an entity while business code

@@ -180,7 +180,8 @@ rows use the shorter statement. Larger batches use up to 100 rows per statement.
   `int` and `long` ids. Each statement handles up to 100 rows. A tail of 8–32 rows uses the short statement.
   Smaller tails and unsupported types or servers use batched `UPDATE ... WHERE id = ?`.
   When the driver reports zero or an uncertain count, the mapper checks the ids in the same transaction.
-  Unchanged rows succeed. For key-only types, an update checks only that the id exists.
+  Unchanged rows succeed. For key-only types, the mapper validates each id and checks that it exists
+  without encoding a row. Replace saved `byte[]` values as a whole because a pending batch can retain the original array.
 - **DELETE** uses one id or a batch of `IN` statements of up to 100 ids each.
 - The mapper normally reads index metadata once per table at startup. Rebuild it after changing the indexes.
 - **What is tried again.** JDBC exception types identify connection failures, timeouts and rollbacks.
@@ -229,7 +230,9 @@ public class ItemLog {
 
 - A log class follows the entity rules (fields not final, a no-argument constructor), without keys.
 - `@PartitionKey` splits the table: VALUE uses an integral or String field as the suffix, DAY, MONTH and YEAR format
-  epoch milliseconds in the writer's partition zone (UTC by default). Before the first batch for a partition,
+  epoch milliseconds in the writer's partition zone (UTC by default). Within a batch, the writer reuses the
+  current partition while timestamps stay in its local calendar interval. Logs may arrive out of order.
+  Before the first batch for a partition,
   the writer checks its exact table name in JDBC metadata and creates a missing table with
   `CREATE TABLE IF NOT EXISTS ... LIKE` outside the transaction. Later batches reuse the prepared SQL.
   Keep active partition tables in place while the writer is running.

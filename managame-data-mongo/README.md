@@ -95,6 +95,10 @@ remaining rows individually. A write concern error never confirms a prefix. Tran
 one immediate batch retry. Retries reuse the BSON encoded for the original attempt. Updates recorded
 during the insert are written in the next round.
 
+The default BSON codec retains the `byte[]` reference. Replace the entire array in an update, for example
+`players.update(id, p -> p.avatar = bytes.clone())` when the caller will reuse `bytes`. Modifying the old
+array in place can change an insert being retried and cause a duplicate id conflict.
+
 The mapper writes each replacement atomically by id. Remove `.transactions(client)` from older builder
 calls. It no longer starts a multi-document transaction. With the default group index, items can swap
 slots on a standalone server. A unique index on group and slot can reject swaps even within one batch.

@@ -32,6 +32,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -117,6 +118,38 @@ class MongoMappingTest {
         byte[] avatar;
         Map<Integer, Long> skills = new ConcurrentHashMap<>();
         List<String> titles = new CopyOnWriteArrayList<>();
+    }
+
+    @Test
+    void replacingTheArrayKeepsTheOriginalDocumentForRetry() {
+        var type = EntityType.of(Hero.class);
+        mapper.prepare(type);
+        var hero = new Hero();
+        hero.id = 1;
+        hero.avatar = new byte[]{1};
+        var original = mapper.encode(type, hero);
+        hero.avatar = new byte[]{2};
+        assertArrayEquals(new byte[]{1}, original.getBinary("avatar").getData());
+        assertArrayEquals(new byte[]{2}, mapper.encode(type, hero).getBinary("avatar").getData());
+    }
+
+    @Collection(name = "events")
+    static class Events {
+        @Id long id = 1;
+        ConcurrentLinkedQueue<Integer> values = new ConcurrentLinkedQueue<>();
+    }
+
+    @Test
+    void encodesQueuesWithoutCountingThemFirst() {
+        var type = EntityType.of(Events.class);
+        mapper.prepare(type);
+        var events = new Events();
+        events.values = new ConcurrentLinkedQueue<>() {
+            @Override public int size() { throw new AssertionError("walked the queue to count it"); }
+        };
+        events.values.addAll(List.of(5, 3, 7));
+        var copy = (Events) mapper.decode(type, mapper.encode(type, events));
+        assertEquals(List.of(5, 3, 7), List.copyOf(copy.values));
     }
 
     static class Unnamed {
