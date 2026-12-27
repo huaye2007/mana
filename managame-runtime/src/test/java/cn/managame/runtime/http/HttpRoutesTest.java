@@ -34,7 +34,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.Executors;
@@ -504,9 +504,9 @@ class HttpRoutesTest {
 
     @Test void concurrentAnswersOnlyEncodeOnceAndDuplicateBuffersAreReleased() throws Exception {
         AtomicInteger encoded = new AtomicInteger();
-        CompletableFuture<HttpRequestContext> captured = new CompletableFuture<>();
+        var captured = new ArrayBlockingQueue<HttpRequestContext>(1);
         @Domain(value = WORLD, routeKey = 1) class Async {
-            @HttpMethod("/race") void race(HttpRequestContext context, String body) { captured.complete(context); }
+            @HttpMethod("/race") void race(HttpRequestContext context, String body) { captured.add(context); }
         }
         HttpCodec counting = new HttpCodec() {
             @Override public Object decode(FullHttpRequest request, Type type) { return "x"; }
@@ -518,7 +518,7 @@ class HttpRoutesTest {
         };
         serve(HttpRoutes.builder(runtime).codec(counting).register(List.of(new Async())).build());
         var response = CLIENT.sendAsync(request("POST", "/race", "x").build(), HttpResponse.BodyHandlers.ofString());
-        HttpRequestContext context = captured.get(5, TimeUnit.SECONDS);
+        HttpRequestContext context = captured.poll(5, TimeUnit.SECONDS);
         try (var threads = Executors.newVirtualThreadPerTaskExecutor()) {
             CyclicBarrier start = new CyclicBarrier(8);
             List<Future<Boolean>> answers = new ArrayList<>();

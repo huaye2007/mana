@@ -61,7 +61,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -165,18 +165,18 @@ class AiClientTest {
         Thread callerThread = Thread.currentThread();
         AtomicReference<Thread> callbackThread = new AtomicReference<>();
         AtomicReference<String> observedRoute = new AtomicReference<>();
-        CompletableFuture<AiResult<ChatRes>> typed = new CompletableFuture<>();
+        var typed = new ArrayBlockingQueue<AiResult<ChatRes>>(1);
 
         ScopedValue.where(currentRoute, "player-42").run(() -> {
             assertEquals(WriteStatus.ACCEPTED, client.notify("/events/boss", new ChatReq(42, "boss-dead")));
             client.call("/chat", new ChatReq(42, "hello"), ChatRes.class, res -> {
                 callbackThread.set(Thread.currentThread());
                 observedRoute.set(currentRoute.get());
-                typed.complete(res);
+                typed.add(res);
             });
         });
 
-        AiResult<ChatRes> res = typed.get(5, TimeUnit.SECONDS);
+        AiResult<ChatRes> res = typed.poll(5, TimeUnit.SECONDS);
         assertTrue(res.isSuccess());
         assertEquals(200, res.status());
         assertEquals("trace-player-42", res.data().trace());
@@ -189,9 +189,9 @@ class AiClientTest {
         assertEquals("trace-player-42", notifyTrace.get());
 
         // Explicit AiRequest.withContext(...) works from an external entry outside an active thread context
-        CompletableFuture<AiResult<String>> raw = new CompletableFuture<>();
-        client.call(AiRequest.of("/raw", "{\"hello\":1}").withContext("gm-entry"), String.class, raw::complete);
-        assertTrue(raw.get(5, TimeUnit.SECONDS).data().contains("trace-gm-entry"));
+        var raw = new ArrayBlockingQueue<AiResult<String>>(1);
+        client.call(AiRequest.of("/raw", "{\"hello\":1}").withContext("gm-entry"), String.class, raw::add);
+        assertTrue(raw.poll(5, TimeUnit.SECONDS).data().contains("trace-gm-entry"));
 
         // Status mapping
         assertEquals(AI_OVERLOADED, callWithCtx("gm", "/busy", "{}", String.class).code());
@@ -228,49 +228,49 @@ class AiClientTest {
                 .timeout(Duration.ofSeconds(5))
                 .build();
 
-        CompletableFuture<AiResult<String>> first = new CompletableFuture<>();
-        AiCall call1 = client.call("/slow", "{}", String.class, first::complete);
+        var first = new ArrayBlockingQueue<AiResult<String>>(1);
+        AiCall call1 = client.call("/slow", "{}", String.class, first::add);
         assertTrue(firstArrived.await(5, TimeUnit.SECONDS));
         assertEquals(1, client.inFlight());
 
         Thread caller = Thread.currentThread();
         AtomicReference<Thread> rejectThread = new AtomicReference<>();
-        CompletableFuture<AiResult<String>> overloaded = new CompletableFuture<>();
+        var overloaded = new ArrayBlockingQueue<AiResult<String>>(1);
         client.call("/slow", "{}", String.class, r -> {
             rejectThread.set(Thread.currentThread());
-            overloaded.complete(r);
+            overloaded.add(r);
         });
-        assertEquals(AI_OVERLOADED, overloaded.get(5, TimeUnit.SECONDS).code());
+        assertEquals(AI_OVERLOADED, overloaded.poll(5, TimeUnit.SECONDS).code());
         assertNotEquals(caller, rejectThread.get());
 
         assertTrue(call1.cancel());
         assertFalse(call1.cancel());
-        assertEquals(AI_CANCELLED, first.get(5, TimeUnit.SECONDS).code());
+        assertEquals(AI_CANCELLED, first.poll(5, TimeUnit.SECONDS).code());
         assertEquals(0, client.inFlight());
 
-        CompletableFuture<AiResult<String>> timedOut = new CompletableFuture<>();
-        client.call(AiRequest.of("/slow", "{}").withTimeout(Duration.ofMillis(120)), String.class, timedOut::complete);
-        assertEquals(AI_TIMEOUT, timedOut.get(5, TimeUnit.SECONDS).code());
+        var timedOut = new ArrayBlockingQueue<AiResult<String>>(1);
+        client.call(AiRequest.of("/slow", "{}").withTimeout(Duration.ofMillis(120)), String.class, timedOut::add);
+        assertEquals(AI_TIMEOUT, timedOut.poll(5, TimeUnit.SECONDS).code());
 
         // Unary call where server flushes HTTP 200 headers immediately then hangs mid-body MUST time out and free slot
         try (AiClient bodyStallClient = AiClient.builder("http://127.0.0.1:" + ssePort)
                 .maxInFlight(1)
                 .timeout(Duration.ofMillis(150))
                 .build()) {
-            CompletableFuture<AiResult<String>> stalledBody = new CompletableFuture<>();
-            bodyStallClient.call("/hang", "{}", String.class, stalledBody::complete);
-            assertEquals(AI_TIMEOUT, stalledBody.get(5, TimeUnit.SECONDS).code());
+            var stalledBody = new ArrayBlockingQueue<AiResult<String>>(1);
+            bodyStallClient.call("/hang", "{}", String.class, stalledBody::add);
+            assertEquals(AI_TIMEOUT, stalledBody.poll(5, TimeUnit.SECONDS).code());
             assertEquals(0, bodyStallClient.inFlight(), "Post-header body timeout must release inFlight slot");
         }
 
-        CompletableFuture<AiResult<String>> aborted = new CompletableFuture<>();
-        client.call("/slow", "{}", String.class, aborted::complete);
+        var aborted = new ArrayBlockingQueue<AiResult<String>>(1);
+        client.call("/slow", "{}", String.class, aborted::add);
         client.close();
-        assertEquals(AI_CLOSED, aborted.get(5, TimeUnit.SECONDS).code());
+        assertEquals(AI_CLOSED, aborted.poll(5, TimeUnit.SECONDS).code());
 
-        CompletableFuture<AiResult<String>> afterClose = new CompletableFuture<>();
-        client.call("/slow", "{}", String.class, afterClose::complete);
-        assertEquals(AI_CLOSED, afterClose.get(5, TimeUnit.SECONDS).code());
+        var afterClose = new ArrayBlockingQueue<AiResult<String>>(1);
+        client.call("/slow", "{}", String.class, afterClose::add);
+        assertEquals(AI_CLOSED, afterClose.poll(5, TimeUnit.SECONDS).code());
         assertEquals(WriteStatus.INACTIVE, client.notify("/slow", "{}"));
         releaseServer.countDown();
     }
@@ -327,9 +327,9 @@ class AiClientTest {
         holdNotify.countDown();
 
         List<String> tokens = Collections.synchronizedList(new ArrayList<>());
-        CompletableFuture<AiResult<Void>> streamDone = new CompletableFuture<>();
-        client.stream("/sse-two", "{}", ev -> tokens.add(ev.data()), streamDone::complete);
-        assertEquals(SUCCESS, streamDone.get(5, TimeUnit.SECONDS).code());
+        var streamDone = new ArrayBlockingQueue<AiResult<Void>>(1);
+        client.stream("/sse-two", "{}", ev -> tokens.add(ev.data()), streamDone::add);
+        assertEquals(SUCCESS, streamDone.poll(5, TimeUnit.SECONDS).code());
         assertEquals(List.of("A", "B"), tokens);
     }
 
@@ -342,9 +342,9 @@ class AiClientTest {
             AiClient a = AiClient.builder("http://127.0.0.1:" + httpServer.port()).bootstrap(bootstrap).build();
             AiClient b = AiClient.builder("http://127.0.0.1:" + httpServer.port()).bootstrap(bootstrap).build();
             a.close();
-            CompletableFuture<AiResult<String>> res = new CompletableFuture<>();
-            b.call("/ping", "{}", String.class, res::complete);
-            assertEquals("pong", res.get(5, TimeUnit.SECONDS).data());
+            var res = new ArrayBlockingQueue<AiResult<String>>(1);
+            b.call("/ping", "{}", String.class, res::add);
+            assertEquals("pong", res.poll(5, TimeUnit.SECONDS).data());
             b.close();
 
             Bootstrap withHandler = new Bootstrap().group(shared).handler(new ChannelInitializer<>() {
@@ -412,21 +412,21 @@ class AiClientTest {
 
         // 1. Typed SSE stream decodes DTOs off-route and skips bare data: [DONE]
         List<DeltaChunk> chunks = Collections.synchronizedList(new ArrayList<>());
-        CompletableFuture<AiResult<Void>> typedDone = new CompletableFuture<>();
-        client.stream("/typed-sse", "{}", DeltaChunk.class, chunks::add, typedDone::complete);
-        assertEquals(SUCCESS, typedDone.get(5, TimeUnit.SECONDS).code());
+        var typedDone = new ArrayBlockingQueue<AiResult<Void>>(1);
+        client.stream("/typed-sse", "{}", DeltaChunk.class, chunks::add, typedDone::add);
+        assertEquals(SUCCESS, typedDone.poll(5, TimeUnit.SECONDS).code());
         assertEquals(List.of(new DeltaChunk("Hello ", 1), new DeltaChunk("world", 2)), chunks);
 
         // 2. Malformed JSON in typed SSE fails cleanly with AI_PROTOCOL_ERROR
-        CompletableFuture<AiResult<Void>> badJsonDone = new CompletableFuture<>();
-        client.stream("/bad-typed-sse", "{}", DeltaChunk.class, c -> {}, badJsonDone::complete);
-        assertEquals(AI_PROTOCOL_ERROR, badJsonDone.get(5, TimeUnit.SECONDS).code());
+        var badJsonDone = new ArrayBlockingQueue<AiResult<Void>>(1);
+        client.stream("/bad-typed-sse", "{}", DeltaChunk.class, c -> {}, badJsonDone::add);
+        assertEquals(AI_PROTOCOL_ERROR, badJsonDone.poll(5, TimeUnit.SECONDS).code());
 
         // 3. Backpressure (> STREAM_HIGH_WATER 64 events while slow route consumer pauses) delivers all 160 in order
         CountDownLatch unblockConsumer = new CountDownLatch(1);
         CountDownLatch firstBlocked = new CountDownLatch(1);
         List<Integer> seqs = Collections.synchronizedList(new ArrayList<>());
-        CompletableFuture<AiResult<Void>> bpDone = new CompletableFuture<>();
+        var bpDone = new ArrayBlockingQueue<AiResult<Void>>(1);
         client.stream("/many-sse", "{}", DeltaChunk.class, chunk -> {
             if (chunk.seq() == 0) {
                 firstBlocked.countDown();
@@ -435,11 +435,11 @@ class AiClientTest {
                 } catch (InterruptedException ignored) {}
             }
             seqs.add(chunk.seq());
-        }, bpDone::complete);
+        }, bpDone::add);
         assertTrue(firstBlocked.await(5, TimeUnit.SECONDS));
         Thread.sleep(50);
         unblockConsumer.countDown();
-        assertEquals(SUCCESS, bpDone.get(5, TimeUnit.SECONDS).code());
+        assertEquals(SUCCESS, bpDone.poll(5, TimeUnit.SECONDS).code());
         assertEquals(160, seqs.size());
         for (int i = 0; i < 160; i++) assertEquals(i, seqs.get(i));
 
@@ -447,9 +447,9 @@ class AiClientTest {
         try (AiClient byteCapped = AiClient.builder("http://127.0.0.1:" + httpServer.port())
                 .maxStreamBytes(128)
                 .build()) {
-            CompletableFuture<AiResult<Void>> cappedDone = new CompletableFuture<>();
-            byteCapped.stream("/many-sse", "{}", ev -> {}, cappedDone::complete);
-            assertEquals(AI_PROTOCOL_ERROR, cappedDone.get(5, TimeUnit.SECONDS).code());
+            var cappedDone = new ArrayBlockingQueue<AiResult<Void>>(1);
+            byteCapped.stream("/many-sse", "{}", ev -> {}, cappedDone::add);
+            assertEquals(AI_PROTOCOL_ERROR, cappedDone.poll(5, TimeUnit.SECONDS).code());
         }
 
         // 5. In-flight notify() is aborted cleanly on close() and releases notifyInFlight immediately
@@ -474,28 +474,28 @@ class AiClientTest {
         // 1. Incremental delivery
         CountDownLatch firstEventSeen = new CountDownLatch(1);
         List<AiStreamEvent> received = Collections.synchronizedList(new ArrayList<>());
-        CompletableFuture<AiResult<Void>> done = new CompletableFuture<>();
+        var done = new ArrayBlockingQueue<AiResult<Void>>(1);
         client.stream("/stream", "{}", new AiStreamListener() {
             @Override public void onEvent(AiStreamEvent event) {
                 received.add(event);
                 firstEventSeen.countDown();
             }
-            @Override public void onComplete(AiResult<Void> result) { done.complete(result); }
+            @Override public void onComplete(AiResult<Void> result) { done.add(result); }
         });
         assertTrue(firstEventSeen.await(5, TimeUnit.SECONDS), "First SSE chunk must arrive incrementally");
         assertEquals(1, received.size());
         assertEquals(new AiStreamEvent("token", "你", "1"), received.get(0));
-        assertFalse(done.isDone());
+        assertTrue(done.isEmpty());
         sendSecondChunk.countDown();
-        assertEquals(SUCCESS, done.get(5, TimeUnit.SECONDS).code());
+        assertEquals(SUCCESS, done.poll(5, TimeUnit.SECONDS).code());
         assertEquals(2, received.size());
         assertEquals(new AiStreamEvent("token", "好", "2"), received.get(1));
 
         // 2. Mid-stream SSE event: error after HTTP 200 headers fails stream with AI_UNAVAILABLE
         List<String> partialBeforeErr = Collections.synchronizedList(new ArrayList<>());
-        CompletableFuture<AiResult<Void>> midErr = new CompletableFuture<>();
-        client.stream("/mid-error", "{}", ev -> partialBeforeErr.add(ev.data()), midErr::complete);
-        AiResult<Void> midErrRes = midErr.get(5, TimeUnit.SECONDS);
+        var midErr = new ArrayBlockingQueue<AiResult<Void>>(1);
+        client.stream("/mid-error", "{}", ev -> partialBeforeErr.add(ev.data()), midErr::add);
+        AiResult<Void> midErrRes = midErr.poll(5, TimeUnit.SECONDS);
         assertEquals(AI_UNAVAILABLE, midErrRes.code());
         assertEquals(200, midErrRes.status());
         assertEquals("upstream quota exhausted", midErrRes.message());
@@ -503,51 +503,51 @@ class AiClientTest {
 
         // 3. Cancel mid-stream
         CountDownLatch firstHangEvent = new CountDownLatch(1);
-        CompletableFuture<AiResult<Void>> cancelled = new CompletableFuture<>();
+        var cancelled = new ArrayBlockingQueue<AiResult<Void>>(1);
         AiCall streamCall = client.stream("/hang", "{}", new AiStreamListener() {
             @Override public void onEvent(AiStreamEvent event) { firstHangEvent.countDown(); }
-            @Override public void onComplete(AiResult<Void> result) { cancelled.complete(result); }
+            @Override public void onComplete(AiResult<Void> result) { cancelled.add(result); }
         });
         assertTrue(firstHangEvent.await(5, TimeUnit.SECONDS));
         assertTrue(streamCall.cancel());
-        assertEquals(AI_CANCELLED, cancelled.get(5, TimeUnit.SECONDS).code());
+        assertEquals(AI_CANCELLED, cancelled.poll(5, TimeUnit.SECONDS).code());
 
         // 4. Stream total-duration timeout
-        CompletableFuture<AiResult<Void>> timedOut = new CompletableFuture<>();
+        var timedOut = new ArrayBlockingQueue<AiResult<Void>>(1);
         client.stream(AiRequest.of("/hang", "{}").withTimeout(Duration.ofMillis(150)), new AiStreamListener() {
             @Override public void onEvent(AiStreamEvent event) {}
-            @Override public void onComplete(AiResult<Void> result) { timedOut.complete(result); }
+            @Override public void onComplete(AiResult<Void> result) { timedOut.add(result); }
         });
-        assertEquals(AI_TIMEOUT, timedOut.get(5, TimeUnit.SECONDS).code());
+        assertEquals(AI_TIMEOUT, timedOut.poll(5, TimeUnit.SECONDS).code());
 
         // 5. Non-2xx SSE error surfaces HTTP status & code cleanly
-        CompletableFuture<AiResult<Void>> err = new CompletableFuture<>();
+        var err = new ArrayBlockingQueue<AiResult<Void>>(1);
         client.stream("/rate-limit", "{}", new AiStreamListener() {
             @Override public void onEvent(AiStreamEvent event) {}
-            @Override public void onComplete(AiResult<Void> result) { err.complete(result); }
+            @Override public void onComplete(AiResult<Void> result) { err.add(result); }
         });
-        AiResult<Void> errRes = err.get(5, TimeUnit.SECONDS);
+        AiResult<Void> errRes = err.poll(5, TimeUnit.SECONDS);
         assertEquals(AI_OVERLOADED, errRes.code());
         assertEquals(429, errRes.status());
 
         // 6. SSE idleTimeout
         List<AiStreamEvent> trickle = Collections.synchronizedList(new ArrayList<>());
-        CompletableFuture<AiResult<Void>> trickleDone = new CompletableFuture<>();
+        var trickleDone = new ArrayBlockingQueue<AiResult<Void>>(1);
         client.stream(AiRequest.of("/trickle", "{}").withTimeout(Duration.ofSeconds(5))
                 .withIdleTimeout(Duration.ofMillis(250)), new AiStreamListener() {
             @Override public void onEvent(AiStreamEvent event) { trickle.add(event); }
-            @Override public void onComplete(AiResult<Void> result) { trickleDone.complete(result); }
+            @Override public void onComplete(AiResult<Void> result) { trickleDone.add(result); }
         });
-        assertEquals(SUCCESS, trickleDone.get(5, TimeUnit.SECONDS).code());
+        assertEquals(SUCCESS, trickleDone.poll(5, TimeUnit.SECONDS).code());
         assertEquals(4, trickle.size());
 
-        CompletableFuture<AiResult<Void>> idleTimedOut = new CompletableFuture<>();
+        var idleTimedOut = new ArrayBlockingQueue<AiResult<Void>>(1);
         client.stream(AiRequest.of("/hang", "{}").withTimeout(Duration.ofSeconds(5))
                 .withIdleTimeout(Duration.ofMillis(150)), new AiStreamListener() {
             @Override public void onEvent(AiStreamEvent event) {}
-            @Override public void onComplete(AiResult<Void> result) { idleTimedOut.complete(result); }
+            @Override public void onComplete(AiResult<Void> result) { idleTimedOut.add(result); }
         });
-        assertEquals(AI_TIMEOUT, idleTimedOut.get(5, TimeUnit.SECONDS).code());
+        assertEquals(AI_TIMEOUT, idleTimedOut.poll(5, TimeUnit.SECONDS).code());
         holdForever.countDown();
     }
 
@@ -562,17 +562,17 @@ class AiClientTest {
 
         client = AiClient.builder("http://127.0.0.1:" + httpServer.port() + "/api").build();
 
-        CompletableFuture<AiResult<String>> getRes = new CompletableFuture<>();
-        client.call(AiRequest.get("/jobs/42").withQuery("tag", "铁匠 A"), String.class, getRes::complete);
-        assertEquals("GET:/api/jobs/42?tag=%E9%93%81%E5%8C%A0%20A:", getRes.get(5, TimeUnit.SECONDS).data());
+        var getRes = new ArrayBlockingQueue<AiResult<String>>(1);
+        client.call(AiRequest.get("/jobs/42").withQuery("tag", "铁匠 A"), String.class, getRes::add);
+        assertEquals("GET:/api/jobs/42?tag=%E9%93%81%E5%8C%A0%20A:", getRes.poll(5, TimeUnit.SECONDS).data());
 
-        CompletableFuture<AiResult<String>> delRes = new CompletableFuture<>();
-        client.call(AiRequest.delete("/sessions/" + AiRequest.encodeSegment("npc:2:1001")), String.class, delRes::complete);
-        assertEquals("DELETE:/api/sessions/npc%3A2%3A1001:", delRes.get(5, TimeUnit.SECONDS).data());
+        var delRes = new ArrayBlockingQueue<AiResult<String>>(1);
+        client.call(AiRequest.delete("/sessions/" + AiRequest.encodeSegment("npc:2:1001")), String.class, delRes::add);
+        assertEquals("DELETE:/api/sessions/npc%3A2%3A1001:", delRes.poll(5, TimeUnit.SECONDS).data());
 
-        CompletableFuture<AiResult<String>> putRes = new CompletableFuture<>();
-        client.call(AiRequest.of("/config", "{\"k\":1}").withMethod("PUT"), String.class, putRes::complete);
-        assertEquals("PUT:/api/config:{\"k\":1}", putRes.get(5, TimeUnit.SECONDS).data());
+        var putRes = new ArrayBlockingQueue<AiResult<String>>(1);
+        client.call(AiRequest.of("/config", "{\"k\":1}").withMethod("PUT"), String.class, putRes::add);
+        assertEquals("PUT:/api/config:{\"k\":1}", putRes.poll(5, TimeUnit.SECONDS).data());
 
         assertThrows(IllegalArgumentException.class,
                 () -> client.call("http://bad path with spaces", "{}", String.class, r -> {}));
@@ -604,22 +604,22 @@ class AiClientTest {
                 .build();
 
         // Custom Accept and custom Content-Type replace defaults without sending duplicate headers
-        CompletableFuture<AiResult<String>> plainText = new CompletableFuture<>();
+        var plainText = new ArrayBlockingQueue<AiResult<String>>(1);
         client.call(AiRequest.of("/ok", "raw-text").withHeader("Content-Type", "text/plain; charset=UTF-8"),
-                String.class, plainText::complete);
-        assertEquals("ok", plainText.get(5, TimeUnit.SECONDS).data());
+                String.class, plainText::add);
+        assertEquals("ok", plainText.poll(5, TimeUnit.SECONDS).data());
         assertEquals(List.of("application/vnd.game+json"), seenAcceptHeaders.get());
         assertEquals(List.of("text/plain; charset=UTF-8"), seenContentTypes.get());
 
         AiResult<String> tooBig = callSync("/huge", "{}", String.class);
         assertEquals(AI_PROTOCOL_ERROR, tooBig.code());
 
-        CompletableFuture<AiResult<Void>> sseTooBig = new CompletableFuture<>();
+        var sseTooBig = new ArrayBlockingQueue<AiResult<Void>>(1);
         client.stream("/huge-sse", "{}", new AiStreamListener() {
             @Override public void onEvent(AiStreamEvent event) {}
-            @Override public void onComplete(AiResult<Void> result) { sseTooBig.complete(result); }
+            @Override public void onComplete(AiResult<Void> result) { sseTooBig.add(result); }
         });
-        assertEquals(AI_PROTOCOL_ERROR, sseTooBig.get(5, TimeUnit.SECONDS).code());
+        assertEquals(AI_PROTOCOL_ERROR, sseTooBig.poll(5, TimeUnit.SECONDS).code());
     }
 
     @Test void propagatesTimeoutHeaderAndUsesByteCodecFastPath() throws Exception {
@@ -662,10 +662,10 @@ class AiClientTest {
         AiResult<ChatRes> r1 = callSync("/chat", new ChatReq(1L, "hi"), ChatRes.class);
         assertEquals("fast", r1.data().reply());
 
-        CompletableFuture<AiResult<ChatRes>> r2Future = new CompletableFuture<>();
+        var r2 = new ArrayBlockingQueue<AiResult<ChatRes>>(1);
         client.call(AiRequest.of("/chat", new ChatReq(1L, "fast")).withTimeout(Duration.ofMillis(1200)),
-                ChatRes.class, r2Future::complete);
-        assertEquals("fast", r2Future.get(5, TimeUnit.SECONDS).data().reply());
+                ChatRes.class, r2::add);
+        assertEquals("fast", r2.poll(5, TimeUnit.SECONDS).data().reply());
 
         assertEquals(List.of("4500", "1200"), seenTimeouts);
         assertEquals(2, byteEncodes.get());
@@ -676,9 +676,9 @@ class AiClientTest {
         try (AiClient noHeaderClient = AiClient.builder("http://127.0.0.1:" + httpServer.port())
                 .timeoutHeader(null)
                 .build()) {
-            CompletableFuture<AiResult<ChatRes>> r3 = new CompletableFuture<>();
-            noHeaderClient.call("/chat", new ChatReq(1L, "plain"), ChatRes.class, r3::complete);
-            assertEquals("fast", r3.get(5, TimeUnit.SECONDS).data().reply());
+            var r3 = new ArrayBlockingQueue<AiResult<ChatRes>>(1);
+            noHeaderClient.call("/chat", new ChatReq(1L, "plain"), ChatRes.class, r3::add);
+            assertEquals("fast", r3.poll(5, TimeUnit.SECONDS).data().reply());
         }
         assertEquals("<absent>", seenTimeouts.get(2));
     }
@@ -707,9 +707,9 @@ class AiClientTest {
         httpServer = NetworkServer.start(new InetSocketAddress("127.0.0.1", 0),
                 HttpInitializer.http().handler(exchange -> respond(exchange, HttpResponseStatus.OK, "{\"error\":\"busy\"}")).build());
         client = AiClient.builder("http://127.0.0.1:" + httpServer.port()).build();
-        CompletableFuture<AiResult<Void>> done = new CompletableFuture<>();
-        client.stream("/stream", "{}", ev -> {}, done::complete);
-        AiResult<Void> result = done.get(5, TimeUnit.SECONDS);
+        var done = new ArrayBlockingQueue<AiResult<Void>>(1);
+        client.stream("/stream", "{}", ev -> {}, done::add);
+        AiResult<Void> result = done.poll(5, TimeUnit.SECONDS);
         assertEquals(AI_PROTOCOL_ERROR, result.code());
         assertEquals(200, result.status());
     }
@@ -723,7 +723,8 @@ class AiClientTest {
                     sockets.add(exchange.remoteAddress());
                     switch (exchange.path()) {
                         case "/stream" -> {
-                            String sse = "data: " + large + "\n\ndata: {\"reply\":\"last\"}\n\n";
+                            String sse = "data: " + large + "\n\ndata: {\"reply\":\"mid\"}\n\n"
+                                    + "data: " + large + "\n\ndata: {\"reply\":\"last\"}\n\n";
                             FullHttpResponse response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK,
                                     Unpooled.copiedBuffer(sse, StandardCharsets.UTF_8));
                             response.headers().set(HttpHeaderNames.CONTENT_TYPE, "Text/Event-Stream; charset=utf-8");
@@ -752,13 +753,13 @@ class AiClientTest {
         };
         client = AiClient.builder("http://127.0.0.1:" + httpServer.port())
                 .bootstrap(new Bootstrap().group(sseGroup)).codec(tracking).build();
-        CompletableFuture<AiResult<ChatRes>> first = new CompletableFuture<>();
-        AiCall pending = client.call("/large", "{}", ChatRes.class, first::complete);
+        var first = new ArrayBlockingQueue<AiResult<ChatRes>>(1);
+        AiCall pending = client.call("/large", "{}", ChatRes.class, first::add);
         try {
             assertTrue(decoding.await(3, TimeUnit.SECONDS));
             assertEquals("ok", callSync("/fast", "{}", String.class).data());
             assertTrue(pending.cancel());
-            assertEquals(AI_CANCELLED, first.get(5, TimeUnit.SECONDS).code());
+            assertEquals(AI_CANCELLED, first.poll(5, TimeUnit.SECONDS).code());
             assertEquals("ok", callSync("/next", "{}", String.class).data());
             assertEquals(1, sockets.stream().distinct().count());
         } finally {
@@ -766,11 +767,11 @@ class AiClientTest {
         }
         assertEquals(large, callSync("/large", "{}", String.class).data());
         List<Integer> lengths = new ArrayList<>();
-        CompletableFuture<AiResult<Void>> done = new CompletableFuture<>();
+        var done = new ArrayBlockingQueue<AiResult<Void>>(1);
         client.stream(AiRequest.of("/stream", "{}").withIdleTimeout(Duration.ofMillis(250)),
-                ChatRes.class, event -> lengths.add(event.reply().length()), done::complete);
-        assertEquals(SUCCESS, done.get(5, TimeUnit.SECONDS).code());
-        assertEquals(List.of(80_000, 4), lengths);
+                ChatRes.class, event -> lengths.add(event.reply().length()), done::add);
+        assertEquals(SUCCESS, done.poll(5, TimeUnit.SECONDS).code());
+        assertEquals(List.of(80_000, 3, 80_000, 4), lengths);
     }
 
     @Test void resolvesHostPerNewConnectionInsteadOfCachingAtBuild() throws Exception {
@@ -826,15 +827,15 @@ class AiClientTest {
     }
 
     private <T> AiResult<T> callSync(String path, Object body, Class<T> type) throws Exception {
-        CompletableFuture<AiResult<T>> f = new CompletableFuture<>();
-        client.call(path, body, type, f::complete);
-        return f.get(5, TimeUnit.SECONDS);
+        var f = new ArrayBlockingQueue<AiResult<T>>(1);
+        client.call(path, body, type, f::add);
+        return f.poll(5, TimeUnit.SECONDS);
     }
 
     private <T> AiResult<T> callWithCtx(Object ctx, String path, Object body, Class<T> type) throws Exception {
-        CompletableFuture<AiResult<T>> f = new CompletableFuture<>();
-        client.call(AiRequest.of(path, body).withContext(ctx), type, f::complete);
-        return f.get(5, TimeUnit.SECONDS);
+        var f = new ArrayBlockingQueue<AiResult<T>>(1);
+        client.call(AiRequest.of(path, body).withContext(ctx), type, f::add);
+        return f.poll(5, TimeUnit.SECONDS);
     }
 
     private static void respond(cn.managame.network.http.HttpExchange exchange, HttpResponseStatus status, String body) {

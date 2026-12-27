@@ -54,10 +54,10 @@ public class RepositoryBenchmark {
         guilds = fixture.guilds();
         items = fixture.items();
         for (int i = 0; i < PLAYERS; i++) {
-            ids[i] = (long) i;
+            ids[i] = (long) i + 1;
             groupKeys[i] = GroupKeys.of((long) i);
-            players.insert(new Player(i));
-            for (int slot = 0; slot < SLOTS; slot++) items.insert(new Item((long) i * SLOTS + slot, i, slot));
+            players.insert(new Player(i + 1));
+            for (int slot = 0; slot < SLOTS; slot++) items.insert(new Item((long) i * SLOTS + slot + 1, i, slot));
         }
         fixture.data.flush();
         for (int i = 0; i < PLAYERS; i++) {

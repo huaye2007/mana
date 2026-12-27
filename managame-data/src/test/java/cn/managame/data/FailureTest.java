@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import cn.managame.data.Fixtures.Player;
 import cn.managame.data.Fixtures.Players;
@@ -13,12 +14,18 @@ import cn.managame.data.spi.Change;
 import cn.managame.data.spi.DelegatingEntityMapper;
 import cn.managame.data.spi.EntityType;
 import cn.managame.data.spi.UnknownWriteResultException;
+import java.net.ConnectException;
+import java.sql.SQLException;
+import java.sql.SQLTransientConnectionException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -108,6 +115,61 @@ class FailureTest {
         assertEquals(2, data.stats().entities().getFirst().waiting());
         data.flush();
         assertEquals(List.of("changed"), names());
+    }
+
+    private enum Replacement { COMMITTED, UNKNOWN, REJECTED, REPLACED_AGAIN }
+
+    @Test
+    void aChangeDuringAReplacementDoesNotRepeatACommittedDelete() throws Exception {
+        checkReplacement(Replacement.COMMITTED, DataOperation.UPDATE);
+        checkReplacement(Replacement.UNKNOWN, DataOperation.UPDATE);
+        checkReplacement(Replacement.REJECTED, DataOperation.DELETE_INSERT);
+        checkReplacement(Replacement.REPLACED_AGAIN, DataOperation.DELETE_INSERT);
+    }
+
+    private void checkReplacement(Replacement scenario, DataOperation expected) throws Exception {
+        var entered = new CountDownLatch(1);
+        var resume = new CountDownLatch(1);
+        var operations = new ArrayList<DataOperation>();
+        var stored = new MemoryMapper();
+        var mapper = new DelegatingEntityMapper(stored) {
+            @Override public void write(EntityType type, DataOperation operation, List<? extends Change> batch) throws Exception {
+                operations.add(operation);
+                if (operations.size() == 1) {
+                    entered.countDown();
+                    if (!resume.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("test timeout");
+                    if (scenario == Replacement.REJECTED) throw new IllegalArgumentException("rejected");
+                    stored.failAfterNextWrite = scenario == Replacement.UNKNOWN;
+                }
+                super.write(type, operation, batch);
+            }
+        };
+        try (var game = GameData.builder().repositories(mapper, List.of(Players.class)).errorHandler(new ReportedFailures())
+                .flushInterval(Duration.ofHours(1)).build();
+             var thread = Executors.newSingleThreadExecutor()) {
+            var rows = game.repository(Players.class);
+            stored.put(Player.class, new Player(1, "old"));
+            rows.delete(1L);
+            rows.insert(new Player(1, "new"));
+            var flush = thread.submit(() -> {
+                if (scenario == Replacement.REJECTED || scenario == Replacement.UNKNOWN) assertThrows(DataException.class, game::flush);
+                else game.flush();
+            });
+            try {
+                assertTrue(entered.await(5, TimeUnit.SECONDS));
+                rows.update(1L, player -> player.gold++);
+                if (scenario == Replacement.REPLACED_AGAIN) {
+                    rows.delete(1L);
+                    rows.insert(new Player(1, "again"));
+                }
+            } finally {
+                resume.countDown();
+            }
+            flush.get(5, TimeUnit.SECONDS);
+            game.flush();
+            assertEquals(List.of(DataOperation.DELETE_INSERT, expected), operations, scenario.name());
+            assertEquals(scenario == Replacement.REPLACED_AGAIN ? "again" : "new", stored.rows(Player.class).getFirst().get("name"));
+        }
     }
 
     private void changePlayersDuringFailedInsert() throws Exception {
@@ -232,6 +294,95 @@ class FailureTest {
         data.flush();
         assertEquals(List.of(), names());
         assertEquals(List.of(), reported.all());
+    }
+
+    @Test
+    void anUncertainResultInAJdbcChainOverridesATransientError() {
+        var unknown = new UnknownWriteResultException(new ConnectException());
+        var connection = new SQLTransientConnectionException();
+        connection.setNextException(new SQLException(unknown));
+        var mapper = new DelegatingEntityMapper(new MemoryMapper()) {
+            @Override public void write(EntityType type, DataOperation operation, List<? extends Change> batch) throws Exception {
+                throw connection;
+            }
+            @Override public boolean isRetryable(Throwable failure) { return true; }
+        };
+        try (var other = GameData.builder().repositories(mapper, List.of(Players.class)).errorHandler(reported)
+                .flushInterval(Duration.ofHours(1)).build()) {
+            other.repository(Players.class).insert(new Player(1, "ann"));
+            other.repository(Players.class).insert(new Player(2, "bob"));
+            assertThrows(DataException.class, other::flush);
+            assertEquals(1, other.stats().entities().getFirst().failures());
+            assertEquals(2, reported.all().size());
+            assertSame(unknown, reported.all().getFirst().cause());
+        }
+    }
+
+    @Test
+    void shutdownStopsAnActiveEntityRoundBeforeTheNextBatch() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var stored = new MemoryMapper() {
+            @Override public void write(EntityType type, DataOperation operation, List<? extends Change> batch)
+                    throws ConnectException, InterruptedException {
+                entered.countDown();
+                release.await(5, TimeUnit.SECONDS);
+                super.write(type, operation, batch);
+            }
+        };
+        var other = GameData.builder().repositories(stored, List.of(Players.class)).errorHandler(reported)
+                .batchSize(1).flushInterval(Duration.ofMinutes(1)).shutdownTimeout(Duration.ZERO).build();
+        var users = other.repository(Players.class);
+        users.insert(new Player(1, "ann"));
+        users.insert(new Player(2, "bob"));
+        var writing = new FutureTask<Void>(other::flush, null);
+        var closing = new FutureTask<>(() -> assertThrows(DataException.class, other::close));
+        Thread.ofPlatform().start(writing);
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            Thread.ofPlatform().start(closing);
+            Fixtures.awaitClose(other::flushLogs);
+        } finally {
+            release.countDown();
+            other.close();
+        }
+        writing.get(5, TimeUnit.SECONDS);
+        closing.get(5, TimeUnit.SECONDS);
+        assertEquals(1, stored.writes.get());
+        assertEquals(1, reported.all().size());
+        assertEquals(0, other.stats().entities().getFirst().waiting());
+    }
+
+    @Test
+    void closeCountsAnEntityRejectedByAnEarlierRoundWhileClosing() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var stored = new MemoryMapper();
+        stored.badRows = row -> {
+            entered.countDown();
+            try {
+                return release.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                throw new AssertionError(e);
+            }
+        };
+        var other = GameData.builder().repositories(stored, List.of(Players.class)).errorHandler(reported)
+                .flushInterval(Duration.ofMinutes(1)).build();
+        other.repository(Players.class).insert(new Player(1, "ann"));
+        var writing = new FutureTask<>(() -> assertThrows(DataException.class, other::flush));
+        var closing = new FutureTask<>(() -> assertThrows(DataException.class, other::close));
+        Thread.ofPlatform().start(writing);
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            Thread.ofPlatform().start(closing);
+            Fixtures.awaitClose(other::flushLogs);
+        } finally {
+            release.countDown();
+            other.close();
+        }
+        writing.get(5, TimeUnit.SECONDS);
+        assertEquals(DATA_SAVE_FAILED, closing.get(5, TimeUnit.SECONDS).errorCode());
+        assertEquals(1, reported.all().size());
     }
 
     @Test

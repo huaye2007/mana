@@ -88,13 +88,29 @@ data.close();                                            // writes what is left
 - **Fields.** Every instance field that is neither static nor transient is saved, superclass fields first; none may be
   final. How a field is named and stored is the mapper's, and so is making room for it: the MySQL and MongoDB mappers
   create what a table or collection lacks while GameData is built, unless told to leave that to the application.
-- **A no-argument constructor**, which may be private. Loads create the entity with it, so a collection field
-  initialized there is filled again as the same class: `items = new ConcurrentHashMap<>()` loads as a
-  ConcurrentHashMap (`EntityField.valueType()` gives a mapper that type).
+- **A no-argument constructor**, which may be private. Initialize each saved `Map` or `Collection` field with
+  a concurrent implementation, for example `Map<Integer, Long> items = new ConcurrentHashMap<>();`.
+  Use `CopyOnWriteArrayList` for lists and `CopyOnWriteArraySet` or `ConcurrentSkipListSet` for sets.
+  `ConcurrentHashMap.newKeySet()` also works. A map's `keySet()` view cannot accept new elements during loading.
+  `build()` checks the actual values on a sample instance, including inherited fields and collections already
+  present as elements or map values. A null field, ordinary collection or
+  read-only collection fails the build with an `IllegalArgumentException` naming the field and a suggested type.
+  `Collections.synchronized*` wrappers also fail because traversal requires an external lock.
+  Sorted sets are decoded through a list so only the constructor's comparator determines uniqueness.
+  After checking all entities and repositories, GameData prepares log writers before entity mappers, then
+  preloads tables. A duplicate id in a single repository fails preload with `DATA_LOAD_FAILED`.
+  DDL executed by a mapper can remain in effect if a later mapper fails.
 - **Keys.** `@Id`, `@GroupKey` and `@MapKey` fields are integral or String, assigned by the application (there are no
   auto-increment ids, since inserts are written later) and never changed. Several GroupKey or MapKey fields each need a
   distinct `order`: the group key is then `GroupKeys.of(a, b)` in that order, and the map key `MapKeys.of(a, b)`, the
-  values joined by `':'`. With several `@MapKey` fields, `MK` is `String`.
+  values joined by `':'`. Empty parts keep their position, so `MapKeys.of("", "axe")` returns `":axe"`.
+  With several `@MapKey` fields, `MK` is `String`.
+  Prefer constructor-assigned keys without setters. An update callback that changes a key is rejected.
+  The repository restores the keys even if the callback throws. Other fields are not rolled back.
+  Give each entity a nonzero integer or a nonblank string as its `@Id`. An invalid id fails the operation,
+  including when a mapper returns one during an on-demand read or preload. Group and map keys may be zero.
+  When calling a mapper directly, pass the exact boxed type for each id and group key.
+  If `loadGroup` returns a row from a different group, the repository fails the load before caching any rows.
   `GroupRepository` checks `@MapKey` uniqueness in memory. Inserting a duplicate in a group throws
   `IllegalStateException`. Loading a group with duplicate map keys fails with `DATA_LOAD_FAILED`. The annotation
   does not request a database index or unique constraint.
@@ -112,12 +128,18 @@ data.close();                                            // writes what is left
   repository. Each distinct id missing from memory may require its own query. A failed load can be retried.
 - **After changing an entity, record it**: `update(entity)`, or change it through `update(id, change)` /
   `update(groupKey, mapKey, change)`, which cannot forget. A change is written with the state the entity has when its
-  round writes it, read then by a write thread.
-- **Keep an entity's collections thread-safe** (ConcurrentHashMap, CopyOnWriteArrayList), since a write thread may read
-  them while business code changes them. `build` logs a warning for a collection field initialized with a plain
-  java.util class, or not initialized.
-- **One entity at a time.** Every method may be called from any thread, but changes to one entity are the application's
-  to make one at a time, such as on the entity's Route.
+  round writes it, read then by a write thread. The callback runs outside the cache lock. If a read reloads an
+  expired entry before the change is recorded, both update forms keep the changed instance in the cache.
+  Group inserts and deletes also apply to the reloaded group.
+- **Concurrent creation.** If another caller inserts the id while a `getOrCreate` factory runs, its row wins.
+  When the cached miss has expired, an on-demand repository checks pending changes and, if needed, the database again.
+- **Keep collections safe for concurrent traversal.** The writer can read an entity while business code
+  changes it. A batch change such as `putAll` can be partially visible to that writer. `EntityField.set` rejects
+  a non-concurrent collection returned by a codec when loading a field. It does not scan the decoded elements.
+  Custom codecs must preserve concurrent nested values, as must the application when assigning or adding values.
+- **Serialize changes to the same entity or slot.** The application orders all changes to a given entity and all
+  changes to the same group key and map key, even when two ids use the slot in turn. Order `deleteGroup` with
+  all changes to that group. A player's Route can do this for the player's entire bag. Reads may overlap changes.
 - **Get entities by id in each task**, and keep none across tasks, in a session object for instance: an entity unused
   for `cacheExpire` leaves memory, a later `get` loads another instance, and changing the one kept then replaces it,
   losing what was changed on the other.
@@ -128,9 +150,9 @@ data.close();                                            // writes what is left
   later read loads it again, with its changes not yet written laid over what the database returns: the very same
   instances, so a reload never returns older data than memory had.
 - **Whole tables.** A table that fits in memory and is read all the time, such as guilds, registers with
-  `preloadedRepositories(mapper, types)`: build reads it whole through the mapper's `loadTable`, and nothing leaves
-  memory after. An id or group not in memory does not exist, so no read asks the database, and `all()` lists every
-  entity, or group. Changes are written as usual.
+  `preloadedRepositories(mapper, types)`. Build reads it whole through the mapper's `loadTable`. Its entries never
+  expire. An id or group not in memory does not exist, so no read asks the database, and `all()` lists every
+  entity, or group. Deleting the last row removes a preloaded group. A later insert creates a new group map.
 
 ## Skipping loads of new data
 
@@ -198,6 +220,8 @@ Every `flushInterval` (1 second) a round writes what changed since the last one:
   is written as one insert, an insert followed by a delete not at all, and a delete followed by an insert as
   `DELETE_INSERT`, a replacement. A change that cannot follow the waiting one, such as an update of a deleted row,
   throws on the calling thread. A row changed while a round is writing it is written again by the next round.
+  An ordinary update during a successful replacement stays an `UPDATE` in the next round. If the replacement
+  was rejected, the next change still needs to replace the old row.
 - **Types are written in parallel**, each entity type by one of `writeThreads` (4) threads at a time, so the
   changes of a row are written in order. A type's deletes are written first, so a row can take the unique value of one
   deleted in the same round. Changes go to the mapper in batches of `batchSize` (500), one operation per batch.
@@ -212,6 +236,7 @@ Every `flushInterval` (1 second) a round writes what changed since the last one:
 - **Rejected batches.** Try each row separately. A rejected row goes to `DataErrorHandler`. Other batches continue.
 - **Unknown results.** If a write may already have committed and replay could do harm, the mapper or writer
   throws `UnknownWriteResultException`. The entire batch goes to the handler without retry or splitting.
+  The same applies to a wrapped, suppressed or JDBC-chained unknown result, even alongside a transient error.
   Check the destination before trying such a write again.
 - **Final failures.** The handler receives each failed entry once, even when no row succeeded or the retry
   rule itself failed. These entries leave the queue immediately. A long outage can therefore lose data.
@@ -219,9 +244,10 @@ Every `flushInterval` (1 second) a round writes what changed since the last one:
 - **`flush()`** writes pending entity changes and waits for this round. It throws `DataException`
   (`DATA_SAVE_FAILED`) if this round gave up any changes. Logs are independent.
 - **`close()`** refuses new changes and writes what is waiting under the same retry policy. After
-  `shutdownTimeout` (30 seconds) it starts no further writes. It waits for calls already in progress,
-  reports unattempted entries to `DataErrorHandler` and throws `DATA_SAVE_FAILED` if it gave up any entry
-  during close. Stop the business threads first. Logs inserted during close may be left unwritten.
+  `shutdownTimeout` (30 seconds) it starts no further batches or retries, including in a round already running.
+  It waits for calls already in progress and reports unattempted entries to `DataErrorHandler`. It throws
+  `DATA_SAVE_FAILED` for entries given up during close, including those from rounds that started earlier.
+  Previous failures are not counted again. Stop the business threads first. Logs inserted during close may be left unwritten.
 - **A crash** loses changes still in memory. A slow database or an outage can leave more than one interval pending.
 
 The `DataErrorHandler` receives a `DataFailure`: the code (`DATA_SAVE_FAILED`, or `DATA_LOG_SAVE_FAILED` for logs),
@@ -325,9 +351,17 @@ By log repository, with the tag `log` for the log class's name:
 An `EntityMapper` (in `cn.managame.data.spi`) serves the entity types registered with it: `prepare(EntityType)` once
 per type at build, `load` by id or `loadGroup` by group on demand, and `loadTable` at build for preloaded repositories
 (the default implementation throws and fails the build). In `write(type, operation, batch)`, each `Change` gives the
-entity's id and the entity to read. `EntityType` lists the saved fields (`EntityField`: name, type, `valueType`, get,
-set, and the Java field for annotations), the key fields, and makes new instances. Writing a batch again after it
-failed must do no harm: write a batch in one transaction, or every entity idempotently. An UPDATE of an entity whose row
+entity's id and the entity to read. `EntityType` lists the saved fields and keys and creates new instances.
+`EntityField` exposes the Java field, accessors and the decoding type `valueType()`. When preparing a mapping,
+use `initialClass()` for the class of the initial value (null for an uninitialized reference) and `primitiveDefault()`
+for a primitive's boxed default (null for a reference). Both come from the same sample instance.
+`valueType()` resolves inherited collection parameters at build time. For a specialized collection, decode its
+concurrent base type and pass it to `EntityField.set` to populate the constructor's instance.
+Nested `Map`, `List` and `Set` interfaces decode
+into `ConcurrentHashMap`, `CopyOnWriteArrayList` and `CopyOnWriteArraySet` respectively. For example, the
+values of a `Map<String, List<Long>>` decode into `CopyOnWriteArrayList<Long>`.
+
+Use a transaction per batch or write each row idempotently so a retry is safe. An UPDATE of an entity whose row
 is missing may write the row again (MySQL's mapper does) or fail (MongoDB's does). `isRetryable` starts from
 `RetryableFailures.isRetryable`. It checks general JDBC, network and timeout exceptions, including nested and
 suppressed causes. The database adapters recognize their own error codes and driver exceptions. Custom mappers
@@ -374,7 +408,7 @@ Through `System.Logger`, so any backend can take it; see the workspace README.
 
 | Logger | Logs |
 | --- | --- |
-| `cn.managame.data` | INFO: GameData started (its repositories, interval and write threads), each table preloaded with its rows and time, and closed. DEBUG: each repository, each write round that had something to do (written, dropped, time). WARNING: an entity collection that is not thread-safe; an immediate retry with the cause. ERROR: a round or a DataErrorHandler that failed. |
+| `cn.managame.data` | INFO: GameData started (its repositories, interval and write threads), each table preloaded with its rows and time, and closed. DEBUG: each repository, each write round that had something to do (written, dropped, time). WARNING: an immediate retry with the cause. ERROR: a round or a DataErrorHandler that failed. |
 
 ## Build and test
 

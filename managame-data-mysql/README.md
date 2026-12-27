@@ -33,8 +33,20 @@ public class Player {
   mappers, `JsonCodec` and `ColumnCodec` in `cn.managame.data.mysql`.
 - The primitives, their boxes, String, char and byte[] are columns of their own. Anything else (collections, maps,
   objects, enums) is a JSON column through the `JsonCodec` given to the mapper or writer, which the application
-  provides, for example over Jackson; a JSON column decodes into the class its field is initialized with. A field the
-  application wants kept otherwise gets a codec of its own, see [Fields kept your way](#fields-kept-your-way).
+  provides, for example over Jackson. The codec receives the decoding type from `EntityField.valueType()`.
+  For `Scores extends ConcurrentHashMap<String, Integer>`, the codec reads a `ConcurrentHashMap<String, Integer>`
+  and `EntityField.set` fills the initialized `Scores` instance.
+  For a sorted set field the JSON codec receives a list type. Keep all elements until the entity's
+  comparator can decide which ones are distinct.
+- Initialize each map and collection field on entities and table logs with a concurrent implementation.
+  A null, ordinary or read-only collection, or a synchronized wrapper, fails the build. Custom codecs must
+  return concurrent collections as well. A plain collection returned by a custom `JsonCodec` or `ColumnCodec`
+  fails the load before the row enters the cache. For large lists a codec can decode into a temporary list and
+  construct a `CopyOnWriteArrayList` once. `ConcurrentHashMap` cannot hold null values. Check existing JSON before
+  upgrading. For a field-specific codec see [Fields kept your way](#fields-kept-your-way).
+- When encoding a `CopyOnWriteArrayList`, iterate over it. A concurrent `clear()` can invalidate every
+  index after a serializer reads `size()`. The [Jackson example](src/test/java/cn/managame/data/mysql/Fixtures.java)
+  registers an iterator-based serializer on the application's `ObjectMapper`, including for nested lists.
 - A column that is NULL leaves its field as the entity's constructor made it, so a field added to a class reads, in the
   rows stored before, as a new entity has it.
 - A class without `@Table` fails the build with `IllegalArgumentException`, and a JSON field without a codec with
@@ -50,9 +62,18 @@ added to one, needs no SQL written by hand:
 - **A non-unique index for group loads** on the `@GroupKey` columns alone, in annotation order. An existing index
   that starts with all group columns already supports these lookups.
 
-An existing table needs a primary or unique key on the full `@Id` column alone. A compound key or a unique
+An existing table needs a `NOT NULL` id and a primary or unique key on the full `@Id` column alone. A compound key or a unique
 index on a string prefix is insufficient. Missing ids, missing uniqueness or unreadable index metadata fail the build with
 `DATA_LOAD_FAILED`, including with `createMissing(false)`. Populate unique ids and add the constraint before starting.
+
+Before upgrading, make `@GroupKey` and `@MapKey` columns `NOT NULL` as well. Every Java primitive field
+in an entity or a log base table requires a non-null SQL `DEFAULT`, including primitive ids and keys.
+New columns use the constructor value unless `@Column(defaultValue = ...)` specifies another value.
+The check accepts an existing non-null default even if it differs. Missing defaults fail startup, including
+with `createMissing(false)`. The framework leaves existing columns unchanged.
+
+`DEFAULT 0` on a numeric id is a schema placeholder. Supply a valid id on every insert, including direct SQL.
+Fix zero or blank ids before loading existing rows. Only preloaded tables are scanned at startup.
 
 The mapper also checks the SQL types of `@Id` and `@GroupKey` during startup, even with `createMissing(false)`.
 Integer fields require integer columns. A numeric lookup on a text column could otherwise match both `'1'`
@@ -142,8 +163,9 @@ rows use the shorter statement. Larger batches use up to 100 rows per statement.
 
 - **Each batch runs in one transaction.** A rejected statement rolls back before the writer tries smaller batches.
   Each retry preserves the original operation, including INSERT. If the commit result is unknown, the writer
-  reports each entry with `UnknownWriteResultException` without replaying the batch. A connection close failure
-  after an acknowledged commit does not repeat the write. In a replacement batch all deletes
+  reports each entry with `UnknownWriteResultException` without replaying the batch. This includes an unchecked
+  exception from a connection wrapper during `commit()`. After an acknowledged commit, failures restoring
+  auto-commit or closing the connection only generate a warning. In a replacement batch all deletes
   precede all inserts in one transaction. Replacements also respect `batchSize`. An application-defined
   unique index on group and slot can reject a swap split across batches or retried one row at a time.
 - **INSERT** uses a JDBC batch. With `rewriteBatchedStatements=true`, the driver can combine the rows.
@@ -153,14 +175,14 @@ rows use the shorter statement. Larger batches use up to 100 rows per statement.
   [VALUES ROW](https://dev.mysql.com/doc/refman/8.0/en/values.html) by id for batches of eight or more integer or
   long ids. Each statement updates up to 100 rows. For other cases the mapper
   batches `UPDATE ... WHERE id = ?`. When counts are uncertain, the mapper checks ids in batches and inserts missing
-  rows in the same transaction. A unique value owned by another id causes a conflict.
+  rows in the same transaction, reusing the values encoded before the transaction. For types with only key fields,
+  an update checks which ids exist and inserts only the missing rows. A unique value owned by another id causes a conflict.
 - **DELETE** uses one id or a batch of `IN` statements of up to 100 ids each.
 - The mapper normally reads index metadata once per table at startup. Rebuild it after changing the indexes.
-- **What is tried again.** Transient failures include a lost or refused connection, a timeout, a deadlock (1213),
-  a lock wait (1205), a read-only server (errors
-  1290, 1792, 1836), the disk or a table full (1021, 1114), out of memory or resources (1037, 1038, 1041), the user's
-  connections or resources used up (1203, 1226) and a statement killed (1317). Retry the batch once immediately
-  for these failures before commit or a definite rollback. A rejected batch is split into individual writes.
+- **What is tried again.** JDBC exception types identify connection failures, timeouts and rollbacks.
+  Retry once before commit for these failures. At commit only `SQLTransactionRollbackException` permits a retry.
+  A plain `SQLException` (including some read-only errors) does not signal a transient failure. If it occurs at
+  commit, report an unknown result without replay. Schema checks use metadata. A rejected batch is split into individual writes.
   Final failures go to `DataErrorHandler` in the same round.
   `MysqlLogWriter` uses the same rules, including the protection against duplicate logs after a lost commit reply.
 - Keep the pool larger than GameData's `writeThreads` plus the loads that run at once.
@@ -203,9 +225,12 @@ public class ItemLog {
 
 - A log class follows the entity rules (fields not final, a no-argument constructor), without keys.
 - `@PartitionKey` splits the table: VALUE uses an integral or String field as the suffix, DAY, MONTH and YEAR format
-  epoch milliseconds in the writer's partition zone (UTC by default). A partition table missing when its first logs
-  arrive is created with `CREATE TABLE IF NOT EXISTS ... LIKE` the base table, outside the transaction, since DDL commits.
+  epoch milliseconds in the writer's partition zone (UTC by default). Before the first batch for a partition,
+  the writer checks its exact table name in JDBC metadata and creates a missing table with
+  `CREATE TABLE IF NOT EXISTS ... LIKE` outside the transaction. Later batches reuse the prepared SQL.
+  Keep active partition tables in place while the writer is running.
 - A batch is one transaction, whatever partition tables its logs go to.
+- Without `@PartitionKey`, the writer prepares the INSERT SQL at startup and sends each batch straight to the base table.
 
 ## Logging
 

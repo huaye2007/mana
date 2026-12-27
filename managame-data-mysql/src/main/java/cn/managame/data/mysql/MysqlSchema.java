@@ -10,6 +10,7 @@ import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.SQLSyntaxErrorException;
 import java.sql.Statement;
 import java.sql.Types;
 import java.util.ArrayList;
@@ -20,6 +21,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 import javax.sql.DataSource;
 
@@ -32,23 +34,23 @@ final class MysqlSchema {
     static UpdateMode prepare(DataSource source, String table, List<MysqlColumn> columns, MysqlColumn id,
                               List<MysqlColumn> groups, boolean create) {
         try (Connection connection = source.getConnection()) {
-            Map<String, MysqlColumn> keys = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-            keys.put(id.name, id);
-            for (MysqlColumn group : groups) keys.put(group.name, group);
-            Set<String> stringKeys = new HashSet<>();
-            if ("MySQL".equals(connection.getMetaData().getDatabaseProductName())) {
-                for (MysqlColumn key : keys.values()) if (key.field.type() == String.class) stringKeys.add(key.name);
-            }
+            Map<String, MysqlColumn> keys = keys(columns);
+            Set<String> stringKeys = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            if ("MySQL".equals(connection.getMetaData().getDatabaseProductName()))
+                for (MysqlColumn key : keys.values())
+                    if (key.lookup && key.field.type() == String.class) stringKeys.add(key.name);
 
-            String primary = id.name.toLowerCase(Locale.ROOT);
-            Set<String> existing = create ? existingColumns(connection, table, keys) : null;
-            if (create && existing == null) {
+            if (create && !tableExists(connection, table)) {
                 String sql = "CREATE TABLE IF NOT EXISTS " + MysqlColumn.quote(table) + " ("
                         + columns.stream().map(column -> column.definition(stringKeys.contains(column.name))).collect(Collectors.joining(", "))
                         + ", PRIMARY KEY (" + id.quotedName() + "))";
                 execute(connection, sql);
                 LOG.log(System.Logger.Level.INFO, "Created table " + table);
-            } else if (existing != null && !existing.contains(primary)) {
+            }
+
+            String primary = id.name.toLowerCase(Locale.ROOT);
+            Set<String> existing = readColumns(connection, table, create ? "*" : columnList(columns), keys);
+            if (!existing.contains(primary)) {
                 throw new DataException(DATA_LOAD_FAILED, "Table " + table + " lacks @Id column " + id.name
                         + ". Populate unique ids before starting GameData", null);
             }
@@ -57,9 +59,11 @@ final class MysqlSchema {
             if (!indexes.contains(new Index(true, List.of(primary))))
                 throw new DataException(DATA_LOAD_FAILED, "Table " + table + " needs a primary or unique key on @Id column "
                         + id.name + " alone", null);
-            if (!stringKeys.isEmpty()) checkStringKeys(connection, table, stringKeys);
-            if (existing != null) addMissingColumns(connection, table, columns, existing, stringKeys);
-            readColumns(connection, table, columnList(columns), keys);
+            checkDefinitions(connection, table, columns, stringKeys);
+            if (create && addMissingColumns(connection, table, columns, existing, stringKeys)) {
+                readColumns(connection, table, columnList(columns), keys);
+                checkDefinitions(connection, table, columns, stringKeys);
+            }
 
             if (!groups.isEmpty()) checkGroupIndex(connection, table, indexes, groups, create);
             else if (indexes.stream().allMatch(index -> !index.unique || index.columns.contains(primary))) return UpdateMode.UPSERT;
@@ -72,10 +76,17 @@ final class MysqlSchema {
     /** Reads no row, but fails when the table or a column does not exist, so a mapping that does not fit fails the build. */
     static void checkColumnsExist(DataSource dataSource, String table, List<MysqlColumn> columns) {
         try (Connection connection = dataSource.getConnection()) {
-            readColumns(connection, table, columnList(columns), Map.of());
+            readColumns(connection, table, columnList(columns), keys(columns));
+            checkDefinitions(connection, table, columns, Set.of());
         } catch (SQLException e) {
             throw new DataException(DATA_LOAD_FAILED, "cannot read table " + table, e);
         }
+    }
+
+    private static Map<String, MysqlColumn> keys(List<MysqlColumn> columns) {
+        Map<String, MysqlColumn> keys = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        for (MysqlColumn column : columns) if (column.key) keys.put(column.name, column);
+        return keys;
     }
 
     /** Validate existing keys before adding any columns, and check the final mapping even with creation disabled. */
@@ -90,6 +101,9 @@ final class MysqlSchema {
                 names.add(name.toLowerCase(Locale.ROOT));
                 MysqlColumn column = keys.get(name);
                 if (column == null) continue;
+                if (meta.isNullable(i) != ResultSetMetaData.columnNoNulls)
+                    throw new DataException(DATA_LOAD_FAILED, "Key column " + table + "." + column.name + " must be NOT NULL", null);
+                if (!column.lookup) continue;
                 // Binding a number against a text column can match both "1" and "01".
                 boolean text = column.field.type() == String.class;
                 boolean compatible = switch (meta.getColumnType(i)) {
@@ -106,26 +120,44 @@ final class MysqlSchema {
         }
     }
 
-    private static void addMissingColumns(Connection connection, String table, List<MysqlColumn> columns,
-                                          Set<String> existing, Set<String> stringKeys) throws SQLException {
-        boolean addedStringKey = false;
+    private static boolean addMissingColumns(Connection connection, String table, List<MysqlColumn> columns,
+                                             Set<String> existing, Set<String> stringKeys) throws SQLException {
+        boolean missing = false;
         for (MysqlColumn column : columns) {
             if (existing.contains(column.name.toLowerCase(Locale.ROOT))) continue;
+            missing = true;
             boolean stringKey = stringKeys.contains(column.name);
-            addedStringKey |= stringKey;
             String sql = "ALTER TABLE " + MysqlColumn.quote(table) + " ADD COLUMN " + column.definition(stringKey);
-            if (executeUnlessThere(connection, sql, 1060, "42S21"))
+            try {
+                execute(connection, sql);
                 LOG.log(System.Logger.Level.INFO, "Added column " + column.name + " to table " + table);
+            } catch (SQLSyntaxErrorException e) {
+                // Another process may have added the column. Verify it before accepting the race.
+                if (!readColumns(connection, table, "*", Map.of()).contains(column.name.toLowerCase(Locale.ROOT))) throw e;
+            }
         }
-        if (addedStringKey) checkStringKeys(connection, table, stringKeys);
+        return missing;
     }
 
-    private static void checkStringKeys(Connection connection, String table, Set<String> keys) throws SQLException {
-        try (Statement statement = connection.createStatement();
-             ResultSet rows = statement.executeQuery("SHOW FULL COLUMNS FROM " + MysqlColumn.quote(table))) {
+    private static void checkDefinitions(Connection connection, String table, List<MysqlColumn> columns,
+                                         Set<String> stringKeys) throws SQLException {
+        Set<String> primitives = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        for (MysqlColumn column : columns) if (column.field.type().isPrimitive()) primitives.add(column.name);
+        if (primitives.isEmpty() && stringKeys.isEmpty()) return;
+        DatabaseMetaData metadata = connection.getMetaData();
+        boolean mysql = "MySQL".equals(metadata.getDatabaseProductName());
+        try (Statement statement = mysql ? connection.createStatement() : null;
+             ResultSet rows = mysql ? statement.executeQuery("SHOW FULL COLUMNS FROM " + MysqlColumn.quote(table))
+                     : metadata.getColumns(connection.getCatalog(), connection.getSchema(), table, null)) {
             while (rows.next()) {
-                String name = rows.getString("Field");
-                if (keys.stream().noneMatch(name::equalsIgnoreCase)) continue;
+                if (!mysql && !table.equalsIgnoreCase(rows.getString("TABLE_NAME"))) continue;
+                String name = rows.getString(mysql ? "Field" : "COLUMN_NAME");
+                if (primitives.contains(name)) {
+                    String value = rows.getString(mysql ? "Default" : "COLUMN_DEF");
+                    if (value == null || value.equalsIgnoreCase("NULL"))
+                        throw new DataException(DATA_LOAD_FAILED, "Primitive column " + table + "." + name + " needs a non-null DEFAULT", null);
+                }
+                if (!stringKeys.contains(name)) continue;
                 if (!"utf8mb4_0900_bin".equalsIgnoreCase(rows.getString("Collation"))
                         || rows.getString("Type").toLowerCase(Locale.ROOT).startsWith("char("))
                     throw new DataException(DATA_LOAD_FAILED, "String lookup key " + table + "." + name
@@ -144,14 +176,13 @@ final class MysqlSchema {
             String name = "idx_" + table;
             String sql = "CREATE INDEX " + MysqlColumn.quote(name.substring(0, Math.min(64, name.length())))
                     + " ON " + MysqlColumn.quote(table) + " (" + columnList(group) + ")";
-            if (executeUnlessThere(connection, sql, 1061, "42S11")) {
+            try {
+                execute(connection, sql);
                 LOG.log(System.Logger.Level.INFO, "Created group index on " + table + " (" + columnList(group) + ")");
-                return;
+            } catch (SQLSyntaxErrorException e) {
+                if (indexes(connection, table).stream().noneMatch(index -> index.startsWith(prefix))) throw e;
             }
-            indexes = indexes(connection, table); // Another process may have added an index.
-            if (indexes.stream().anyMatch(index -> index.startsWith(prefix))) return;
-        }
-        LOG.log(System.Logger.Level.WARNING, "Table " + table + " has no index starting with " + prefix);
+        } else LOG.log(System.Logger.Level.WARNING, "Table " + table + " has no index starting with " + prefix);
     }
 
     /** Updating by id avoids binding the immutable group columns on every update of a grouped row. */
@@ -209,34 +240,25 @@ final class MysqlSchema {
         return version.length >= 3 && Integer.parseInt(version[2]) >= 19;
     }
 
-    /** The table's column names in lower case, or null when there is no such table. */
-    private static Set<String> existingColumns(Connection connection, String table, Map<String, MysqlColumn> keys) throws SQLException {
-        try {
-            return readColumns(connection, table, "*", keys);
-        } catch (SQLException e) {
-            // MySQL's "no such table" (1146, SQLState 42S02)
-            if (e.getErrorCode() == 1146 || "42S02".equals(e.getSQLState())) return null;
-            throw e;
+    /** JDBC treats underscores as wildcards in table patterns. Match the returned name as well. */
+    static boolean tableExists(Connection connection, String table) throws SQLException {
+        try (ResultSet tables = connection.getMetaData().getTables(connection.getCatalog(), connection.getSchema(), table, null)) {
+            while (tables.next()) if (table.equalsIgnoreCase(tables.getString("TABLE_NAME"))) return true;
+            return false;
+        }
+    }
+
+    static void preparePartition(DataSource source, String base, String table) throws SQLException {
+        try (Connection connection = source.getConnection()) {
+            if (tableExists(connection, table)) return;
+            execute(connection, "CREATE TABLE IF NOT EXISTS " + MysqlColumn.quote(table) + " LIKE " + MysqlColumn.quote(base));
+            LOG.log(System.Logger.Level.INFO, "Created log table " + table + " like " + base);
         }
     }
 
     private static void execute(Connection connection, String sql) throws SQLException {
         try (Statement statement = connection.createStatement()) {
             statement.execute(sql);
-        }
-    }
-
-    /**
-     * Executes a statement that adds a column or an index; false, doing nothing, when the database answers that it is
-     * there already (MySQL's {@code errorCode}, or {@code sqlState}), as when another process added it at the same time.
-     */
-    private static boolean executeUnlessThere(Connection connection, String sql, int errorCode, String sqlState) throws SQLException {
-        try {
-            execute(connection, sql);
-            return true;
-        } catch (SQLException e) {
-            if (e.getErrorCode() == errorCode || sqlState.equals(e.getSQLState())) return false;
-            throw e;
         }
     }
 }

@@ -12,12 +12,14 @@ import cn.managame.network.netty.NetworkHandlers;
 import com.google.protobuf.Message;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.ChannelOption;
+import io.netty.util.concurrent.Future;
+import io.netty.util.concurrent.ImmediateEventExecutor;
+import io.netty.util.concurrent.Promise;
 import java.io.IOException;
 import java.lang.System.Logger.Level;
 import java.net.SocketAddress;
 import java.time.Duration;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -29,7 +31,7 @@ import java.util.function.Consumer;
  * 并等它的应答，{@link #send} 发不要应答的消息，服务器的推送（seq 为 0）交给 onPush。登录之后，Protocols 里绑定过的
  * 任何消息都这样发。
  *
- * <p>应答和推送都在连接的 EventLoop 上到达，所以 onPush 和 future 的回调里不要阻塞；在自己的线程上 get / join 即可。
+ * <p>应答和推送都在连接的 EventLoop 上到达，onPush 和应答监听器不可阻塞。只在自己的线程上调用 get。
  * 重连后服务器看到的是一条新连接，需要重新登录。
  */
 public final class GameClient implements AutoCloseable {
@@ -38,7 +40,7 @@ public final class GameClient implements AutoCloseable {
     private final Protocols protocols;
     private final Consumer<GamePacket> onPush;
     private final AtomicInteger seqs = new AtomicInteger();
-    private final Map<Integer, CompletableFuture<GamePacket>> waiting = new ConcurrentHashMap<>();
+    private final Map<Integer, Promise<GamePacket>> waiting = new ConcurrentHashMap<>();
     private final CountDownLatch connectedOnce = new CountDownLatch(1);
     private volatile Connection connection;
     private final NetworkClient network;
@@ -68,17 +70,18 @@ public final class GameClient implements AutoCloseable {
 
     /**
      * 发送 message 并等应答。future 以应答包完成：code 为 0 时 body 是应答消息，否则 code 是错误码；没有连接、写不出去
-     * 或连接断开时异常完成。等不及时用 future 的 orTimeout。
+     * 或连接断开时异常完成。可用 addListener 接收结果，等待超时后用 cancel(false) 取消。
      */
-    public CompletableFuture<GamePacket> request(Message message) {
+    public Future<GamePacket> request(Message message) {
         Connection current = connection;
-        if (current == null) return CompletableFuture.failedFuture(new IllegalStateException("没有连接"));
+        if (current == null) return ImmediateEventExecutor.INSTANCE.newFailedFuture(new IllegalStateException("没有连接"));
+        Promise<GamePacket> answer = ImmediateEventExecutor.INSTANCE.newPromise();
         int seq = seqs.incrementAndGet();
-        CompletableFuture<GamePacket> answer = new CompletableFuture<>();
+        var packet = protocols.packet(seq, message);
         waiting.put(seq, answer);
-        answer.whenComplete((packet, failure) -> waiting.remove(seq));
-        WriteStatus status = current.write(protocols.packet(seq, message));
-        if (status != WriteStatus.ACCEPTED) answer.completeExceptionally(new IllegalStateException("没有发出去：" + status));
+        answer.addListener(done -> waiting.remove(seq, answer));
+        WriteStatus status = current.write(packet);
+        if (status != WriteStatus.ACCEPTED) answer.tryFailure(new IllegalStateException("没有发出去：" + status));
         return answer;
     }
 
@@ -103,14 +106,14 @@ public final class GameClient implements AutoCloseable {
                 onPush.accept(packet);
                 return;
             }
-            CompletableFuture<GamePacket> answer = waiting.get(packet.getSeq());
-            if (answer != null) answer.complete(packet);   // 没人等了（已超时）的应答丢掉
+            Promise<GamePacket> answer = waiting.get(packet.getSeq());
+            if (answer != null) answer.trySuccess(packet);
         }
 
         @Override public void onInActive(Connection closed) {
             connection = null;
             IOException lost = new IOException("连接已断开");
-            waiting.values().forEach(answer -> answer.completeExceptionally(lost));
+            waiting.values().forEach(answer -> answer.tryFailure(lost));
         }
 
         @Override public void onException(Connection connected, Throwable cause) {

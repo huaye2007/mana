@@ -6,14 +6,11 @@ import cn.managame.data.mysql.annotation.Table;
 import cn.managame.data.spi.EntityField;
 import cn.managame.data.spi.EntityType;
 import cn.managame.data.spi.LogWriter;
-import java.sql.Connection;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
-import java.lang.System.Logger.Level;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -30,7 +27,6 @@ import javax.sql.DataSource;
  * cannot be created ahead. A batch is one transaction, whatever tables its logs go to.
  */
 public final class MysqlLogWriter implements LogWriter {
-    private static final System.Logger LOG = System.getLogger("cn.managame.data.mysql");
     private final DataSource dataSource;
     private final JsonCodec jsonCodec;
     private final ZoneId partitionZone;
@@ -59,39 +55,20 @@ public final class MysqlLogWriter implements LogWriter {
     @Override public void write(Class<?> logType, List<Object> logs) throws SQLException {
         LogTable table = tables.get(logType);
         if (table == null) throw new IllegalStateException(logType.getName() + " was not prepared by this writer");
+        if (table.insert != null) {
+            List<Object[]> rows = new ArrayList<>(logs.size());
+            for (Object log : logs) rows.add(Jdbc.encodeRow(table.columns, log));
+            Jdbc.inTransaction(dataSource, connection -> Jdbc.executeBatch(connection, table.insert, rows));
+            return;
+        }
         Map<String, List<Object[]>> rowsByTable = new LinkedHashMap<>();
         for (Object log : logs) rowsByTable.computeIfAbsent(table.tableOf(log), key -> new ArrayList<>()).add(Jdbc.encodeRow(table.columns, log));
-        try {
-            insert(table, rowsByTable);
-        } catch (SQLException e) {
-            if (!isMissingTable(e)) throw e;
-            // DDL commits in MySQL, so the partitions are created outside the transaction, which then runs again.
-            try (Connection connection = dataSource.getConnection(); Statement statement = connection.createStatement()) {
-                for (String name : rowsByTable.keySet())
-                    if (!name.equals(table.baseTable)) {
-                        statement.execute("CREATE TABLE IF NOT EXISTS " + MysqlColumn.quote(name) + " LIKE " + MysqlColumn.quote(table.baseTable));
-                        LOG.log(Level.INFO, () -> "Created log table " + name + " like " + table.baseTable);
-                    }
-            }
-            insert(table, rowsByTable);
-        }
-    }
-
-    /** As {@link MysqlEntityMapper#isRetryable}: also what MySQL cannot do now, such as write while it is read-only. */
-    @Override public boolean isRetryable(Throwable failure) { return Jdbc.isRetryable(failure); }
-
-    private void insert(LogTable table, Map<String, List<Object[]>> rowsByTable) throws SQLException {
+        // DDL commits in MySQL. Prepare new partitions before starting the batch transaction.
+        for (String name : rowsByTable.keySet()) table.preparePartition(name);
         Jdbc.inTransaction(dataSource, connection -> {
-            for (Map.Entry<String, List<Object[]>> rows : rowsByTable.entrySet())
-                Jdbc.executeBatch(connection, table.insertSql(rows.getKey()), rows.getValue());
+            for (var entry : rowsByTable.entrySet())
+                Jdbc.executeBatch(connection, table.insertSqlByTable.get(entry.getKey()), entry.getValue());
         });
-    }
-
-    /** MySQL's "no such table" (1146, SQLState 42S02), anywhere in the chain. */
-    private static boolean isMissingTable(SQLException error) {
-        for (Throwable cause = error; cause != null; cause = cause.getCause())
-            if (cause instanceof SQLException sql && (sql.getErrorCode() == 1146 || "42S02".equals(sql.getSQLState()))) return true;
-        return false;
     }
 
     /** One log type's base table, its columns, and how a log picks its partition. */
@@ -101,7 +78,8 @@ public final class MysqlLogWriter implements LogWriter {
         final EntityField partitionField;
         /** Formats a time partition's suffix; null for VALUE partitions. */
         final DateTimeFormatter suffixFormat;
-        final ConcurrentHashMap<String, String> insertSqlByTable = new ConcurrentHashMap<>();
+        final String insert;
+        final ConcurrentHashMap<String, String> insertSqlByTable;
 
         LogTable(EntityType type) {
             Table annotation = type.entityClass().getAnnotation(Table.class);
@@ -111,6 +89,8 @@ public final class MysqlLogWriter implements LogWriter {
             List<EntityField> partitionFields = type.fields().stream().filter(field -> field.field().isAnnotationPresent(PartitionKey.class)).toList();
             if (partitionFields.size() > 1) throw new IllegalArgumentException(type + " has more than one @PartitionKey");
             partitionField = partitionFields.isEmpty() ? null : partitionFields.getFirst();
+            insert = partitionField == null ? Jdbc.insertSql(baseTable, columns) : null;
+            insertSqlByTable = partitionField == null ? null : new ConcurrentHashMap<>();
             PartitionType partitionType = partitionField == null ? PartitionType.VALUE : partitionField.field().getAnnotation(PartitionKey.class).type();
             if (partitionField != null) {
                 Class<?> fieldType = EntityType.boxed(partitionField.type());
@@ -130,7 +110,6 @@ public final class MysqlLogWriter implements LogWriter {
 
         /** The table a log goes to; IllegalArgumentException for a partition value that makes no table name. */
         String tableOf(Object log) {
-            if (partitionField == null) return baseTable;
             Object value = Objects.requireNonNull(partitionField.get(log), "@PartitionKey");
             String suffix = suffixFormat == null ? value.toString() : suffixFormat.format(Instant.ofEpochMilli((Long) value));
             for (int i = 0; i < suffix.length(); i++) {
@@ -141,6 +120,10 @@ public final class MysqlLogWriter implements LogWriter {
             return MysqlColumn.checkName(baseTable + "_" + suffix);
         }
 
-        String insertSql(String table) { return insertSqlByTable.computeIfAbsent(table, name -> Jdbc.insertSql(name, columns)); }
+        void preparePartition(String name) throws SQLException {
+            if (insertSqlByTable.containsKey(name)) return;
+            MysqlSchema.preparePartition(dataSource, baseTable, name);
+            insertSqlByTable.put(name, Jdbc.insertSql(name, columns));
+        }
     }
 }

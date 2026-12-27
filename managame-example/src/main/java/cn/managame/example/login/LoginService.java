@@ -16,12 +16,7 @@ public class LoginService {
     }
 
     public HandleResult login(Login.LoginReq loginReq) {
-        User user = userRepository.get(loginReq.getUserId());
-        if (user == null) {
-            user = new User();
-            user.setUserId(loginReq.getUserId());
-            userRepository.insert(user);
-        }
+        User user = userRepository.getOrCreate(loginReq.getUserId(), User::new);
         Long roleId = user.getRoleIdMap().get(loginReq.getServerId());
         if (roleId == null) {
             roleId = ids.generateId();

@@ -7,11 +7,11 @@ import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import org.bson.BsonArray;
@@ -39,8 +39,8 @@ import org.bson.codecs.StringCodec;
 import org.bson.codecs.configuration.CodecRegistry;
 
 /**
- * One field's value as BSON. Collections and maps are arrays and documents of their elements, created again as the
- * class the field is initialized with; anything else is as the database's codec registry has it, where an application
+ * One field's value as BSON. Collections and maps are arrays and documents of their elements, decoded using the
+ * collection type chosen by EntityField. Other types use the database's codec registry, where an application
  * registers its own classes. A long, int, boolean, double, String or byte[] the driver's own codec would write is made
  * into its BSON value at once, without going through that codec.
  */
@@ -98,7 +98,8 @@ interface MongoValueCodec {
     }
 
     private static MongoValueCodec collectionCodec(Class<?> rawType, MongoValueCodec elementCodec) {
-        Supplier<Collection<Object>> newCollection = constructorOf(rawType, Set.class.isAssignableFrom(rawType) ? LinkedHashSet::new : ArrayList::new);
+        boolean bulk = CopyOnWriteArrayList.class.isAssignableFrom(rawType) || CopyOnWriteArraySet.class.isAssignableFrom(rawType);
+        Supplier<Collection<Object>> newCollection = constructorOf(rawType);
         return new MongoValueCodec() {
             @Override public BsonValue encode(Object value) {
                 if (value == null) return BsonNull.VALUE;
@@ -109,8 +110,13 @@ interface MongoValueCodec {
 
             @Override public Object decode(BsonValue value) {
                 if (value == null || value.isNull()) return null;
-                Collection<Object> collection = newCollection.get();
-                for (BsonValue element : value.asArray()) collection.add(elementCodec.decode(element));
+                BsonArray array = value.asArray();
+                Collection<Object> elements = bulk ? new ArrayList<>(array.size()) : newCollection.get();
+                for (BsonValue element : array) elements.add(elementCodec.decode(element));
+                if (!bulk) return elements;
+                // One copy for the whole collection, including when the entity uses a subclass.
+                var collection = newCollection.get();
+                collection.addAll(elements);
                 return collection;
             }
         };
@@ -119,7 +125,8 @@ interface MongoValueCodec {
     private static MongoValueCodec mapCodec(Class<?> rawType, Type keyType, MongoValueCodec valueCodec) {
         if (keyType != String.class && keyType != Integer.class && keyType != Long.class)
             throw new IllegalArgumentException("Mongo map keys must be String, Integer or Long, not " + keyType);
-        Supplier<Map<Object, Object>> newMap = constructorOf(rawType, LinkedHashMap::new);
+        boolean concurrent = rawType == ConcurrentHashMap.class;
+        Supplier<Map<Object, Object>> newMap = concurrent ? null : constructorOf(rawType);
         return new MongoValueCodec() {
             @Override public BsonValue encode(Object value) {
                 if (value == null) return BsonNull.VALUE;
@@ -131,23 +138,31 @@ interface MongoValueCodec {
 
             @Override public Object decode(BsonValue value) {
                 if (value == null || value.isNull()) return null;
-                Map<Object, Object> map = newMap.get();
-                for (Map.Entry<String, BsonValue> entry : value.asDocument().entrySet()) {
+                BsonDocument document = value.asDocument();
+                Map<Object, Object> map = concurrent ? new ConcurrentHashMap<>(document.size()) : newMap.get();
+                for (Map.Entry<String, BsonValue> entry : document.entrySet()) {
                     String name = entry.getKey();
                     Object key = keyType == Integer.class ? Integer.valueOf(name) : keyType == Long.class ? Long.valueOf(name) : name;
-                    map.put(key, valueCodec.decode(entry.getValue()));
+                    if (keyType != String.class && map.containsKey(key))
+                        throw new IllegalArgumentException("duplicate numeric map key " + key + " after converting '" + name + "'");
+                    Object decoded = valueCodec.decode(entry.getValue());
+                    if (concurrent && decoded == null)
+                        throw new IllegalArgumentException("ConcurrentHashMap cannot store null for key " + name);
+                    map.put(key, decoded);
                 }
                 return map;
             }
         };
     }
 
-    /** The class's public no-argument constructor, or {@code fallback} for an interface or abstract class. */
+    /** Resolve the collection constructor once, when preparing the mapping. */
     @SuppressWarnings("unchecked")
-    private static <T> Supplier<T> constructorOf(Class<?> type, Supplier<T> fallback) {
-        if (type.isInterface() || Modifier.isAbstract(type.getModifiers())) return fallback;
+    private static <T> Supplier<T> constructorOf(Class<?> type) {
+        if (type.isInterface() || Modifier.isAbstract(type.getModifiers()))
+            throw new IllegalArgumentException("initialize " + type.getName() + " with a concrete collection");
         try {
             Constructor<?> constructor = type.getConstructor();
+            if (!constructor.canAccess(null)) throw new IllegalArgumentException("cannot access " + constructor);
             return () -> {
                 try {
                     return (T) constructor.newInstance();
@@ -156,7 +171,7 @@ interface MongoValueCodec {
                 }
             };
         } catch (NoSuchMethodException e) {
-            return fallback;
+            throw new IllegalArgumentException(type.getName() + " needs a public no-argument constructor", e);
         }
     }
 

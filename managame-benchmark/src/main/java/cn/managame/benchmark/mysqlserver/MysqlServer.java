@@ -130,12 +130,12 @@ final class MysqlServer implements AutoCloseable {
         pool = new HikariDataSource(config);
         try (Connection connection = pool.getConnection(); Statement statement = connection.createStatement()) {
             for (String table : List.of("player", "bag", "item")) statement.execute("DROP TABLE IF EXISTS managame_bench_" + table);
-            statement.execute("CREATE TABLE managame_bench_player (id BIGINT PRIMARY KEY, name VARCHAR(32), level INT NOT NULL,"
-                    + " exp BIGINT NOT NULL, gold BIGINT NOT NULL, diamond INT NOT NULL, vip INT NOT NULL,"
-                    + " last_login BIGINT NOT NULL, power BIGINT NOT NULL, guild_id BIGINT NOT NULL)");
-            statement.execute("CREATE TABLE managame_bench_bag (player_id BIGINT PRIMARY KEY, items JSON NOT NULL)");
-            statement.execute("CREATE TABLE managame_bench_item (uid BIGINT PRIMARY KEY, player_id BIGINT NOT NULL, slot INT NOT NULL,"
-                    + " config_id INT NOT NULL, amount INT NOT NULL)");
+            statement.execute("CREATE TABLE managame_bench_player (id BIGINT DEFAULT 0 PRIMARY KEY, name VARCHAR(32), level INT NOT NULL DEFAULT 0,"
+                    + " exp BIGINT NOT NULL DEFAULT 0, gold BIGINT NOT NULL DEFAULT 0, diamond INT NOT NULL DEFAULT 0, vip INT NOT NULL DEFAULT 0,"
+                    + " last_login BIGINT NOT NULL DEFAULT 0, power BIGINT NOT NULL DEFAULT 0, guild_id BIGINT NOT NULL DEFAULT 0)");
+            statement.execute("CREATE TABLE managame_bench_bag (player_id BIGINT DEFAULT 0 PRIMARY KEY, items JSON NOT NULL)");
+            statement.execute("CREATE TABLE managame_bench_item (uid BIGINT DEFAULT 0 PRIMARY KEY, player_id BIGINT NOT NULL DEFAULT 0, slot INT NOT NULL DEFAULT 0,"
+                    + " config_id INT NOT NULL DEFAULT 0, amount INT NOT NULL DEFAULT 0)");
         }
         data = GameData.builder().errorHandler(failure -> {})
                 .repositories(new MysqlEntityMapper(pool, new Json()), List.of(Players.class, Bags.class, Items.class))

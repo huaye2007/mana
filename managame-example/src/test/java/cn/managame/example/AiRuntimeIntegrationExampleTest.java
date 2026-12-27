@@ -57,7 +57,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -113,10 +113,10 @@ class AiRuntimeIntegrationExampleTest {
 
     @Domain(value = DomainConstant.PLAYER, routeKey = DomainConstant.GM_KEY)
     static class DelayedTool {
-        final CompletableFuture<McpToolContext> pending = new CompletableFuture<>();
+        final ArrayBlockingQueue<McpToolContext> pending = new ArrayBlockingQueue<>(1);
 
         @McpTool(description = "异步返回")
-        public void delayed(McpToolContext context) { pending.complete(context); }
+        public void delayed(McpToolContext context) { pending.add(context); }
     }
 
     @Test void toolsRequireAFixedKeyOrANonzeroArgument() throws Exception {
@@ -132,15 +132,15 @@ class AiRuntimeIntegrationExampleTest {
              McpTools tools = McpTools.builder().executor(AiConfig.runtimeToolExecutor(runtime)).register(List.of(new Queries())).build()) {
             assertThrows(IllegalArgumentException.class, () -> McpTools.builder().executor(AiConfig.runtimeToolExecutor(runtime))
                     .register(List.of(new Missing())).build());
-            var total = new CompletableFuture<McpToolResult>();
-            var role = new CompletableFuture<McpToolResult>();
-            var zero = new CompletableFuture<McpToolResult>();
-            tools.call("total", "{}", total::complete);
-            tools.call("role", "{\"roleId\":42}", role::complete);
-            tools.call("role", "{\"roleId\":0}", zero::complete);
-            assertEquals(DomainConstant.GM_KEY, total.get(5, TimeUnit.SECONDS).data());
-            assertEquals(42L, role.get(5, TimeUnit.SECONDS).data());
-            assertEquals(FrameworkErrorCodes.AI_TOOL_INVALID_ARGS, zero.get(5, TimeUnit.SECONDS).code());
+            var total = new ArrayBlockingQueue<McpToolResult>(1);
+            var role = new ArrayBlockingQueue<McpToolResult>(1);
+            var zero = new ArrayBlockingQueue<McpToolResult>(1);
+            tools.call("total", "{}", total::add);
+            tools.call("role", "{\"roleId\":42}", role::add);
+            tools.call("role", "{\"roleId\":0}", zero::add);
+            assertEquals(DomainConstant.GM_KEY, total.poll(5, TimeUnit.SECONDS).data());
+            assertEquals(42L, role.poll(5, TimeUnit.SECONDS).data());
+            assertEquals(FrameworkErrorCodes.AI_TOOL_INVALID_ARGS, zero.poll(5, TimeUnit.SECONDS).code());
         }
     }
 
@@ -158,15 +158,15 @@ class AiRuntimeIntegrationExampleTest {
                     .intercept(List.of(gate)).build();
                  McpTools tools = McpTools.builder().executor(AiConfig.runtimeToolExecutor(runtime))
                          .intercept(List.of(audit)).register(List.of(tool)).build()) {
-                CompletableFuture<McpToolResult> response = new CompletableFuture<>();
+                var response = new ArrayBlockingQueue<McpToolResult>(1);
                 tools.call("delayed", "{}", result -> {
                     replies.incrementAndGet();
-                    response.complete(result);
+                    response.add(result);
                 });
-                McpToolContext pending = tool.pending.get(5, TimeUnit.SECONDS);
+                McpToolContext pending = tool.pending.poll(5, TimeUnit.SECONDS);
                 if (shutdown) runtime.close();
                 assertTrue(pending.reply("ok"));
-                assertEquals("ok", response.get(5, TimeUnit.SECONDS).data());
+                assertEquals("ok", response.poll(5, TimeUnit.SECONDS).data());
                 assertEquals(0, tools.inFlight());
                 assertEquals(1, after.get());
                 assertEquals(1, replies.get());

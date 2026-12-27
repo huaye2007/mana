@@ -38,7 +38,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -340,9 +340,9 @@ class McpHttpHandlerTest {
                     }).build());
 
             aiClient = AiClient.builder("http://127.0.0.1:" + fakeAiServer.port()).build();
-            CompletableFuture<AiResult<NpcAnswer>> answer = new CompletableFuture<>();
-            aiClient.call("/npc/talk", new NpcAsk(1001L, "What is in my bag?"), NpcAnswer.class, answer::complete);
-            AiResult<NpcAnswer> res = answer.get(5, TimeUnit.SECONDS);
+            var answer = new ArrayBlockingQueue<AiResult<NpcAnswer>>(1);
+            aiClient.call("/npc/talk", new NpcAsk(1001L, "What is in my bag?"), NpcAnswer.class, answer::add);
+            AiResult<NpcAnswer> res = answer.poll(5, TimeUnit.SECONDS);
             assertTrue(res.isSuccess());
             assertTrue(res.data().reply().contains("\"100\":5"));
         }

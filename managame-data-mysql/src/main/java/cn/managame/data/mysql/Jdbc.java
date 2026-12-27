@@ -2,7 +2,6 @@ package cn.managame.data.mysql;
 
 import cn.managame.data.spi.EntityField;
 import cn.managame.data.spi.EntityType;
-import cn.managame.data.spi.RetryableFailures;
 import cn.managame.data.spi.UnknownWriteResultException;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -20,20 +19,8 @@ import javax.sql.DataSource;
 /** What the MySQL entity mapper and log writer share at execution time. */
 final class Jdbc {
     private static final System.Logger LOG = System.getLogger("cn.managame.data.mysql");
-    /**
-     * MySQL errors that say what the server cannot do now and nothing about the rows: the disk or a table full (1021,
-     * 1114), out of memory or resources (1037, 1038, 1041), the user's connections or resources used up (1203, 1226),
-     * read-only, as a primary is once another took over (1290, 1792, 1836), and a statement killed (1317).
-     */
-    private static final Set<Integer> SERVER_CANNOT_NOW = Set.of(1021, 1037, 1038, 1041, 1114, 1203, 1205, 1213, 1226, 1290, 1317, 1792, 1836);
 
     private Jdbc() {}
-
-    /** Includes lock wait (1205) and deadlock (1213) even when the driver gives no SQL state. */
-    static boolean isRetryable(Throwable failure) {
-        return RetryableFailures.isRetryable(failure, cause ->
-                cause instanceof SQLException sql && SERVER_CANNOT_NOW.contains(sql.getErrorCode()));
-    }
 
     interface SqlWork {
         void run(Connection connection) throws SQLException;
@@ -52,7 +39,7 @@ final class Jdbc {
             } catch (SQLException | RuntimeException | Error e) {
                 try {
                     connection.rollback();
-                } catch (SQLException rollbackFailure) {
+                } catch (SQLException | RuntimeException rollbackFailure) {
                     // Restoring auto-commit here could commit a partially written batch.
                     autoCommit = false;
                     e.addSuppressed(rollbackFailure);
@@ -61,23 +48,24 @@ final class Jdbc {
             } finally {
                 try {
                     if (autoCommit) connection.setAutoCommit(true);
-                } catch (SQLException e) {
-                    // The connection is broken; the pool discards it, and the failure that matters is already thrown.
+                } catch (SQLException | RuntimeException e) {
+                    LOG.log(System.Logger.Level.WARNING, "Cannot restore auto-commit after transaction", e);
                 }
             }
-        } catch (SQLException e) {
+        } catch (SQLException | RuntimeException e) {
             if (!committed) throw e;
             LOG.log(System.Logger.Level.WARNING, "Cannot close connection after successful commit", e);
         }
     }
 
-    /** Only retry a failed commit when the server confirmed a rejection or rollback. */
+    /** Only an explicit rollback makes a failed commit safe to replay. */
     private static void commit(Connection connection) throws SQLException {
         try {
             connection.commit();
-        } catch (SQLException e) {
-            if (e instanceof SQLTransactionRollbackException || "40001".equals(e.getSQLState())
-                    || SERVER_CANNOT_NOW.contains(e.getErrorCode())) throw e;
+        } catch (SQLTransactionRollbackException rolledBack) {
+            throw rolledBack;
+        } catch (SQLException | RuntimeException e) {
+            // A connection wrapper can fail after the server has already committed.
             throw new UnknownWriteResultException(e);
         }
     }
@@ -95,12 +83,8 @@ final class Jdbc {
 
     /** A column for each saved field; IllegalArgumentException when two have the same name. */
     static List<MysqlColumn> columns(EntityType type, JsonCodec jsonCodec, Function<EntityField, ColumnCodec> codecs) {
-        Object newInstance = type.newInstance();
-        Set<EntityField> keys = new HashSet<>(type.groupKeys());
-        keys.addAll(type.mapKeys());
-        if (type.id() != null) keys.add(type.id());
         List<MysqlColumn> columns = type.fields().stream()
-                .map(field -> new MysqlColumn(field, keys.contains(field), newInstance, jsonCodec, codecs)).toList();
+                .map(field -> new MysqlColumn(type, field, jsonCodec, codecs)).toList();
         Set<String> names = new HashSet<>();
         for (MysqlColumn column : columns)
             if (!names.add(column.name.toLowerCase(Locale.ROOT)))

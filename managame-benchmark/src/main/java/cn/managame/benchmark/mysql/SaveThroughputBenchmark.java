@@ -72,22 +72,22 @@ public class SaveThroughputBenchmark {
     private JdbcConnectionPool pool;
     private GameData data;
     private Players players;
-    private long nextId = ROWS;
+    private long nextId = ROWS + 1;
 
     @Setup(Level.Trial) public void start() throws SQLException {
         pool = JdbcConnectionPool.create("jdbc:h2:mem:bench" + DATABASES.incrementAndGet()
                 + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1", "sa", "");
         pool.setMaxConnections(16);
         try (Connection connection = pool.getConnection(); Statement statement = connection.createStatement()) {
-            statement.execute("CREATE TABLE player (id BIGINT PRIMARY KEY, name VARCHAR(32), level INT NOT NULL, exp BIGINT NOT NULL,"
-                    + " gold BIGINT NOT NULL, diamond INT NOT NULL, vip INT NOT NULL, last_login BIGINT NOT NULL,"
-                    + " power BIGINT NOT NULL, guild_id BIGINT NOT NULL)");
+            statement.execute("CREATE TABLE player (id BIGINT DEFAULT 0 PRIMARY KEY, name VARCHAR(32), level INT NOT NULL DEFAULT 0, exp BIGINT NOT NULL DEFAULT 0,"
+                    + " gold BIGINT NOT NULL DEFAULT 0, diamond INT NOT NULL DEFAULT 0, vip INT NOT NULL DEFAULT 0, last_login BIGINT NOT NULL DEFAULT 0,"
+                    + " power BIGINT NOT NULL DEFAULT 0, guild_id BIGINT NOT NULL DEFAULT 0)");
         }
         data = GameData.builder().errorHandler(failure -> {}).repositories(new MysqlEntityMapper(pool), List.of(Players.class)).writeThreads(1)
                 .flushInterval(Duration.ofHours(1)).cacheExpire(Duration.ofHours(2)).build();
         players = data.repository(Players.class);
         for (int i = 0; i < ROWS; i++) {
-            entities[i] = new Player(i);
+            entities[i] = new Player(i + 1);
             players.insert(entities[i]);
         }
         data.flush();

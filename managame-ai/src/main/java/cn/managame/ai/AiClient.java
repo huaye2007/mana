@@ -40,6 +40,7 @@ import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -48,7 +49,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -784,8 +784,8 @@ public final class AiClient implements AutoCloseable {
         private final AtomicBoolean completedDelivered = new AtomicBoolean();
         private final AtomicReference<Timeout> idleTimerRef = new AtomicReference<>();
         private SseParser parser;
-        /** Only the EventLoop appends work. Later events and EOF stay behind a large decode. */
-        private CompletableFuture<Void> decoding;
+        /** Present only while a virtual thread decodes a large event and the events behind it. */
+        private volatile ArrayDeque<Runnable> decoding;
         private ByteArrayOutputStream errorBody;
         private int errorBytes;
         private int status;
@@ -914,13 +914,13 @@ public final class AiClient implements AutoCloseable {
         }
 
         private void finishInOrder(AiResult<Void> result) {
-            if (decoding == null || decoding.isDone()) {
+            if (decoding == null) {
                 finish(result);
                 return;
             }
             // No more chunks can arrive. The total deadline still covers decoding.
             cancelIdleTimer();
-            decoding.thenRun(() -> finish(result));
+            enqueueDecode(() -> finish(result));
         }
 
         private void handleParsedEvent(AiStreamEvent event) {
@@ -931,12 +931,31 @@ public final class AiClient implements AutoCloseable {
                 Channel ch = channel();
                 if (ch != null) ch.config().setAutoRead(false);
             }
-            if (decodedEventType != null && event.data().length() >= LARGE_PAYLOAD) {
-                decoding = decoding == null ? CompletableFuture.runAsync(() -> decodeEvent(event), Thread::startVirtualThread)
-                        : decoding.thenRunAsync(() -> decodeEvent(event), Thread::startVirtualThread);
-            } else if (decoding != null && !decoding.isDone()) {
-                decoding = decoding.thenRun(() -> decodeEvent(event));
-            } else decodeEvent(event);
+            if (decoding != null || decodedEventType != null && event.data().length() >= LARGE_PAYLOAD)
+                enqueueDecode(() -> decodeEvent(event));
+            else decodeEvent(event);
+        }
+
+        private synchronized void enqueueDecode(Runnable task) {
+            if (decoding == null) {
+                decoding = new ArrayDeque<>();
+                Thread.startVirtualThread(this::drainDecodes);
+            }
+            decoding.addLast(task);
+        }
+
+        private void drainDecodes() {
+            while (true) {
+                Runnable task;
+                synchronized (this) {
+                    task = decoding.pollFirst();
+                    if (task == null) {
+                        decoding = null;
+                        return;
+                    }
+                }
+                task.run();
+            }
         }
 
         @SuppressWarnings("unchecked")

@@ -24,6 +24,18 @@
 
 每个游戏服由 Spring 管理一个 `SnowflakeIdGenerator`，新角色和所有 AI 审计日志共用它。使用 `IdLayout.DEFAULT` 时，各游戏服的 `rpc.node` 应互不重复，取值范围为 0–1023。已有用户再次登录同一区服时沿用已保存的角色 ID。
 
+`User.setRoleIdMap` 把传入的数据复制到 `ConcurrentHashMap`，传入 null 时创建空表。
+[JacksonJsonCodec](src/main/java/cn/managame/example/data/JacksonJsonCodec.java) 用迭代器写出 `CopyOnWriteArrayList`，
+防止业务线程在编码期间执行 `clear()` 造成下标越界。
+解码时先写入局部列表，再一次性构造 `CopyOnWriteArrayList` 或 `CopyOnWriteArraySet`，嵌套集合也一样。
+升级时参照 [schema.sql](src/main/resources/sql/schema.sql) 为旧表的基本类型列补齐默认值。两个 Map 字段采用允许为空的 MEDIUMTEXT 存储 JSON。
+升级前检查已有数字键，重复字段名和 `"01"` 等非规范整数都会导致加载失败。
+使用 `new User(id)` 和 `new PlayerAiState(roleId, quotaDay)` 创建对象，主键必须非零。
+启动时从 [ai_audit_log.sql](src/main/resources/sql/ai_audit_log.sql) 创建审计日志表。
+
+`GameClient.request` 返回 Netty 的 `Future<GamePacket>`，可通过 `addListener` 接收回调，
+也可在事件循环之外调用 `get(timeout, unit)`，超时后调用 `cancel(false)` 丢弃迟到的应答。
+
 玩家登录后才能进入世界。世界服记录每个角色所属的游戏服和本次登录编号。游戏服在玩家路由上发送无消息体的
 `LEAVE_WORLD` 通知（1006），登录编号通过 RPC metadata 传递。旧会话迟到的离线通知不会清掉新会话。
 游戏服与世界服断开时，世界服清理该节点的角色，重连后玩家需要重新进入世界。连接繁忙拒绝离线通知时会记录告警，

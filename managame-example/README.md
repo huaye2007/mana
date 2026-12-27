@@ -34,6 +34,19 @@ Each game server uses one Spring-managed `SnowflakeIdGenerator` for new roles an
 game server a distinct `rpc.node` in the range 0–1023 for `IdLayout.DEFAULT`. A returning user keeps the stored
 role ID for that server.
 
+`User.setRoleIdMap` copies its argument into a `ConcurrentHashMap`. Passing null creates an empty map.
+[JacksonJsonCodec](src/main/java/cn/managame/example/data/JacksonJsonCodec.java) writes `CopyOnWriteArrayList`
+through its iterator so a concurrent `clear()` cannot invalidate an index while the writer encodes the list.
+It buffers the elements locally and constructs each `CopyOnWriteArrayList` or `CopyOnWriteArraySet` once, including nested collections.
+When upgrading, add defaults for primitive columns in the existing tables as shown in
+[schema.sql](src/main/resources/sql/schema.sql). The two maps use nullable MEDIUMTEXT with JSON content.
+Check existing numeric keys before upgrading. Duplicate names and noncanonical integers such as `"01"` fail loading.
+Create users with `new User(id)` and AI state with `new PlayerAiState(roleId, quotaDay)`. Both ids must be nonzero.
+Startup creates the audit table from [ai_audit_log.sql](src/main/resources/sql/ai_audit_log.sql).
+
+`GameClient.request` returns Netty's `Future<GamePacket>`. Use `addListener` for a callback or
+`get(timeout, unit)` outside the event loop. Call `cancel(false)` to discard a late reply after a timeout.
+
 Players must log in before entering the world. The world tracks each role by the sending node and a login ID
 carried in RPC metadata. On logout the game server sends a bodyless `LEAVE_WORLD` notification (1006) on the
 player route. A delayed notification for a previous login leaves the current one online. If the RPC connection

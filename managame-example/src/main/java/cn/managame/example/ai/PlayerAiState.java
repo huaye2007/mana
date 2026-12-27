@@ -30,9 +30,14 @@ public class PlayerAiState {
     @Column(name = "daily_calls")
     private int dailyCalls;
 
-    public long getRoleId() { return roleId; }
+    private PlayerAiState() {}
 
-    public void setRoleId(long roleId) { this.roleId = roleId; }
+    public PlayerAiState(long roleId, long quotaDay) {
+        this.roleId = roleId;
+        this.quotaDay = quotaDay;
+    }
+
+    public long getRoleId() { return roleId; }
 
     public Map<Long, Integer> getNpcEpochs() { return npcEpochs; }
 

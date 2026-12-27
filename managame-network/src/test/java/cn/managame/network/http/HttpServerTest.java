@@ -34,7 +34,7 @@ import java.net.http.HttpResponse;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -135,9 +135,9 @@ class HttpServerTest {
     }
 
     @Test void aFailurePreparingAnAsyncResponseReleasesItAndLetsTheNextRequestThrough() throws Exception {
-        CompletableFuture<HttpExchange> first = new CompletableFuture<>();
+        var first = new ArrayBlockingQueue<HttpExchange>(1);
         HttpInitializer http = HttpInitializer.http().handler(exchange -> {
-            if (exchange.path().equals("/first")) first.complete(exchange);
+            if (exchange.path().equals("/first")) first.add(exchange);
             else exchange.respond(text(HttpResponseStatus.OK, "next"));
         }).build();
         try (NetworkServer server = NetworkServer.start(LOCAL, http);
@@ -145,7 +145,7 @@ class HttpServerTest {
             socket.setSoTimeout(5000);
             socket.getOutputStream().write(("GET /first HTTP/1.1\r\nHost: test\r\n\r\n"
                     + "GET /second HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n").getBytes(UTF_8));
-            HttpExchange exchange = first.get(5, TimeUnit.SECONDS);
+            HttpExchange exchange = first.poll(5, TimeUnit.SECONDS);
             FullHttpResponse bad = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK,
                     Unpooled.copiedBuffer("discard", UTF_8), EmptyHttpHeaders.INSTANCE, EmptyHttpHeaders.INSTANCE);
             assertTrue(exchange.respond(bad));
@@ -197,10 +197,10 @@ class HttpServerTest {
     @Test void closingEitherSideOfAnExchangeStopsPipelinedRequests() throws Exception {
         for (boolean clientCloses : List.of(true, false)) {
             List<String> handled = new CopyOnWriteArrayList<>();
-            CompletableFuture<HttpExchange> first = new CompletableFuture<>();
+            var first = new ArrayBlockingQueue<HttpExchange>(1);
             HttpInitializer http = HttpInitializer.http().handler(exchange -> {
                 handled.add(exchange.path());
-                first.complete(exchange);
+                first.add(exchange);
             }).build();
             try (NetworkServer server = NetworkServer.start(LOCAL, http);
                  Socket socket = new Socket("127.0.0.1", server.port())) {
@@ -210,7 +210,7 @@ class HttpServerTest {
                         + "GET /second HTTP/1.1\r\nHost: test\r\n\r\n").getBytes(UTF_8));
                 FullHttpResponse response = text(HttpResponseStatus.OK, "done");
                 if (!clientCloses) HttpUtil.setKeepAlive(response, false);
-                first.get(5, TimeUnit.SECONDS).respond(response);
+                first.poll(5, TimeUnit.SECONDS).respond(response);
                 assertTrue(new String(socket.getInputStream().readAllBytes(), UTF_8).endsWith("done"));
             }
             assertEquals(List.of("/first"), handled, clientCloses ? "request closes" : "response closes");
@@ -218,14 +218,14 @@ class HttpServerTest {
     }
 
     @Test void continueAndResponseHeadersDoNotCompleteAnExchange() throws Exception {
-        CompletableFuture<ChannelHandlerContext> first = new CompletableFuture<>();
+        var first = new ArrayBlockingQueue<ChannelHandlerContext>(1);
         List<String> handled = new CopyOnWriteArrayList<>();
         HttpInitializer http = HttpInitializer.http()
                 .addLast("parts", () -> new ChannelInboundHandlerAdapter() {
                     @Override public void channelRead(ChannelHandlerContext ctx, Object msg) {
                         if (msg instanceof FullHttpRequest request && request.uri().equals("/first")) {
                             request.release();
-                            first.complete(ctx);
+                            first.add(ctx);
                         } else ctx.fireChannelRead(msg);
                     }
                 }).handler(exchange -> {
@@ -238,9 +238,9 @@ class HttpServerTest {
             socket.getOutputStream().write(("POST /first HTTP/1.1\r\nHost: test\r\n"
                     + "Expect: 100-continue\r\nContent-Length: 1\r\n\r\n").getBytes(UTF_8));
             assertTrue(readUntil(socket.getInputStream(), "\r\n\r\n").startsWith("HTTP/1.1 100"));
-            assertFalse(first.isDone());
+            assertTrue(first.isEmpty());
             socket.getOutputStream().write("xGET /second HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n".getBytes(UTF_8));
-            ChannelHandlerContext ctx = first.get(5, TimeUnit.SECONDS);
+            ChannelHandlerContext ctx = first.poll(5, TimeUnit.SECONDS);
             DefaultHttpResponse headers = new DefaultHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.OK);
             HttpUtil.setContentLength(headers, 5);
             ctx.writeAndFlush(headers).sync();

@@ -1,6 +1,7 @@
 package cn.managame.data;
 
 import static cn.managame.FrameworkErrorCodes.DATA_LOG_SAVE_FAILED;
+import static cn.managame.FrameworkErrorCodes.DATA_SAVE_FAILED;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -12,13 +13,16 @@ import cn.managame.data.Fixtures.Player;
 import cn.managame.data.Fixtures.Players;
 import cn.managame.data.Fixtures.ReportedFailures;
 import cn.managame.data.spi.LogWriter;
+import cn.managame.data.spi.RetryableFailures;
+import cn.managame.data.spi.UnknownWriteResultException;
 import java.net.SocketTimeoutException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.junit.jupiter.api.Test;
 
 /** Logs go wherever the application's LogWriter sends them, such as a log service over HTTP. */
@@ -44,6 +48,84 @@ class LogRepositoryTest {
     private GameData start(LogWriter writer, int capacity) {
         return GameData.builder().logRepositories(writer, List.of(ItemLogs.class)).errorHandler(reported)
                 .logQueueCapacity(capacity).flushInterval(Duration.ofMinutes(1)).cacheExpire(Duration.ofMinutes(2)).build();
+    }
+
+    @Test
+    void wrappedUnknownResultsOverrideRetryAndSplit() {
+        List<Object> written = new ArrayList<>();
+        var unknown = new UnknownWriteResultException(new SocketTimeoutException());
+        var transientFailure = new SocketTimeoutException();
+        var wrapper = new IllegalStateException(transientFailure);
+        transientFailure.addSuppressed(wrapper);
+        assertTrue(RetryableFailures.isRetryable(transientFailure));
+        wrapper.addSuppressed(unknown);
+        assertFalse(RetryableFailures.isRetryable(transientFailure));
+        try (GameData data = start((type, logs) -> {
+            written.addAll(logs);
+            throw new IllegalStateException(unknown);
+        }, 2)) {
+            var logs = data.repository(ItemLogs.class);
+            logs.insert(new ItemLog(1, 1, 1));
+            logs.insert(new ItemLog(1, 1, 2));
+            assertThrows(DataException.class, data::flushLogs);
+            assertEquals(2, written.size());
+            assertEquals(2, reported.all().size());
+            assertEquals(unknown, reported.all().getFirst().cause());
+        }
+    }
+
+    @Test
+    void interruptingCloseStillWaitsForLogsAndRestoresTheInterrupt() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        GameData data = start((type, batch) -> {
+            entered.countDown();
+            if (!release.await(5, TimeUnit.SECONDS)) throw new IllegalStateException("test timeout");
+        }, 1);
+        data.repository(ItemLogs.class).insert(new ItemLog(1, 1, 1));
+        var close = new FutureTask<>(() -> {
+            data.close();
+            return Thread.currentThread().isInterrupted();
+        });
+        Thread caller = Thread.ofPlatform().start(close);
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            caller.interrupt();
+            assertThrows(TimeoutException.class, () -> close.get(50, TimeUnit.MILLISECONDS));
+        } finally {
+            release.countDown();
+        }
+        assertTrue(close.get(5, TimeUnit.SECONDS));
+        assertEquals(1, data.stats().logs().getFirst().written());
+    }
+
+    @Test
+    void shutdownStopsAnActiveRoundBeforeTheNextBatch() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var written = new ArrayList<>();
+        GameData data = GameData.builder().logRepositories((type, batch) -> {
+            written.addAll(batch);
+            entered.countDown();
+            release.await(5, TimeUnit.SECONDS);
+        }, List.of(ItemLogs.class)).batchSize(1).errorHandler(reported)
+                .flushInterval(Duration.ofMillis(100)).shutdownTimeout(Duration.ZERO).build();
+        var logs = data.repository(ItemLogs.class);
+        ItemLog first = new ItemLog(1, 1, 1), second = new ItemLog(1, 1, 2);
+        logs.insert(first);
+        logs.insert(second);
+        var closing = new FutureTask<>(() -> assertThrows(DataException.class, data::close));
+        try {
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            Thread.ofPlatform().start(closing);
+            Fixtures.awaitClose(data::flush);
+        } finally {
+            release.countDown();
+            data.close();
+        }
+        closing.get(5, TimeUnit.SECONDS);
+        assertEquals(List.of(first), written);
+        assertEquals(List.of(second), reported.all().stream().map(DataFailure::value).toList());
     }
 
     @Test
@@ -108,26 +190,31 @@ class LogRepositoryTest {
     }
 
     @Test
-    void aLogDestinationThatHangsOrFailsNeverHoldsUpEntities() throws InterruptedException {
+    void aLogDestinationThatHangsOrFailsNeverHoldsUpEntities() throws Exception {
         MemoryMapper database = new MemoryMapper();
         CountDownLatch writing = new CountDownLatch(1), release = new CountDownLatch(1);
         LogWriter hanging = (logType, logs) -> {
             writing.countDown();
             release.await();
-            throw new IllegalArgumentException("refused");
+            throw new SocketTimeoutException();
         };
         GameData data = GameData.builder().repositories(database, List.of(Players.class)).logRepositories(hanging, List.of(ItemLogs.class))
                 .errorHandler(reported).flushInterval(Duration.ofMillis(20)).shutdownTimeout(Duration.ZERO).build();
+        var closing = new FutureTask<>(() -> assertThrows(DataException.class, data::close));
         try {
             data.repository(ItemLogs.class).insert(new ItemLog(100, 5001, 1));
             assertTrue(writing.await(5, TimeUnit.SECONDS), "a log round waits in the writer");
             data.repository(Players.class).insert(new Player(1, "ann"));
             data.flush();
             assertEquals(1, database.rows(Player.class).size(), "written while the logs' round waits");
+            Thread.ofPlatform().start(closing);
+            Fixtures.awaitClose(data::flush);
         } finally {
             release.countDown();
             data.close();
         }
+        assertEquals(DATA_SAVE_FAILED, closing.get(5, TimeUnit.SECONDS).errorCode());
+        assertEquals(1, data.stats().logs().getFirst().failures(), "no retry after the deadline");
         assertEquals(DATA_LOG_SAVE_FAILED, reported.all().getFirst().errorCode());
     }
 
@@ -179,7 +266,8 @@ class LogRepositoryTest {
             logs.insert(a);
             logs.insert(b);
             logs.insert(c);
-            var flush = CompletableFuture.runAsync(data::flushLogs);
+            var flush = new FutureTask<Void>(data::flushLogs, null);
+            Thread.ofPlatform().start(flush);
             try {
                 assertTrue(entered.await(5, TimeUnit.SECONDS));
                 assertTrue(logs.insert(d));

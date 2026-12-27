@@ -22,7 +22,7 @@ import io.netty.handler.codec.http.HttpVersion;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import org.openjdk.jmh.annotations.Benchmark;
 import org.openjdk.jmh.annotations.BenchmarkMode;
@@ -149,33 +149,33 @@ public class AiHttpBenchmark {
     @Benchmark public AiResult<ChatRes> clientLargeUnaryCall() throws Exception { return chat("/large-chat"); }
 
     private AiResult<ChatRes> chat(String path) throws Exception {
-        CompletableFuture<AiResult<ChatRes>> f = new CompletableFuture<>();
-        aiClient.call(path, sampleReq, ChatRes.class, f::complete);
-        AiResult<ChatRes> res = f.get();
+        var f = new ArrayBlockingQueue<AiResult<ChatRes>>(1);
+        aiClient.call(path, sampleReq, ChatRes.class, f::add);
+        AiResult<ChatRes> res = f.take();
         if (!res.isSuccess()) throw new IllegalStateException("Call failed: " + res);
         return res;
     }
 
     @Benchmark public AiResult<Void> clientSseStream(Blackhole bh) throws Exception {
-        CompletableFuture<AiResult<Void>> f = new CompletableFuture<>();
-        aiClient.stream("/stream", sampleReq, bh::consume, f::complete);
-        AiResult<Void> res = f.get();
+        var f = new ArrayBlockingQueue<AiResult<Void>>(1);
+        aiClient.stream("/stream", sampleReq, bh::consume, f::add);
+        AiResult<Void> res = f.take();
         if (!res.isSuccess()) throw new IllegalStateException("Stream failed: " + res);
         return res;
     }
 
     @Benchmark public AiResult<Void> clientLargeTypedStream(Blackhole bh) throws Exception {
-        CompletableFuture<AiResult<Void>> f = new CompletableFuture<>();
-        aiClient.stream("/large-stream", sampleReq, ChatRes.class, bh::consume, f::complete);
-        AiResult<Void> res = f.get();
+        var f = new ArrayBlockingQueue<AiResult<Void>>(1);
+        aiClient.stream("/large-stream", sampleReq, ChatRes.class, bh::consume, f::add);
+        AiResult<Void> res = f.take();
         if (!res.isSuccess()) throw new IllegalStateException("Stream failed: " + res);
         return res;
     }
 
     @Benchmark public AiResult<String> mcpToolsCall() throws Exception {
-        CompletableFuture<AiResult<String>> f = new CompletableFuture<>();
-        mcpClient.call("", MCP_TOOLS_CALL, String.class, f::complete);
-        AiResult<String> res = f.get();
+        var f = new ArrayBlockingQueue<AiResult<String>>(1);
+        mcpClient.call("", MCP_TOOLS_CALL, String.class, f::add);
+        AiResult<String> res = f.take();
         if (!res.isSuccess()) throw new IllegalStateException("MCP call failed: " + res);
         return res;
     }

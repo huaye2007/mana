@@ -15,21 +15,21 @@ public class User {
     private long userId;
 
     @Column(name = "role_id_map")
-    private Map<Integer,Long> roleIdMap = new ConcurrentHashMap<>();
+    private Map<Integer, Long> roleIdMap = new ConcurrentHashMap<>();
+
+    private User() {}
+
+    public User(long userId) { this.userId = userId; }
 
     public Map<Integer, Long> getRoleIdMap() {
         return roleIdMap;
     }
 
     public void setRoleIdMap(Map<Integer, Long> roleIdMap) {
-        this.roleIdMap = roleIdMap;
+        this.roleIdMap = roleIdMap == null ? new ConcurrentHashMap<>() : new ConcurrentHashMap<>(roleIdMap);
     }
 
     public long getUserId() {
         return userId;
-    }
-
-    public void setUserId(long userId) {
-        this.userId = userId;
     }
 }

@@ -43,7 +43,11 @@ public final class EntityType {
         }
         Object newInstance = newInstance();
         List<EntityField> savedFields = new ArrayList<>();
-        for (Field field : declaredFields(entityClass)) if (isSaved(field)) savedFields.add(new EntityField(field, newInstance));
+        for (Field field : declaredFields(entityClass)) {
+            if (isSaved(field)) savedFields.add(new EntityField(field, newInstance));
+            else if (field.isAnnotationPresent(Id.class) || field.isAnnotationPresent(GroupKey.class) || field.isAnnotationPresent(MapKey.class))
+                throw new IllegalArgumentException("key field must be saved: " + field);
+        }
         if (savedFields.isEmpty()) throw new IllegalArgumentException(entityClass.getName() + " saves no field");
         fields = List.copyOf(savedFields);
         List<EntityField> ids = fieldsWith(Id.class, null);
@@ -61,7 +65,8 @@ public final class EntityType {
 
     /**
      * Reads {@code entityClass}. Throws IllegalArgumentException when it is abstract, has no no-argument constructor,
-     * saves a final field or none, marks a field that is not saved, has two {@code @Id}s, a key field that is neither
+     * saves a final field or none, leaves a saved collection uninitialized or unsafe for concurrent iteration,
+     * marks a field that is not saved, has two {@code @Id}s, a key field that is neither
      * integral nor String, or several {@code @GroupKey} or {@code @MapKey} fields without distinct orders.
      */
     public static EntityType of(Class<?> entityClass) { return new EntityType(Objects.requireNonNull(entityClass, "entityClass")); }
@@ -104,7 +109,7 @@ public final class EntityType {
         return Character.class;
     }
 
-    private static boolean isKeyType(Class<?> type) {
+    static boolean isKeyType(Class<?> type) {
         return type == Long.class || type == Integer.class || type == Short.class || type == Byte.class || type == String.class;
     }
 
@@ -127,9 +132,6 @@ public final class EntityType {
 
     private <A extends Annotation> List<EntityField> fieldsWith(Class<A> annotation, ToIntFunction<A> orderOf) {
         List<EntityField> annotated = fields.stream().filter(field -> field.field().isAnnotationPresent(annotation)).toList();
-        for (Field field : declaredFields(entityClass))
-            if (field.isAnnotationPresent(annotation) && annotated.stream().noneMatch(saved -> saved.field().equals(field)))
-                throw new IllegalArgumentException("@" + annotation.getSimpleName() + " field must be saved: " + field);
         if (orderOf == null || annotated.size() < 2) return annotated;
         Set<Integer> orders = new HashSet<>();
         for (EntityField field : annotated) {

@@ -297,14 +297,7 @@ public class NpcAiService {
     }
 
     private PlayerAiState getOrCreateState(long roleId) {
-        PlayerAiState state = aiStateRepo.get(roleId);
-        if (state == null) {
-            state = new PlayerAiState();
-            state.setRoleId(roleId);
-            state.setQuotaDay(GameTime.now().toLocalDate().toEpochDay());
-            aiStateRepo.insert(state);
-        }
-        return state;
+        return aiStateRepo.getOrCreate(roleId, id -> new PlayerAiState(id, GameTime.now().toLocalDate().toEpochDay()));
     }
 
     private String checkAndConsumeQuota(long roleId, long npcId, PlayerAiState state) {

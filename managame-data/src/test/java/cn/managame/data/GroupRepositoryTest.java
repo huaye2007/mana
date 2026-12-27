@@ -54,6 +54,85 @@ class GroupRepositoryTest {
     }
 
     @Test
+    void updatesDoNotCountUnrelatedLoadsOrTheFirstLookupTwice() {
+        items.insert(new Item(7, 1, 2, 1, 1));
+        restart(Duration.ofMinutes(2));
+        assertTrue(items.update(GroupKeys.of(1L), 2, row -> row.amount++));
+        assertEquals(1, items.stats().cache().loadSuccessCount());
+        assertTrue(items.update(GroupKeys.of(1L), 2, row -> items.getGroup(GroupKeys.of(2L))));
+        assertEquals(2, items.stats().cache().loadSuccessCount());
+    }
+
+    @Test
+    void changingKeysInACallbackRestoresTheOriginalSlotEvenIfTheCallbackThrows() {
+        var group = GroupKeys.of(1L);
+        var item = new Item(7, 1, 2, 1, 1);
+        items.insert(item);
+        data.flush();
+        assertThrows(IllegalArgumentException.class, () -> items.update(group, 2, row -> {
+            row.playerId = 3;
+            row.slot = 4;
+        }));
+        assertEquals(1, item.playerId);
+        assertEquals(2, item.slot);
+        assertSame(item, items.get(group, 2));
+        assertEquals(0, items.stats().waiting());
+        var quests = data.repository(Quests.class);
+        var quest = new Quest(8, 1, 2, 3, 4);
+        quests.insert(quest);
+        assertThrows(IllegalStateException.class, () -> quests.update(GroupKeys.of(1L, 2), "3:4", row -> {
+            row.id = row.playerId = row.kind = row.questId = row.step = 0;
+            throw new IllegalStateException();
+        }));
+        assertEquals(List.of(8L, 1L, 2, 3, 4), List.of(quest.id, quest.playerId, quest.kind, quest.questId, quest.step));
+    }
+
+    @Test
+    void requiresNonzeroIdsEvenForAnEmptyGroupButAllowsZeroGroupAndMapKeys() {
+        var invalid = new Item(0, 0, 0, 1, 1);
+        assertThrows(IllegalArgumentException.class, () -> items.insert(invalid));
+        assertThrows(IllegalArgumentException.class, () -> items.update(invalid));
+        assertThrows(IllegalArgumentException.class, () -> items.delete(invalid));
+        var valid = new Item(7, 0, 0, 1, 1);
+        items.insert(valid);
+        assertSame(valid, items.get(GroupKeys.of(0L), 0));
+        data.flush();
+        assertThrows(IllegalArgumentException.class, () -> items.update(GroupKeys.of(0L), 0, row -> row.uid = 0));
+        assertEquals(7, items.get(GroupKeys.of(0L), 0).uid);
+    }
+
+    @Test
+    void aMapperCannotPutAnotherGroupsRowsInTheCacheOrDeleteThem() {
+        var wrong = new MemoryMapper() {
+            @Override public List<Object> loadGroup(EntityType type, GroupKeys key) {
+                return List.of(new Item(42, 2, 1, 7, 1));
+            }
+        };
+        try (var game = GameData.builder().repositories(wrong, List.of(Items.class)).errorHandler(new ReportedFailures()).build()) {
+            var repo = game.repository(Items.class);
+            var key = GroupKeys.of(1L);
+            assertThrows(DataException.class, () -> repo.getGroup(key));
+            assertThrows(DataException.class, () -> repo.deleteGroup(key));
+            game.flush();
+            assertEquals(0, wrong.writes.get());
+        }
+    }
+
+    @Test
+    void removesAllSlotsOfALargeGroupAndLeavesTheOthers() {
+        var group = GroupKeys.of(7L);
+        for (int slot = 0; slot < 2048; slot++) items.insert(new Item(slot + 1, 7, slot, 1, 1));
+        items.insert(new Item(3000, 8, 1, 1, 1));
+        data.flush();
+        var live = items.getGroup(group);
+        items.deleteGroup(group);
+        assertTrue(live.isEmpty());
+        assertTrue(items.getGroup(group).isEmpty());
+        data.flush();
+        assertEquals(List.of(List.of(3000L, 1, 1)), rows());
+    }
+
+    @Test
     void aRejectedDeleteDoesNotBlockOtherIdsAndARepeatedMapKeyFailsOnLoad() {
         List<Object> attempted = new ArrayList<>();
         MemoryMapper storage = new MemoryMapper() {
@@ -341,6 +420,33 @@ class GroupRepositoryTest {
         quests.insert(new Quest(4, 100, 1, 8, 1));
         assertEquals(3, group.size(), "the view is live");
         assertNull(quests.get(GroupKeys.of(100L, 2), MapKeys.of(7, 2)));
+    }
+
+    @Test
+    void compositeMapKeysKeepEmptyParts() {
+        assertEquals(":axe", MapKeys.of("", "axe"));
+        assertEquals("::1:", MapKeys.of("", "", 1, ""));
+        assertEquals(":", MapKeys.of("", ""));
+    }
+
+    @Test
+    void sequentialInsertsCheckTheSlotAfterExpiryBeforeAndAfterFlush() {
+        var storage = new MemoryMapper();
+        try (var other = GameData.builder().repositories(storage, List.of(Items.class)).errorHandler(new ReportedFailures())
+                .flushInterval(Duration.ofMinutes(1)).cacheExpire(Duration.ofNanos(1)).build()) {
+            var bag = other.repository(Items.class);
+            var first = new Item(1, 7, 1, 100, 1);
+            var next = new Item(2, 7, 1, 101, 1);
+            bag.insert(first);
+            assertThrows(IllegalStateException.class, () -> bag.insert(next));
+            other.flush();
+            assertThrows(IllegalStateException.class, () -> bag.insert(next));
+            bag.delete(bag.get(GroupKeys.of(7L), 1));
+            bag.insert(next);
+            other.flush();
+            assertEquals(2L, bag.get(GroupKeys.of(7L), 1).uid);
+            assertEquals(1, storage.rows(Item.class).size());
+        }
     }
 
     @Test

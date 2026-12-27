@@ -90,6 +90,9 @@ These come from the maintainer. Follow them, and ask when a change would bend on
 - **Minimal state.** A class holds only the fields its job needs, like a plain Netty handler. Do not wrap what
   Netty already exposes: socket options go through `ServerBootstrap` / `Bootstrap`, any `ChannelHandler` can be
   added as is.
+- **Do not use `CompletableFuture` anywhere in this project.** This applies to components, examples, benchmarks
+  and tests. Use callbacks for asynchronous results. When a caller must wait for submitted work, use the
+  executor's own task handle.
 - **Simple over rare cases.** Do not build mechanisms for situations that seldom happen; they are hard to
   maintain and cost speed. Document what happens instead: an answer written while a peer's only connection is
   being dialed again is lost, rather than held for the connection to come back. Name methods plainly for what
@@ -257,14 +260,31 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   `DelegatingEntityMapper` around the real mapper, and works out what a type is once, in `prepare`, by a rule of its
   own such as the name of the key field; the framework has no annotation or concept for it.
   Changes are recorded, not copied: the write thread reads the entity when it writes it, so business threads pay no
-  copy and entity collections must be thread-safe. The caches are plain Caffeine, `Caffeine.newBuilder()
+  copy. At build time `EntityType.of` checks that every saved Map or Collection on entities and table logs is
+  initialized to a concurrent implementation safe for traversal by the writer. Reject null, ordinary and read-only
+  collections and synchronized wrappers. `EntityField.valueType()` resolves inherited element types and selects
+  concurrent implementations for nested Map, List and Set interfaces. `EntityField.set` restores subclasses and rejects
+  plain collections from codecs on load without scanning every decoded element. A BSON null for a map or
+  collection field keeps its constructor value. Codecs iterate over lists
+  because a concurrent clear can invalidate an index. The caches are plain Caffeine, `Caffeine.newBuilder()
   .expireAfterAccess(cacheExpire)` with no further tuning or wrapper. Read individual ids with `get(id)` so concurrent
   readers share a load for each key. Keep `loadGroup` for groups and `loadTable` for preloading.
   What reads return is handed over as is, without unmodifiable wrappers: it is for reading. Game data has only these two
   shapes plus logs. At build time MySQL creates missing tables and ordinary columns by default. An existing table
-  needs a primary or unique key on the full id alone. MySQL String ids and group keys use utf8mb4_0900_bin. Both MySQL and MongoDB
+  needs a NOT NULL id and a primary or unique key on the full id alone. Entity ids must be nonzero integers or nonblank strings.
+  MySQL requires NOT NULL on id, group and map keys, and a non-null DEFAULT on every primitive field of an
+  entity or log base table. Numeric id DEFAULT 0 is only a schema placeholder. Check schema and log partition
+  existence through database metadata. Prepare a new log partition outside the write transaction.
+  Use JDBC exception types for retries. Only an explicit transaction rollback permits replay after a failed commit.
+  MongoDB group and map keys must be stored explicitly, even when zero. Validate all repository and entity
+  declarations, prepare log writers before entity mappers, then preload. Reject duplicate ids during a single
+  repository preload. Restore all keys changed by an update callback and reject the change. Let the entity's
+  comparator determine sorted set membership during decoding. MySQL String ids and group keys use
+  utf8mb4_0900_bin. Both MySQL and MongoDB
   create a non-unique index on the `@GroupKey` fields alone unless an existing index starts with all those fields.
-  `@MapKey` is the in-memory lookup key. Only GroupRepository checks for duplicates within a group. Its delete
+  `@MapKey` is the in-memory lookup key. The application serializes changes to one entity or the same group and map key,
+  even across different ids. Order deleteGroup with all changes to that group. Reads may overlap changes.
+  Only GroupRepository checks for duplicates within a group. Its delete
   checks that the slot still holds the supplied id. MySQL validates integer and string lookup column types for
   `@Id` and `@GroupKey` at build, including with `createMissing(false)`. The mappers
   never drop or change existing indexes, and `createMissing(false)` leaves schema management to the application. Log

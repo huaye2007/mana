@@ -55,21 +55,19 @@ public final class ChangeWriter {
     private final ExecutorService writePool;
     /** Held while a round runs, so rounds never overlap. */
     private final Object roundLock = new Object();
+    /** Published before close waits for a running round. */
+    private volatile Long deadline;
 
-    /** Shared by the threads writing one round. Only shutdown sets a deadline. */
+    /** Shared by the threads writing one round. */
     public static final class Round {
-        private final boolean hasDeadline;
-        private final long deadline;
         private final AtomicInteger written = new AtomicInteger(), dropped = new AtomicInteger();
 
-        private Round(boolean hasDeadline, long deadline) {
-            this.hasDeadline = hasDeadline;
-            this.deadline = deadline;
-        }
-
         public int dropped() { return dropped.get(); }
+    }
 
-        private boolean expired() { return hasDeadline && System.nanoTime() - deadline >= 0; }
+    private boolean expired() {
+        Long limit = deadline;
+        return limit != null && System.nanoTime() - limit >= 0;
     }
 
     private interface Write { void run() throws Exception; }
@@ -77,21 +75,22 @@ public final class ChangeWriter {
     private record Failure(Throwable cause, boolean split) {}
 
     /** A second transient failure exhausts the retry. Only a definite rejection can be split. */
-    private static Failure attempt(Round round, AtomicLong failures, Predicate<Throwable> retryable, Write write) {
+    private Failure attempt(AtomicLong failures, Predicate<Throwable> retryable, Write write) {
         for (int attempt = 0; ; attempt++) {
             try {
                 write.run();
                 return null;
             } catch (Throwable cause) {
                 failures.incrementAndGet();
-                if (cause instanceof UnknownWriteResultException) return new Failure(cause, false);
                 try {
+                    Throwable unknown = WriteFailures.find(cause, ignored -> false);
+                    if (unknown != null) return new Failure(unknown, false);
                     if (!retryable.test(cause)) return new Failure(cause, true);
                 } catch (Throwable e) {
                     LOG.log(System.Logger.Level.ERROR, "Cannot classify write failure", e);
                     return new Failure(cause, false);
                 }
-                if (attempt != 0 || round.expired()) return new Failure(cause, false);
+                if (attempt != 0 || expired()) return new Failure(cause, false);
                 LOG.log(System.Logger.Level.WARNING, () -> "Retrying failed write once: " + cause);
             }
         }
@@ -111,39 +110,39 @@ public final class ChangeWriter {
 
     public long roundNanos() { return roundNanos; }
 
-    /** Writes everything waiting, and returns when done. */
-    public Round writeAll() { return writeAll(false, 0); }
-
-    /** Writes everything waiting, starting no write after {@code deadline}, a {@link System#nanoTime()}. */
-    public Round writeAllBefore(long deadline) { return writeAll(true, deadline); }
-
-    /** Makes every change set and log queue refuse changes from now on. */
-    public void refuseChanges() {
+    /** Stops new changes and applies the same deadline to current and subsequent rounds. */
+    public void refuseChanges(long deadline) {
+        this.deadline = deadline;
         changeSets.forEach(ChangeSet::close);
         logQueues.forEach(LogQueue::close);
     }
 
-    /** Hands everything still waiting to the DataErrorHandler, as not written for {@code cause}; returns how many. */
-    public int dropAll(Throwable cause) {
+    /** Total dropped across all rounds, including the one in progress and any shutdown timeout. */
+    public long dropped() {
+        long count = 0;
+        for (ChangeSet changes : changeSets) count += changes.dropped();
+        for (LogQueue logs : logQueues) count += logs.dropped();
+        return count;
+    }
+
+    /** Hands everything still waiting to the DataErrorHandler, as not written for {@code cause}. */
+    public void dropAll(Throwable cause) {
         synchronized (roundLock) {
-            int dropped = 0;
             for (ChangeSet changes : changeSets) {
                 List<PendingChange> waiting = changes.takeAll();
                 changes.dropped.addAndGet(waiting.size());
                 for (PendingChange change : waiting) {
                     change.finished = true;
-                    reportFailure(null, DATA_SAVE_FAILED, changes.type.entityClass(), change.operation, change.entityOrId(), cause);
+                    reportFailure(null, DATA_SAVE_FAILED, changes.type().entityClass(), change.operation, change.entityOrId(), cause);
                 }
                 changes.endRound();
-                dropped += waiting.size();
             }
             for (LogQueue logs : logQueues) {
-                for (Object log; (log = logs.poll()) != null; dropped++) {
+                for (Object log; (log = logs.poll()) != null; ) {
                     logs.dropped.incrementAndGet();
                     reportFailure(null, DATA_LOG_SAVE_FAILED, logs.type, LOG_INSERT, log, cause);
                 }
             }
-            return dropped;
         }
     }
 
@@ -161,10 +160,12 @@ public final class ChangeWriter {
         }
     }
 
-    private Round writeAll(boolean hasDeadline, long deadline) {
+    /** Writes everything waiting, starting no new batch after the shutdown deadline. */
+    public Round writeAll() {
         synchronized (roundLock) {
             long start = measure || LOG.isLoggable(System.Logger.Level.DEBUG) ? System.nanoTime() : 0;
-            Round round = new Round(hasDeadline, deadline);
+            Round round = new Round();
+            if (expired()) return round;
             List<Runnable> writes = new ArrayList<>();
             for (ChangeSet changes : changeSets) if (!changes.isEmpty()) writes.add(() -> writeChanges(changes, round));
             for (LogQueue logs : logQueues) if (!logs.isEmpty()) writes.add(() -> writeLogs(logs, round));
@@ -174,22 +175,31 @@ public final class ChangeWriter {
             }
             List<Future<?>> futures = new ArrayList<>(writes.size());
             for (Runnable write : writes) futures.add(writePool.submit(() -> run(write, round)));
-            // Waits for every write even when interrupted: a round that returned early would let the next one write
-            // a type this one is still writing.
-            boolean interrupted = false;
             for (Future<?> future : futures) {
-                while (!future.isDone()) {
-                    try {
-                        future.get();
-                    } catch (InterruptedException e) {
-                        interrupted = true;
-                    } catch (ExecutionException e) {
-                        // run() has logged it
-                    }
+                try {
+                    await(future);
+                } catch (ExecutionException e) {
+                    // run() has logged it
                 }
             }
-            if (interrupted) Thread.currentThread().interrupt();
             return report(round, start);
+        }
+    }
+
+    /** A round and close both wait for started writes, even when the waiting thread is interrupted. */
+    public static void await(Future<?> write) throws ExecutionException {
+        boolean interrupted = false;
+        try {
+            for (;;) {
+                try {
+                    write.get();
+                    return;
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
         }
     }
 
@@ -227,7 +237,7 @@ public final class ChangeWriter {
             for (DataOperation operation : WRITE_ORDER) {
                 List<PendingChange> rows = byOperation.getOrDefault(operation, List.of());
                 for (int from = 0, to; from < rows.size(); from = to) {
-                    if (round.expired()) return;
+                    if (expired()) return;
                     to = from + Math.min(batchSize, rows.size() - from);
                     writeEntities(round, changes, operation, rows.subList(from, to));
                 }
@@ -238,15 +248,21 @@ public final class ChangeWriter {
     }
 
     private void writeEntities(Round round, ChangeSet changes, DataOperation operation, List<PendingChange> batch) {
-        Failure failure = attempt(round, changes.failures, changes.mapper::isRetryable,
-                () -> changes.mapper.write(changes.type, operation, batch));
+        Failure failure = attempt(changes.failures, changes.mapper::isRetryable, () -> {
+            if (operation != DataOperation.DELETE) {
+                for (PendingChange row : batch)
+                    if (!changes.keys.hasId(row.entity, row.id))
+                        throw new IllegalArgumentException(changes.type() + " changed @Id after recording " + row.id);
+            }
+            changes.mapper.write(changes.type(), operation, batch);
+        });
         if (failure == null) {
             changes.written.addAndGet(batch.size());
             round.written.addAndGet(batch.size());
             for (PendingChange row : batch) row.finished = true;
         } else if (failure.split && batch.size() > 1) {
             for (PendingChange row : batch) {
-                if (round.expired()) return;
+                if (expired()) return;
                 writeEntities(round, changes, operation, List.of(row));
             }
         } else {
@@ -254,7 +270,7 @@ public final class ChangeWriter {
             for (PendingChange row : batch) {
                 row.finished = true;
                 row.rejected = !(failure.cause instanceof UnknownWriteResultException);
-                reportFailure(round, DATA_SAVE_FAILED, changes.type.entityClass(), operation, row.entityOrId(), failure.cause);
+                reportFailure(round, DATA_SAVE_FAILED, changes.type().entityClass(), operation, row.entityOrId(), failure.cause);
             }
         }
     }
@@ -275,10 +291,11 @@ public final class ChangeWriter {
     private void writeLogs(LogQueue logs, Round round) {
         int remaining = logs.size();
         var queued = logs.iterator();
-        while (remaining > 0 && queued.hasNext() && !round.expired()) {
+        while (remaining > 0 && queued.hasNext() && !expired()) {
             int count = Math.min(batchSize, remaining);
             List<Object> batch = new ArrayList<>(count);
             while (batch.size() < count && queued.hasNext()) batch.add(queued.next());
+            if (expired()) break;
             int finished = writeLogs(round, logs, batch);
             logs.removeFirst(finished);
             remaining -= finished;
@@ -287,14 +304,14 @@ public final class ChangeWriter {
 
     /** On a shutdown timeout, leave the unattempted suffix for dropAll. */
     private int writeLogs(Round round, LogQueue logs, List<Object> batch) {
-        Failure failure = attempt(round, logs.failures, logs.writer::isRetryable, () -> logs.writer.write(logs.type, batch));
+        Failure failure = attempt(logs.failures, logs.writer::isRetryable, () -> logs.writer.write(logs.type, batch));
         if (failure == null) {
             logs.written.addAndGet(batch.size());
             round.written.addAndGet(batch.size());
         } else if (failure.split && batch.size() > 1) {
             int finished = 0;
             for (Object log : batch) {
-                if (round.expired()) break;
+                if (expired()) break;
                 finished += writeLogs(round, logs, List.of(log));
             }
             return finished;

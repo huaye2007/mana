@@ -57,7 +57,7 @@ public class UpdateThroughputBenchmark {
         @Setup(Level.Trial) public void start(UpdateThroughputBenchmark benchmark) {
             int first = benchmark.threads.getAndIncrement() * PLAYERS_PER_THREAD;
             for (int i = 0; i < PLAYERS_PER_THREAD; i++) {
-                players[i] = new Player(first + i);
+                players[i] = new Player(first + i + 1);
                 benchmark.players.insert(players[i]);
             }
         }

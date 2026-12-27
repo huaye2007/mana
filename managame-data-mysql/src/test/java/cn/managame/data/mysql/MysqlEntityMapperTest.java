@@ -24,12 +24,15 @@ import cn.managame.data.mysql.annotation.Table;
 import cn.managame.data.spi.UnknownWriteResultException;
 import java.sql.BatchUpdateException;
 import java.sql.SQLException;
+import java.sql.SQLSyntaxErrorException;
+import java.sql.SQLTransactionRollbackException;
 import java.sql.SQLTransientConnectionException;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -237,14 +240,14 @@ class MysqlEntityMapperTest {
     }
 
     @Test
-    void givesUpAfterTwoServerRejectionsWithoutSplitting() {
+    void givesUpAfterTwoExplicitRollbacksWithoutSplitting() {
         players.insert(new Player(1, "ann"));
         players.insert(new Player(2, "bob"));
-        database.serverError = 1290;
+        database.commitFailure = new SQLTransactionRollbackException("rolled back");
         assertThrows(DataException.class, data::flush);
         assertEquals(2, data.stats().entities().getFirst().failures());
         assertEquals(2, reported.all().size());
-        database.serverError = 0;
+        database.commitFailure = null;
         data.flush();
         assertEquals(List.of(), players());
     }
@@ -253,29 +256,37 @@ class MysqlEntityMapperTest {
     void reportsAnUnrecognizedCommitFailureWithoutReplay() {
         players.insert(new Player(1, "ann"));
         players.insert(new Player(2, "bob"));
-        database.serverError = 1142;
+        database.commitFailure = new SQLException("unclassified", "HY000", 1290);
         assertThrows(DataException.class, data::flush);
         assertEquals(1, data.stats().entities().getFirst().failures());
         assertEquals(2, reported.all().size());
-        database.serverError = 0;
+        assertInstanceOf(UnknownWriteResultException.class, reported.all().getFirst().cause());
+        database.commitFailure = null;
         data.flush();
         assertEquals(List.of(), players());
     }
 
     @Test
-    void tellsWhatTheServerCannotDoNowFromWhatTheDataBreaks() {
+    void classifiesJdbcFailuresByTypeEvenWhenWrappedOrMissingAState() {
+        var mapper = new MysqlEntityMapper(database);
+        var batch = new BatchUpdateException();
+        batch.setNextException(new SQLTransactionRollbackException("deadlock"));
+        assertTrue(mapper.isRetryable(batch));
+        assertFalse(mapper.isRetryable(new SQLSyntaxErrorException("missing column")));
+        assertFalse(mapper.isRetryable(new SQLException("unclassified", "40001")));
+    }
+
+    @Test
+    void onlyTypedTemporaryFailuresRetryEvenWithVendorCodes() {
         MysqlEntityMapper mapper = new MysqlEntityMapper(database);
-        for (int error : List.of(1021, 1037, 1038, 1041, 1114, 1203, 1226, 1290, 1317, 1792, 1836))
-            assertTrue(mapper.isRetryable(new SQLException("the server cannot now", "HY000", error)), "MySQL error " + error);
-        BatchUpdateException inABatch = new BatchUpdateException("batch", new int[0]);
-        inABatch.setNextException(new SQLException("read-only", "HY000", 1290));
-        assertTrue(mapper.isRetryable(inABatch), "as a batch's next exception");
-        assertTrue(mapper.isRetryable(new IllegalStateException(new SQLException("read-only", "HY000", 1290))), "as a cause");
+        assertFalse(mapper.isRetryable(new SQLException("unclassified", "HY000", 1290)));
+        assertFalse(new MysqlLogWriter(database).isRetryable(new SQLException("unclassified", "HY000", 1290)));
+        assertTrue(mapper.isRetryable(new IllegalStateException(new SQLTransactionRollbackException("rollback"))));
         assertTrue(mapper.isRetryable(new SQLTransientConnectionException("no connection")), "what every mapper tries again");
         assertFalse(mapper.isRetryable(new UnknownWriteResultException(new SQLTransientConnectionException("lost reply"))));
-        assertTrue(mapper.isRetryable(new SQLException("lock wait", "HY000", 1205)));
+        assertFalse(mapper.isRetryable(new SQLException("lock wait", "HY000", 1205)));
         var suppressed = new SQLException("batch rejected");
-        suppressed.addSuppressed(new SQLException("deadlock", "HY000", 1213));
+        suppressed.addSuppressed(new SQLTransactionRollbackException("deadlock"));
         assertTrue(mapper.isRetryable(suppressed));
         assertFalse(mapper.isRetryable(new SQLException("Data too long for column", "22001", 1406)));
         assertFalse(mapper.isRetryable(new SQLException("Duplicate entry", "23000", 1062)));
@@ -292,6 +303,59 @@ class MysqlEntityMapperTest {
         assertEquals(1, data.stats().entities().getFirst().failures());
         assertEquals(1, reported.all().size());
         assertInstanceOf(UnknownWriteResultException.class, reported.all().getFirst().cause());
+    }
+
+    @Test
+    void anUpdateOfAKeyOnlyTableRestoresOnlyMissingRows() {
+        database.execute("CREATE TABLE marker (id BIGINT DEFAULT 0 PRIMARY KEY)");
+        database.execute("INSERT INTO marker VALUES (1)");
+        try (var other = GameData.builder().repositories(new MysqlEntityMapper(database), List.of(Markers.class))
+                .errorHandler(reported).flushInterval(Duration.ofMinutes(1)).build()) {
+            var repo = other.repository(Markers.class);
+            for (long id : List.of(1L, 2L)) {
+                var marker = new Marker();
+                marker.id = id;
+                repo.update(marker);
+            }
+            other.flush();
+            assertEquals(List.of(List.of(1L), List.of(2L)), database.rows("SELECT id FROM marker ORDER BY id"));
+        }
+    }
+
+    @Table(name = "marker")
+    static class Marker { @Id long id; }
+
+    static class Markers extends SingleRepository<Long, Marker> {}
+
+    @Test
+    void restoringSelectedRowsKeepsEachGroupsKeysAndEncodedValuesTogether() {
+        database.execute("CREATE UNIQUE INDEX uk_slot ON item(player_id, slot)");
+        database.execute("INSERT INTO item VALUES (1, 10, 1, 101, 1), (2, 10, 2, 102, 2), (3, 10, 3, 103, 3)");
+        try (var other = GameData.builder().repositories(new MysqlEntityMapper(database), List.of(Items.class))
+                .errorHandler(reported).flushInterval(Duration.ofMinutes(1)).build()) {
+            var bag = other.repository(Items.class);
+            for (int slot = 1; slot <= 3; slot++) bag.update(GroupKeys.of(10L), slot, item -> item.amount *= 10);
+            database.execute("DELETE FROM item WHERE uid = 2");
+            other.flush();
+            assertEquals(List.of(List.of(1L, 10L, 1, 101, 10), List.of(2L, 10L, 2, 102, 20), List.of(3L, 10L, 3, 103, 30)), items());
+        }
+    }
+
+    @Test
+    void restoringMissingRowsUsesTheValuesEncodedBeforeTheTransaction() {
+        database.execute("CREATE UNIQUE INDEX uk_name ON player(name)");
+        int[] encoded = {0};
+        JsonCodec codec = new JsonCodec() {
+            @Override public String encode(Object value) { return "encoded" + ++encoded[0]; }
+            @Override public Object decode(String json, java.lang.reflect.Type type) { throw new AssertionError(); }
+        };
+        try (var other = GameData.builder().repositories(new MysqlEntityMapper(database, codec), List.of(Players.class))
+                .errorHandler(reported).flushInterval(Duration.ofMinutes(1)).build()) {
+            other.repository(Players.class).update(new Player(5, "ann"));
+            other.flush();
+            assertEquals(List.of(List.of(5L, "ann", "encoded1")), database.rows("SELECT id, name, items FROM player"));
+            assertEquals(1, encoded[0]);
+        }
     }
 
     @Test
@@ -319,7 +383,7 @@ class MysqlEntityMapperTest {
     @Table(name = "player")
     static class WithJson {
         @Id long id;
-        List<String> titles;
+        List<String> titles = new CopyOnWriteArrayList<>();
     }
 
     static final class MissingColumns extends SingleRepository<Long, WithMissingColumn> {}

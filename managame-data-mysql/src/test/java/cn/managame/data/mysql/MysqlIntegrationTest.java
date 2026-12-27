@@ -152,7 +152,7 @@ class MysqlIntegrationTest {
         MysqlDataSource source = scratchDatabase();
         try {
             execute(source, "CREATE TABLE managame_it_string (owner VARCHAR(48) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci,"
-                    + " slot INT, label VARCHAR(4), PRIMARY KEY(owner, slot))");
+                    + " slot INT DEFAULT 0, label VARCHAR(4), PRIMARY KEY(owner, slot))");
             execute(source, "INSERT INTO managame_it_string VALUES ('Alice',1,'a'), ('Bob',1,'b')");
             Fixtures.ReportedFailures failures = new Fixtures.ReportedFailures();
             assertThrows(DataException.class, () -> namedItems(new MysqlEntityMapper(source), failures));
@@ -164,11 +164,14 @@ class MysqlIntegrationTest {
             MysqlEntityMapper checks = MysqlEntityMapper.builder(source).createMissing(false).build();
             assertThrows(DataException.class, () -> namedItems(checks, failures));
             execute(source, "ALTER TABLE managame_it_string MODIFY owner VARCHAR(48) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL");
+            var nullable = assertThrows(DataException.class, () -> namedItems(checks, failures));
+            assertTrue(nullable.getMessage().contains("NOT NULL"));
+            execute(source, "ALTER TABLE managame_it_string MODIFY uid VARCHAR(48) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin NOT NULL");
             namedItems(checks, failures).close();
             execute(source, "ALTER TABLE managame_it_string DROP INDEX uid_only, ADD UNIQUE KEY uid_prefix (uid(1))");
             assertThrows(DataException.class, () -> namedItems(checks, failures));
             execute(source, "ALTER TABLE managame_it_string ADD UNIQUE KEY uid_only (uid)");
-            execute(source, "ALTER TABLE managame_it_string MODIFY uid VARCHAR(48) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin");
+            execute(source, "ALTER TABLE managame_it_string MODIFY uid VARCHAR(48) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL");
             assertThrows(DataException.class, () -> namedItems(checks, failures));
         } finally {
             execute(source, "DROP TABLE IF EXISTS managame_it_string");
@@ -178,10 +181,10 @@ class MysqlIntegrationTest {
     @Test
     void writesToMysql() throws SQLException {
         MysqlDataSource source = scratchDatabase();
-        execute(source, "CREATE TABLE managame_it_player (id BIGINT PRIMARY KEY, name VARCHAR(16), level INT NOT NULL, items JSON)");
-        execute(source, "CREATE TABLE managame_it_item (uid BIGINT PRIMARY KEY, player_id BIGINT NOT NULL, slot INT NOT NULL,"
-                + " amount INT NOT NULL, UNIQUE KEY (player_id, slot))");
-        execute(source, "CREATE TABLE managame_it_log (player_id BIGINT, created_at BIGINT)");
+        execute(source, "CREATE TABLE managame_it_player (id BIGINT DEFAULT 0 PRIMARY KEY, name VARCHAR(16), level INT NOT NULL DEFAULT 0, items JSON)");
+        execute(source, "CREATE TABLE managame_it_item (uid BIGINT DEFAULT 0 PRIMARY KEY, player_id BIGINT NOT NULL DEFAULT 0, slot INT NOT NULL DEFAULT 0,"
+                + " amount INT NOT NULL DEFAULT 0, UNIQUE KEY (player_id, slot))");
+        execute(source, "CREATE TABLE managame_it_log (player_id BIGINT DEFAULT 0, created_at BIGINT DEFAULT 0)");
         long day = Instant.parse("2026-10-31T08:00:00Z").toEpochMilli();
         try (GameData data = GameData.builder().errorHandler(new Fixtures.ReportedFailures())
                 .repositories(new MysqlEntityMapper(source, new Fixtures.Json()), List.of(Players.class, Items.class))
@@ -251,6 +254,24 @@ class MysqlIntegrationTest {
     static final class MadeItems extends GroupRepository<Integer, MadeItem> {}
 
     @Test
+    void refusesMissingPrimaryKeyDefaultsBeforeAddingColumns() throws SQLException {
+        MysqlDataSource source = scratchDatabase();
+        try {
+            execute(source, "CREATE TABLE managame_it_made (id BIGINT PRIMARY KEY, name VARCHAR(32))");
+            for (boolean create : List.of(true, false)) {
+                var mapper = MysqlEntityMapper.builder(source).json(new Fixtures.Json()).createMissing(create).build();
+                var failure = assertThrows(DataException.class, () -> GameData.builder().errorHandler(new Fixtures.ReportedFailures())
+                        .repositories(mapper, List.of(Mades.class)).build().close());
+                if (create) assertTrue(failure.getMessage().contains("managame_it_made.id"), failure::getMessage);
+            }
+            assertEquals(2, count(source, "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE()"
+                    + " AND table_name = 'managame_it_made'"));
+        } finally {
+            execute(source, "DROP TABLE IF EXISTS managame_it_made");
+        }
+    }
+
+    @Test
     void refusesAnIntegerIdMappedToTwoDistinctTextKeys() throws SQLException {
         MysqlDataSource source = scratchDatabase();
         try {
@@ -270,7 +291,7 @@ class MysqlIntegrationTest {
     void createsWhatTheTablesLack() throws SQLException {
         MysqlDataSource source = scratchDatabase();
         try {
-            execute(source, "CREATE TABLE managame_it_made (id BIGINT PRIMARY KEY, name VARCHAR(32))");
+            execute(source, "CREATE TABLE managame_it_made (id BIGINT DEFAULT 0 PRIMARY KEY, name VARCHAR(32))");
             execute(source, "INSERT INTO managame_it_made VALUES (7, 'old')");
             try (GameData data = GameData.builder().errorHandler(new Fixtures.ReportedFailures())
                     .repositories(new MysqlEntityMapper(source, new Fixtures.Json()), List.of(Mades.class, MadeItems.class))
@@ -294,6 +315,13 @@ class MysqlIntegrationTest {
                     + " AND table_name = 'managame_it_made_item' AND index_name <> 'PRIMARY'";
             assertEquals(1, count(source, indexes));
             assertEquals(1, count(source, indexes + " AND column_name = 'player_id' AND non_unique = 1"));
+            assertEquals(3, count(source, "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE()"
+                    + " AND table_name = 'managame_it_made_item' AND is_nullable = 'NO' AND column_default = '0'"));
+            execute(source, "ALTER TABLE managame_it_made_item ALTER COLUMN slot DROP DEFAULT");
+            var checks = MysqlEntityMapper.builder(source).createMissing(false).build();
+            var missing = assertThrows(DataException.class, () -> GameData.builder().errorHandler(new Fixtures.ReportedFailures())
+                    .repositories(checks, List.of(MadeItems.class)).build().close());
+            assertTrue(missing.getMessage().contains("managame_it_made_item.slot"), missing::getMessage);
         } finally {
             for (String table : List.of("managame_it_made", "managame_it_made_item")) execute(source, "DROP TABLE IF EXISTS " + table);
         }
@@ -329,7 +357,7 @@ class MysqlIntegrationTest {
     @Test
     void neverUpdatesTheOwnerOfAnotherUniqueKey() throws SQLException {
         MysqlDataSource source = scratchDatabase();
-        execute(source, "CREATE TABLE managame_it_player (id BIGINT PRIMARY KEY, name VARCHAR(16) UNIQUE, level INT NOT NULL, items JSON)");
+        execute(source, "CREATE TABLE managame_it_player (id BIGINT DEFAULT 0 PRIMARY KEY, name VARCHAR(16) UNIQUE, level INT NOT NULL DEFAULT 0, items JSON)");
         try (GameData data = GameData.builder().errorHandler(new Fixtures.ReportedFailures())
                 .repositories(new MysqlEntityMapper(source, new Fixtures.Json()), List.of(Players.class))
                 .flushInterval(Duration.ofMinutes(1)).build()) {

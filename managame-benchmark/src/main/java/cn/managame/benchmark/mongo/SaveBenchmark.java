@@ -42,7 +42,7 @@ public class SaveBenchmark {
     private Players playerRepository;
     private Bags bagRepository;
     private Items itemRepository;
-    private long nextId = ROWS;
+    private long nextId = ROWS + 1;
 
     @Setup(Level.Trial) public void start() {
         server = new MongoServer();
@@ -50,9 +50,9 @@ public class SaveBenchmark {
         bagRepository = server.data.repository(Bags.class);
         itemRepository = server.data.repository(Items.class);
         for (int i = 0; i < ROWS; i++) {
-            playerRepository.insert(players[i] = new Player(i));
-            bagRepository.insert(bags[i] = new Bag(i));
-            itemRepository.insert(items[i] = new Item(i, i / GROUP_SIZE, i % GROUP_SIZE));
+            playerRepository.insert(players[i] = new Player(i + 1));
+            bagRepository.insert(bags[i] = new Bag(i + 1));
+            itemRepository.insert(items[i] = new Item(i + 1, i / GROUP_SIZE, i % GROUP_SIZE));
         }
         server.data.flush();
     }

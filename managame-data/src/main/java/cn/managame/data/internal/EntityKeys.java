@@ -1,11 +1,12 @@
 package cn.managame.data.internal;
 
+import static cn.managame.FrameworkErrorCodes.DATA_LOAD_FAILED;
+
+import cn.managame.data.DataException;
 import cn.managame.data.GroupKeys;
 import cn.managame.data.MapKeys;
 import cn.managame.data.spi.EntityField;
 import cn.managame.data.spi.EntityType;
-import java.util.Collection;
-import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -13,21 +14,61 @@ import java.util.Objects;
  * them. Not API: it may change in any release.
  */
 public final class EntityKeys {
-    private static final System.Logger LOG = System.getLogger("cn.managame.data");
-    private final EntityType type;
+    final EntityType type;
     private final Class<?> keyType;
 
     public EntityKeys(EntityType type) {
         this.type = type;
         keyType = !type.mapKeys().isEmpty() ? (type.mapKeys().size() == 1 ? EntityType.boxed(type.mapKeys().getFirst().type()) : String.class)
-                : type.id() != null ? EntityType.boxed(type.id().type()) : null;
+                : EntityType.boxed(type.id().type());
     }
 
-    /** What a SingleRepository's ids or a GroupRepository's map keys are: the boxed key type, String, or null. */
+    /** What a SingleRepository's ids or a GroupRepository's map keys are: the boxed key type or String. */
     public Class<?> keyType() { return keyType; }
 
     public Object idOf(Object entity) {
-        return Objects.requireNonNull(type.id().get(Objects.requireNonNull(entity, "entity")), "@Id");
+        return requireId(type.id(), type.id().get(Objects.requireNonNull(entity, "entity")));
+    }
+
+    public boolean hasId(Object entity, Object id) { return type.id().matchesKey(entity, id); }
+
+    public Object checkId(Object id) { return requireId(type.id(), id); }
+
+    /** Restore a changed id so the cached instance still belongs to its slot. */
+    public boolean restoreId(Object entity, Object id) { return restore(type.id(), entity, id); }
+
+    /** Check every component even when a previous one changed. Only composite slots need separate values. */
+    public boolean restoreSlot(Object entity, GroupKeys group, Object slot) {
+        boolean changed = false;
+        for (int i = 0; i < group.size(); i++)
+            changed |= restore(type.groupKeys().get(i), entity, group.valueAt(i));
+        if (type.mapKeys().size() == 1) return changed | restore(type.mapKeys().getFirst(), entity, slot);
+        Object[] parts = (Object[]) slot;
+        for (int i = 0; i < parts.length; i++)
+            changed |= restore(type.mapKeys().get(i), entity, parts[i]);
+        return changed;
+    }
+
+    private static boolean restore(EntityField field, Object entity, Object value) {
+        if (field.matchesKey(entity, value)) return false;
+        field.set(entity, value);
+        return true;
+    }
+
+    public static Object requireId(EntityField field, Object id) {
+        if (id == null || id instanceof Number number && number.longValue() == 0 || id instanceof String text && text.isBlank())
+            throw new IllegalArgumentException(field.field() + " @Id must not be null, zero or blank");
+        if (id.getClass() != EntityType.boxed(field.type()))
+            throw new IllegalArgumentException(field.field() + " @Id has the wrong type: " + id.getClass().getSimpleName());
+        return id;
+    }
+
+    public Object loadedId(Object row) {
+        try {
+            return idOf(row);
+        } catch (IllegalArgumentException e) {
+            throw new DataException(DATA_LOAD_FAILED, "invalid @Id loaded for " + name(), e);
+        }
     }
 
     public GroupKeys groupKeyOf(Object entity) {
@@ -38,56 +79,44 @@ public final class EntityKeys {
 
     public Object mapKeyOf(Object entity) {
         if (type.mapKeys().size() == 1) return Objects.requireNonNull(type.mapKeys().getFirst().get(entity), "@MapKey");
-        Object[] values = new Object[type.mapKeys().size()];
-        for (int i = 0; i < values.length; i++) values[i] = type.mapKeys().get(i).get(entity);
-        return MapKeys.of(values);
+        return MapKeys.of(mapKeyParts(entity));
     }
 
-    /** Throws IllegalArgumentException unless {@code key} has a value of the right type for each GroupKey field. */
-    public GroupKeys checkGroupKey(GroupKeys key) {
+    public Object[] mapKeyParts(Object entity) {
+        Object[] values = new Object[type.mapKeys().size()];
+        for (int i = 0; i < values.length; i++) values[i] = type.mapKeys().get(i).get(entity);
+        return values;
+    }
+
+    public GroupKeys checkGroupKey(GroupKeys key) { return requireGroupKey(type, key); }
+
+    /** Check caller-supplied values before a backend uses them as a query filter. */
+    public static GroupKeys requireGroupKey(EntityType type, GroupKeys key) {
         Objects.requireNonNull(key, "group key");
         if (key.size() != type.groupKeys().size())
-            throw new IllegalArgumentException(name() + " groups have " + type.groupKeys().size() + " key values, not " + key.size());
+            throw new IllegalArgumentException(type + " groups have " + type.groupKeys().size() + " key values, not " + key.size());
         for (int i = 0; i < key.size(); i++) {
             Class<?> expected = EntityType.boxed(type.groupKeys().get(i).type());
             if (key.valueAt(i).getClass() != expected)
-                throw new IllegalArgumentException("group key value " + i + " of " + name() + " must be " + expected.getSimpleName()
+                throw new IllegalArgumentException("group key value " + i + " of " + type + " must be " + expected.getSimpleName()
                         + ", not " + key.valueAt(i).getClass().getSimpleName());
         }
         return key;
     }
 
-    /** Throws IllegalArgumentException unless {@code key} is an id or map key of this entity's type. */
+    /** Check a loaded row without allocating a GroupKeys for each row. */
+    public boolean inGroup(Object row, GroupKeys group) {
+        for (int i = 0; i < group.size(); i++)
+            if (!type.groupKeys().get(i).matchesKey(row, group.valueAt(i))) return false;
+        return true;
+    }
+
+    /** Throws IllegalArgumentException unless {@code key} is a map key of this entity's type. */
     public Object checkKeyType(Object key) {
         if (Objects.requireNonNull(key, "key").getClass() != keyType)
             throw new IllegalArgumentException(name() + " keys are " + keyType.getSimpleName() + ", not " + key.getClass().getSimpleName());
         return key;
     }
 
-    /**
-     * Write threads read entities while business threads change them, so a collection a write thread iterates must be
-     * thread-safe. A field initialized with a plain java.util collection, or not initialized (a load then fills it with
-     * whatever the decoder makes), is named here instead of failing under load.
-     */
-    public void warnNonThreadSafeCollections() {
-        Object newInstance = type.newInstance();
-        for (EntityField field : type.fields()) {
-            boolean map = Map.class.isAssignableFrom(field.type());
-            if (!map && !Collection.class.isAssignableFrom(field.type())) continue;
-            Object value = field.get(newInstance);
-            if (value != null && isThreadSafe(value.getClass())) continue;
-            LOG.log(System.Logger.Level.WARNING, name() + "." + field.name()
-                    + (value == null ? " is not initialized" : " is a " + value.getClass().getName())
-                    + ", which a write thread may read while it is changed; initialize it with a thread-safe collection such as "
-                    + (map ? "ConcurrentHashMap" : "CopyOnWriteArrayList"));
-        }
-    }
-
     private String name() { return type.entityClass().getSimpleName(); }
-
-    private static boolean isThreadSafe(Class<?> type) {
-        String name = type.getName();
-        return name.startsWith("java.util.concurrent.") || name.startsWith("java.util.Collections$Synchronized")
-                || name.startsWith("java.util.Collections$Unmodifiable") || name.startsWith("java.util.ImmutableCollections$");
-    }
 }

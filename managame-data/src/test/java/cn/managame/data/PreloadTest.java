@@ -19,6 +19,8 @@ import cn.managame.data.spi.EntityType;
 import java.time.Duration;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -52,6 +54,18 @@ class PreloadTest {
     private Set<Long> playerIds() { return players.all().stream().map(player -> player.id).collect(Collectors.toSet()); }
 
     @Test
+    void rejectsDuplicateIdsDuringDirectPreload() {
+        MemoryMapper repeated = new MemoryMapper() {
+            @Override public List<Object> loadTable(EntityType type) {
+                return List.of(new Player(1, "ann"), new Player(1, "bob"));
+            }
+        };
+        DataException failure = assertThrows(DataException.class, () -> GameData.builder().errorHandler(new ReportedFailures())
+                .preloadedRepositories(repeated, List.of(Players.class)).build());
+        assertEquals(DATA_LOAD_FAILED, failure.errorCode());
+    }
+
+    @Test
     void rejectsDuplicateMapKeysDuringDirectPreload() {
         MemoryMapper repeated = new MemoryMapper() {
             @Override public List<Object> loadTable(EntityType type) {
@@ -69,10 +83,11 @@ class PreloadTest {
         int askedBefore = database.loads.get();   // by the server that ran before
         assertEquals("ann", players.get(1L).name);
         assertNull(players.get(3L));
+        assertEquals("new", players.getOrCreate(4L, id -> new Player(id, "new")).name);
         assertEquals(2, items.getGroup(GroupKeys.of(1L)).size());
         assertEquals(0, items.getGroup(GroupKeys.of(2L)).size());
         assertEquals(askedBefore, database.loads.get(), "the database is never asked");
-        assertEquals(2, data.stats().entities().getFirst().cached(), "ids that do not exist leave nothing in memory");
+        assertEquals(3, data.stats().entities().getFirst().cached(), "ids that do not exist leave nothing in memory");
     }
 
     @Test
@@ -92,6 +107,38 @@ class PreloadTest {
         data.flush();
         assertEquals(List.of(2L, 3L), database.rows(Player.class).stream().map(row -> row.get("id")).toList());
         assertEquals(List.of(21L), database.rows(Item.class).stream().map(row -> row.get("uid")).toList());
+    }
+
+    @Test
+    void deletingTheLastItemReleasesTheGroup() {
+        items.deleteGroup(GroupKeys.of(1L));
+        for (int i = 2; i < 100; i++) {
+            Item item = new Item(i, i, 1, 5001, 1);
+            items.insert(item);
+            items.delete(item);
+        }
+        assertEquals(0, data.stats().entities().getLast().cached());
+        items.insert(new Item(101, 1, 0, 5002, 1));
+        assertEquals(101, items.get(GroupKeys.of(1L), 0).uid);
+        assertEquals(1, data.stats().entities().getLast().cached());
+    }
+
+    @Test
+    void deletingTheLastSlotCannotLoseAnInsertIntoAnotherSlot() throws Exception {
+        var key = GroupKeys.of(3L);
+        try (var thread = Executors.newSingleThreadExecutor()) {
+            for (long id = 100; id < 300; id += 2) {
+                var old = new Item(id, 3, 0, 1, 1);
+                var added = new Item(id + 1, 3, 1, 1, 1);
+                items.insert(old);
+                var delete = thread.submit(() -> items.delete(old));
+                items.insert(added);
+                delete.get(5, TimeUnit.SECONDS);
+                assertEquals(Set.of(1), items.getGroup(key).keySet());
+                assertSame(added, items.get(key, 1));
+                items.delete(added);
+            }
+        }
     }
 
     @Test

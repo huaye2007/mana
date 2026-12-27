@@ -55,15 +55,17 @@ public abstract class SingleRepository<ID, E> {
     private EntityKeys keys;
     private EntityMapper mapper;
     private ChangeSet changes;
+    /** Replaced at the start of a load so updates without overlapping loads need no second cache lookup. */
+    private volatile Object loadStamp;
     /** Whether the whole table is in memory, so an id not in memory does not exist. */
     private boolean preloaded;
 
     protected SingleRepository() {}
 
     /** A preloaded repository's cache never expires. */
-    final void bind(ChangeSet changes, EntityKeys keys, Duration cacheExpire, boolean preloaded) {
+    final void bind(ChangeSet changes, Duration cacheExpire, boolean preloaded) {
         entityType = changes.type();
-        this.keys = keys;
+        keys = changes.keys();
         mapper = changes.mapper();
         this.changes = changes;
         this.preloaded = preloaded;
@@ -71,16 +73,17 @@ public abstract class SingleRepository<ID, E> {
         entities = cache.recordStats().build(this::load);
     }
 
-    /** Reads the whole table into memory; GameData calls it while building a preloaded repository. */
-    final int preload() {
-        List<Object> rows = loadTable();
-        for (Object row : rows) entities.asMap().put(keys.idOf(row), row);
-        return rows.size();
+    final void preload(List<Object> rows) {
+        for (Object row : rows) {
+            Object id = keys.loadedId(row);
+            if (entities.asMap().putIfAbsent(id, row) != null)
+                throw new DataException(DATA_LOAD_FAILED, entityName() + " has two rows with @Id " + id, null);
+        }
     }
 
     /** The entity, from memory or loaded while this thread waits; null when the database has none. */
     public final E get(ID id) {
-        Object key = keys().checkKeyType(id);
+        Object key = keys().checkId(id);
         return entityOf(preloaded ? entities.getIfPresent(key) : entities.get(key));
     }
 
@@ -105,9 +108,11 @@ public abstract class SingleRepository<ID, E> {
         E existing = get(id);
         if (existing != null) return existing;
         E created = Objects.requireNonNull(factory.apply(id), "factory returned null");
-        if (!id.equals(keys.idOf(created)))
+        if (!keys.hasId(created, id))
             throw new IllegalArgumentException("factory made " + entityName() + " " + keys.idOf(created) + " for " + id);
         return entityOf(entities.asMap().compute(id, (key, current) -> {
+            // The cached miss may have expired while the factory ran, along with another caller's insert.
+            if (current == null && !preloaded) current = load(key);
             if (current != null && current != NOT_FOUND) return current;
             changes.add(INSERT, key, null, null, created);
             return created;
@@ -116,16 +121,19 @@ public abstract class SingleRepository<ID, E> {
 
     /**
      * Changes the entity and records the update in one call, so the two cannot come apart; false, changing nothing,
-     * when the database has no such entity. {@code change} runs on this thread.
+     * when the database has no such entity. {@code change} runs on this thread outside the cache lock and must not
+     * change the id. If a concurrent read reloads the row meanwhile, the updated instance replaces the reloaded one.
      */
     public final boolean update(ID id, Consumer<? super E> change) {
         Objects.requireNonNull(change, "change");
+        Object stamp = loadStamp;
         E entity = get(id);
         if (entity == null) return false;
-        change.accept(entity);
-        // Memory gave the entity for this id a moment ago: recorded under it, without reading the id from the entity
-        // and looking it up again as update(entity) must.
-        changes.add(UPDATE, id, null, null, entity);
+        boolean changedId;
+        try { change.accept(entity); }
+        finally { changedId = keys.restoreId(entity, id); }
+        if (changedId) throw new IllegalArgumentException(entityName() + " update changed @Id " + id);
+        recordUpdate(id, entity, stamp);
         return true;
     }
 
@@ -145,8 +153,9 @@ public abstract class SingleRepository<ID, E> {
      */
     public final void update(E entity) {
         Object id = keys().idOf(entity);
+        Object stamp = loadStamp;
         if (entities.asMap().get(id) == entity) {   // the usual case: the entity in memory changed
-            changes.add(UPDATE, id, null, null, entity);
+            recordUpdate(id, entity, stamp);
             return;
         }
         entities.asMap().compute(id, (key, current) -> {
@@ -156,9 +165,15 @@ public abstract class SingleRepository<ID, E> {
         });
     }
 
+    private void recordUpdate(Object id, E entity, Object stamp) {
+        changes.add(UPDATE, id, null, null, entity);
+        // A reload started before add may still be publishing an older instance. A put waits for it.
+        if (stamp != loadStamp && entities.policy().getIfPresentQuietly(id) != entity) entities.put(id, entity);
+    }
+
     /** Deletes the entity with this id, whether or not it is in memory; nothing when it is known not to exist. */
     public final void delete(ID id) {
-        entities.asMap().compute(keys().checkKeyType(id), (key, current) -> {
+        entities.asMap().compute(keys().checkId(id), (key, current) -> {
             if (current == NOT_FOUND || current == null && preloaded) return current;
             changes.add(DELETE, key, null, null, current);
             return preloaded ? null : NOT_FOUND;
@@ -181,23 +196,18 @@ public abstract class SingleRepository<ID, E> {
      * a change of the id made by another thread meanwhile waits for the load and then applies to its result.
      */
     private Object load(Object id) {
+        loadStamp = new Object();
         PendingChange change = changes.find(id);
         if (change != null) return change.operation() == DELETE ? NOT_FOUND : change.entity();
         Object loaded;
         try {
             loaded = mapper.load(entityType, id);
+            if (loaded != null && !keys.hasId(loaded, id))
+                throw new IllegalArgumentException("wrong @Id returned for " + entityName() + " " + id);
         } catch (Exception e) {
             throw new DataException(DATA_LOAD_FAILED, "cannot load " + entityName() + " " + id, e);
         }
         return loaded == null ? NOT_FOUND : loaded;
-    }
-
-    private List<Object> loadTable() {
-        try {
-            return mapper.loadTable(entityType);
-        } catch (Exception e) {
-            throw new DataException(DATA_LOAD_FAILED, "cannot load the table of " + entityName(), e);
-        }
     }
 
     @SuppressWarnings("unchecked")

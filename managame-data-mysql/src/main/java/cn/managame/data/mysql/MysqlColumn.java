@@ -1,5 +1,6 @@
 package cn.managame.data.mysql;
 
+import cn.managame.data.internal.EntityKeys;
 import cn.managame.data.mysql.annotation.Column;
 import cn.managame.data.spi.EntityField;
 import cn.managame.data.spi.EntityType;
@@ -25,17 +26,19 @@ final class MysqlColumn {
 
     final EntityField field;
     final String name;
+    final boolean id, lookup, key;
     private final String columnType, constraints;
     private final ColumnCodec codec;
 
     /**
-     * @param key         whether the field is the id or a group or map key, whose column is NOT NULL and has no DEFAULT
-     * @param newInstance an entity as its no-argument constructor makes it, whose value a primitive field's column defaults to
      * @param jsonCodec   keeps what is neither a scalar nor has a codec of its own; null when no field needs it
      * @param codecs      the application's choice of a codec for a field, null for a field kept by the rules
      */
-    MysqlColumn(EntityField field, boolean key, Object newInstance, JsonCodec jsonCodec, Function<EntityField, ColumnCodec> codecs) {
+    MysqlColumn(EntityType type, EntityField field, JsonCodec jsonCodec, Function<EntityField, ColumnCodec> codecs) {
         this.field = field;
+        id = field == type.id();
+        lookup = id || type.groupKeys().contains(field);
+        key = lookup || type.mapKeys().contains(field);
         Column column = field.field().getAnnotation(Column.class);
         name = checkName(column == null || column.name().isEmpty() ? snakeCase(field.name()) : column.name());
         // A key is bound as it is where rows are looked for by it, so it is kept as it is: no codec is asked for one.
@@ -45,8 +48,10 @@ final class MysqlColumn {
         codec = own != null ? own : scalar != null ? scalar : jsonColumn(jsonCodec, field.valueType());
         columnType = column == null || column.type().isEmpty() ? codec.columnType() : column.type();
         String defaultValue = column != null && !column.defaultValue().isEmpty() ? column.defaultValue()
-                : field.type().isPrimitive() && !key ? literal(encode(newInstance)) : null;
-        constraints = (key || field.type().isPrimitive() ? " NOT NULL" : "") + (defaultValue == null || key ? "" : " DEFAULT " + defaultValue);
+                : field.type().isPrimitive() ? literal(encodeValue(field.primitiveDefault())) : null;
+        if (field.type().isPrimitive() && (defaultValue == null || defaultValue.isBlank() || defaultValue.strip().equalsIgnoreCase("NULL")))
+            throw new IllegalArgumentException(field.field() + " requires a non-null SQL DEFAULT, specify @Column(defaultValue = ...)");
+        constraints = (key || field.type().isPrimitive() ? " NOT NULL" : "") + (defaultValue == null ? "" : " DEFAULT " + defaultValue);
     }
 
     /** A lookup by String must distinguish case, accents and trailing spaces just as Java does. */
@@ -65,6 +70,10 @@ final class MysqlColumn {
     /** The column value of the entity's field, as JDBC binds it. */
     Object encode(Object entity) {
         Object value = field.get(entity);
+        return id ? EntityKeys.requireId(field, value) : encodeValue(value);
+    }
+
+    private Object encodeValue(Object value) {
         if (value == null) return null;
         try {
             return codec.encode(value);
@@ -79,6 +88,7 @@ final class MysqlColumn {
      */
     void read(Object entity, ResultSet resultSet, int index) throws SQLException {
         Object value = decode(resultSet, index);
+        if (id) EntityKeys.requireId(field, value);
         if (value != null) field.set(entity, value);
     }
 

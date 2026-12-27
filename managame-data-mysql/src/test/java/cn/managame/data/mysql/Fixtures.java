@@ -11,7 +11,11 @@ import cn.managame.data.annotation.MapKey;
 import cn.managame.data.mysql.annotation.PartitionKey;
 import cn.managame.data.mysql.annotation.PartitionType;
 import cn.managame.data.mysql.annotation.Table;
+import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializerProvider;
+import com.fasterxml.jackson.databind.module.SimpleModule;
+import com.fasterxml.jackson.databind.ser.std.StdSerializer;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.UncheckedIOException;
@@ -31,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Logger;
 import javax.sql.DataSource;
@@ -103,7 +108,14 @@ final class Fixtures {
 
     /** The application's JSON codec, here over Jackson. */
     static final class Json implements JsonCodec {
-        private final ObjectMapper mapper = new ObjectMapper();
+        private final ObjectMapper mapper = new ObjectMapper().registerModule(new SimpleModule().addSerializer(
+                new StdSerializer<CopyOnWriteArrayList<?>>(CopyOnWriteArrayList.class, false) {
+                    @Override public void serialize(CopyOnWriteArrayList<?> list, JsonGenerator out, SerializerProvider provider) throws IOException {
+                        out.writeStartArray(list);
+                        for (Object item : list) provider.defaultSerializeValue(item, out);
+                        out.writeEndArray();
+                    }
+                }));
 
         @Override public String encode(Object value) {
             try {
@@ -136,11 +148,11 @@ final class Fixtures {
         JdbcDataSource h2 = new JdbcDataSource();
         h2.setURL("jdbc:h2:mem:data" + DATABASES.incrementAndGet() + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1");
         Database database = new Database(h2);
-        database.execute("CREATE TABLE player (id BIGINT PRIMARY KEY, name VARCHAR(8), level INT NOT NULL, gold BIGINT NOT NULL, items VARCHAR(4000))");
-        database.execute("CREATE TABLE item (uid BIGINT PRIMARY KEY, player_id BIGINT NOT NULL, slot INT NOT NULL, config_id INT NOT NULL,"
-                + " amount INT NOT NULL)");
+        database.execute("CREATE TABLE player (id BIGINT DEFAULT 0 PRIMARY KEY, name VARCHAR(8), level INT NOT NULL DEFAULT 0, gold BIGINT NOT NULL DEFAULT 0, items VARCHAR(4000))");
+        database.execute("CREATE TABLE item (uid BIGINT DEFAULT 0 PRIMARY KEY, player_id BIGINT NOT NULL DEFAULT 0, slot INT NOT NULL DEFAULT 0, config_id INT NOT NULL DEFAULT 0,"
+                + " amount INT NOT NULL DEFAULT 0)");
         for (String suffix : List.of("", "_20261030", "_20261031"))
-            database.execute("CREATE TABLE item_log" + suffix + " (player_id BIGINT, config_id INT, delta INT, created_at BIGINT)");
+            database.execute("CREATE TABLE item_log" + suffix + " (player_id BIGINT DEFAULT 0, config_id INT DEFAULT 0, delta INT DEFAULT 0, created_at BIGINT DEFAULT 0)");
         return database;
     }
 
@@ -151,12 +163,13 @@ final class Fixtures {
     static final class Database implements DataSource {
         private final JdbcDataSource h2;
         final AtomicInteger indexReads = new AtomicInteger();
+        final AtomicInteger tableReads = new AtomicInteger();
         volatile boolean refuseNextConnection;
         volatile boolean failAfterNextClose;
         volatile boolean failAfterNextCommit;
         volatile boolean refuseRollback;
-        /** A MySQL error code every write fails with, as a server that cannot write now answers; 0 for none. */
-        volatile int serverError;
+        volatile String failAfter;
+        volatile SQLException commitFailure;
         /** Every SQL text a connection prepared. */
         final Set<String> prepared = ConcurrentHashMap.newKeySet();
 
@@ -198,6 +211,7 @@ final class Fixtures {
                     return Proxy.newProxyInstance(DatabaseMetaData.class.getClassLoader(), new Class<?>[] {DatabaseMetaData.class},
                             (p, m, a) -> {
                                 if (m.getName().equals("getIndexInfo")) indexReads.incrementAndGet();
+                                if (m.getName().equals("getTables")) tableReads.incrementAndGet();
                                 try {
                                     return m.invoke(metadata, a);
                                 } catch (InvocationTargetException e) {
@@ -216,11 +230,15 @@ final class Fixtures {
                     connection.commit();
                     throw new SQLRecoverableException("connection lost before the commit was acknowledged");
                 }
-                if (method.getName().equals("commit") && serverError != 0)
-                    throw new SQLException("MySQL error " + serverError, "HY000", serverError);
+                if (method.getName().equals("commit") && commitFailure != null) throw commitFailure;
                 if (method.getName().equals("prepareStatement")) prepared.add((String) arguments[0]);
                 try {
-                    return method.invoke(connection, arguments);
+                    Object result = method.invoke(connection, arguments);
+                    if (method.getName().equals(failAfter) && (!failAfter.equals("setAutoCommit") || Boolean.TRUE.equals(arguments[0]))) {
+                        failAfter = null;
+                        throw new IllegalStateException("connection hook failed after " + method.getName());
+                    }
+                    return result;
                 } catch (InvocationTargetException e) {
                     throw e.getCause();
                 }

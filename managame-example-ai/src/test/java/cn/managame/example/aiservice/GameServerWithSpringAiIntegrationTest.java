@@ -58,7 +58,7 @@ import org.springframework.core.env.MapPropertySource;
 /**
  * 全生命周期端到端联调测试：同时启动两台真实的 {@code managame-example} 游戏服（区服 2 与区服 3）以及一台真实的
  * {@code managame-example-ai} Spring AI 服务（JDBC {@code ChatMemory} + 多区服 {@code GameServerMcpRegistry}），
- * 全程采用 {@code GameRuntime} + {@code Continuation} 回调（无 {@code CompletableFuture}）验证：
+ * 全程采用 {@code GameRuntime} + {@code Continuation} 回调验证：
  * <ol>
  *   <li>MCP 独立 NPC/GM Token 鉴权、防低权限伪造 GM 身份与双 Token 零停机热轮换</li>
  *   <li>多区服 MCP 路由（区服 2 与区服 3 各自独立背包状态，NPC 与 GM 精准回调目标区服）与工具目录热刷新</li>
@@ -383,10 +383,6 @@ class GameServerWithSpringAiIntegrationTest {
             int nodeId, int worldRpcPort, int aiServicePort, String npcToken, String gmToken) throws Exception {
         String jdbcUrl = "jdbc:h2:mem:ai_example_" + nodeId + "_" + UUID.randomUUID().toString().replace("-", "")
                 + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1";
-        try (var conn = java.sql.DriverManager.getConnection(jdbcUrl, "sa", "test");
-             var stmt = conn.createStatement()) {
-            stmt.executeUpdate("CREATE TABLE `user` (`user_id` BIGINT NOT NULL, `role_id_map` MEDIUMTEXT NOT NULL, PRIMARY KEY (`user_id`))");
-        }
         var ctx = new AnnotationConfigApplicationContext();
         ctx.getEnvironment().getPropertySources().addFirst(new MapPropertySource("game-test-" + nodeId, Map.of(
                 "rpc.node", nodeId,

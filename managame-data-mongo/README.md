@@ -29,8 +29,8 @@ public class Player {
 - An entity needs `@Collection(name)`; `prepare` refuses a class without it with `IllegalArgumentException`. Its `@Id`
   is `_id`, and every other saved field is named after the field in snake case, or by `@Field(name)`. The annotations
   are in `cn.managame.data.mongo.annotation`; the mapper in `cn.managame.data.mongo`.
-- Collections and maps (with String, Integer or Long keys) are arrays and documents of their elements, created again
-  as the class the field is initialized with. byte and short are stored as int32. Reading a fractional or out-of-range
+- Collections and maps (with String, Integer or Long keys) are arrays and documents of their elements.
+  byte and short are stored as int32. Reading a fractional or out-of-range
   value into either field fails. Float and char use double and string.
   Anything else is as the database's codec registry has it, where the application registers its own classes. A long,
   int, boolean, double, String or byte[] that the driver's own codec would write is made into its BSON value at once,
@@ -38,7 +38,20 @@ public class Player {
   asked as any other. Timed in a loop on one thread without a server, an entity of ten such fields and a map of twenty
   longs is encoded in about 0.7 µs and 3.4 KB, where through the codecs it took 2.5 µs and 18 KB, and decoded in about
   0.9 µs and 1.5 KB, where it took 2.7 µs and 17.6 KB.
-- A field missing from a document keeps the value the constructor gives it, so fields can be added without migrating.
+- If two document keys such as `"01"` and `"1"` convert to the same Integer or Long, loading fails.
+  String keys keep both entries.
+- Initialize each map and collection field with a concurrent implementation. A null, ordinary or read-only
+  collection, or a synchronized wrapper, fails the build. The mapper restores the initial collection,
+  including `ConcurrentHashMap.newKeySet()` and subclasses with fixed element types such as
+  `Scores extends ConcurrentHashMap<String, Integer>`.
+  A sorted set field is buffered as a list until the entity's comparator can decide which values are distinct.
+- Nested `Map`, `List` and `Set` interfaces decode into `ConcurrentHashMap`, `CopyOnWriteArrayList` and
+  `CopyOnWriteArraySet` respectively. A null map value cannot be loaded into `ConcurrentHashMap`.
+  The decoder adds elements to copy-on-write lists and sets in one batch.
+- A missing, null, numeric zero or blank `_id` fails the load. Store every `@GroupKey` and `@MapKey` explicitly.
+  These keys may be zero. A missing or null key fails decoding. Ordinary missing fields keep their constructor values.
+  A BSON null for a map or collection field
+  also leaves the initialized collection in place. Elements still decode according to their own types.
 
 ## The index created for you
 

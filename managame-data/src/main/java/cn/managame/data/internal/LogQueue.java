@@ -31,6 +31,8 @@ public final class LogQueue {
 
     public Class<?> type() { return type; }
 
+    public void prepare() { writer.prepare(type); }
+
     public int capacity() { return capacity; }
 
     /** Logs waiting for acknowledgement, including the batch being written. */

@@ -25,7 +25,7 @@ import io.netty.buffer.ByteBufAllocator;
 import io.netty.channel.EventLoopGroup;
 import java.net.InetSocketAddress;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import org.openjdk.jmh.annotations.Benchmark;
@@ -69,7 +69,8 @@ public class PurchaseTcpBenchmark {
             Client client = clients[i] = new Client();
             Bootstrap bootstrap = new Bootstrap().group(group).channel(CountingSocketChannel.class).handler(pipeline(client));
             client.network = NetworkClient.connect(bootstrap, new InetSocketAddress("127.0.0.1", port));
-            client.connection = client.open.get(10, TimeUnit.SECONDS);
+            client.connection = client.open.poll(10, TimeUnit.SECONDS);
+            if (client.connection == null) throw new AssertionError("No purchase connection");
         }
     }
 
@@ -116,7 +117,7 @@ public class PurchaseTcpBenchmark {
     }
 
     private static final class Client extends FrameHandler {
-        final CompletableFuture<Connection> open = new CompletableFuture<>();
+        final ArrayBlockingQueue<Connection> open = new ArrayBlockingQueue<>(1);
         final Semaphore window = new Semaphore(WINDOW);
         final int[] received = new int[PER_CLIENT];
         NetworkClient network;
@@ -124,7 +125,7 @@ public class PurchaseTcpBenchmark {
         int sequence;
         boolean invalid;
 
-        @Override public void onActive(Connection connection) { open.complete(connection); }
+        @Override public void onActive(Connection connection) { open.add(connection); }
 
         void send(int index) throws InterruptedException {
             if (!window.tryAcquire(10, TimeUnit.SECONDS)) throw new AssertionError("No purchase replies");

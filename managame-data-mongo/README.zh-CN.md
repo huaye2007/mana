@@ -27,13 +27,24 @@ public class Player {
 
 - 实体需要 `@Collection(name)`；没有时 `prepare` 抛 `IllegalArgumentException`。`@Id` 存为 `_id`，其他要保存的字段名是字段名
   的下划线形式，或由 `@Field(name)` 指定。注解在 `cn.managame.data.mongo.annotation` 包里，Mapper 在 `cn.managame.data.mongo`。
-- 集合和 Map（key 为 String、Integer 或 Long）存为由元素组成的数组和文档，加载时创建成字段初始化时的那个类。byte 和 short 存为 int32，读取时遇到小数或超出范围的值会报错。
+- 集合和 Map（key 为 String、Integer 或 Long）存为由元素组成的数组和文档。byte 和 short 存为 int32，读取时遇到小数或超出范围的值会报错。
   float 和 char 分别存为 double 和 string。其他类型按数据库的 codec registry 处理，应用在那里注册自己的类。
   long、int、boolean、double、String、byte[] 如果用的是驱动自带的 codec，就直接转成对应的 BSON 值，不需要 codec 外面那层
   writer 和文档；应用为这些类注册了自己的 codec 时，照样走它的 codec。单线程循环计时、不连服务器：十个这类字段加一个
   二十项 long 的 map 的实体，编码约 0.7 微秒、3.4 KB（经过 codec 时是 2.5 微秒、18 KB），解码约 0.9 微秒、1.5 KB（原来是
   2.7 微秒、17.6 KB）。
-- 文档里缺少的字段保留构造器给的值，所以加字段不需要迁移数据。
+- 文档中不同的键转成 Integer 或 Long 后相同（例如 `"01"` 和 `"1"`）会导致加载失败。String 键保留这两项。
+- 每个 Map 和集合字段都要用并发集合初始化。未初始化、普通集合、只读集合和同步包装类都会让构建失败。
+  解码时保留初始集合类型，包括 `ConcurrentHashMap.newKeySet()` 和固定泛型参数的子类，
+  如 `Scores extends ConcurrentHashMap<String, Integer>`。
+  排序集合字段先按列表解码，回填时由实体指定的比较器去重。
+- 嵌套的 `Map`、`List`、`Set` 接口分别按 `ConcurrentHashMap`、`CopyOnWriteArrayList`、`CopyOnWriteArraySet` 解码。
+  `ConcurrentHashMap` 不接受 null 值，读取到这样的条目会报错。
+  解码写时复制列表和集合时先收集元素，再一次性加入，避免每个元素触发一次复制。
+- 文档的 `_id` 缺失、为 null、数值 0 或空白字符串时，加载失败。`@GroupKey` 和 `@MapKey` 可以为 0，
+  缺失或为 null 时解码失败。升级前请补齐旧文档的键。普通字段缺失时保留构造器给的值。
+  Map 或集合字段本身为 BSON null 时也保留初始化的并发集合。
+  集合内部的元素仍按各自的类型解码。
 
 ## 自动建索引
 

@@ -19,7 +19,7 @@ public final class PendingChange implements Change {
     boolean finished;
     /** A rejected insert, distinct from an insert whose commit could not be confirmed. */
     boolean rejected;
-    /** An insert still being written when this change replaced it. Cleared at the end of that round. */
+    /** An insert or replacement in progress when this change arrived. Cleared at the end of that round. */
     PendingChange priorInsert;
 
     PendingChange(DataOperation operation, Object id, Object mapKey, Object entity) {

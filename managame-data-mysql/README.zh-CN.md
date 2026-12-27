@@ -31,8 +31,18 @@ public class Player {
   `@Column(name)` 指定。注解在 `cn.managame.data.mysql.annotation` 包里，Mapper、`JsonCodec` 和 `ColumnCodec` 在
   `cn.managame.data.mysql`。
 - 基本类型及其包装类、String、char、byte[] 各占一列。其他类型（集合、Map、对象、枚举）通过交给 Mapper 或 Writer 的
-  `JsonCodec` 存成 JSON 列，`JsonCodec` 由应用提供，例如用 Jackson 实现；JSON 列会解码成字段初始化时的那个类。想用别的
-  方式存的字段可以有自己的 codec，见[按自己的方式存字段](#按自己的方式存字段)。
+  `JsonCodec` 存成 JSON 列，`JsonCodec` 由应用提供，例如用 Jackson 实现。解码器接收 `EntityField.valueType()` 选择的类型，
+  例如 `Scores extends ConcurrentHashMap<String, Integer>` 会先解码为 `ConcurrentHashMap<String, Integer>`，
+  再由 `EntityField.set` 填入初始化好的 `Scores` 实例。
+  排序集合字段解码时传入列表类型，保留所有元素，回填时由实体指定的比较器去重。
+- 实体和日志表的 Map 和集合字段都要用并发集合初始化。未初始化、普通集合、只读集合和同步包装类都会让构建失败。
+  自定义 `JsonCodec` 或 `ColumnCodec` 给集合字段返回普通集合时，加载失败，该行不会进入缓存。
+  对于大列表，解码器可以先读到临时列表，再一次性构造 `CopyOnWriteArrayList`。
+  `ConcurrentHashMap` 无法接收 null 值，升级前请检查已有 JSON。
+  单个字段可以指定自己的 codec，见[按自己的方式存字段](#按自己的方式存字段)。
+- 编码 `CopyOnWriteArrayList` 时要用迭代器遍历。先读 `size()` 再按下标取值，期间发生 `clear()` 就可能越界。
+  [Jackson 示例](src/test/java/cn/managame/data/mysql/Fixtures.java) 给应用的 `ObjectMapper` 注册了使用迭代器的序列化器，
+  对嵌套列表也生效。
 - 列是 NULL 时，字段保留实体构造器给的值；所以给类加一个字段后，之前存的行读出来，这个字段和新建实体时一样。
 - 类没有 `@Table` 时构建失败并抛 `IllegalArgumentException`，有 JSON 字段却没有 codec 抛 `IllegalStateException`。
 
@@ -44,9 +54,17 @@ public class Player {
 - **新增字段的列**通过 `ALTER TABLE ... ADD COLUMN` 逐个添加，`@Id` 除外。
 - **分组查询索引**只包含 `@GroupKey` 列，按注解指定的顺序建普通索引。已有索引以全部组键列开头时直接复用。
 
-已有表必须有 `@Id` 列，并在完整的 id 列上单独建主键或唯一键。只有复合唯一键或字符串前缀唯一索引都不符合要求。
-缺少 id 列、缺少独立唯一约束或无法读取索引信息时，构建会报 `DATA_LOAD_FAILED`，设置 `createMissing(false)` 时也一样。
+已有表的 `@Id` 列必须为 `NOT NULL`，并在完整的 id 列上单独建主键或唯一键。只有复合唯一键或字符串前缀唯一索引都不符合要求。
+缺少 id 列、id 允许为空、缺少独立唯一约束或无法读取索引信息时，构建会报 `DATA_LOAD_FAILED`，设置 `createMissing(false)` 时也一样。
 升级前请先为每行补齐唯一 id 并建立约束。
+
+升级前也要把 `@GroupKey`、`@MapKey` 列设为 `NOT NULL`。实体表和日志基表中，所有 Java 基本类型字段都要有非 NULL 的
+`DEFAULT`，包括数值主键、分组键和 Map 键。新增列优先使用 `@Column(defaultValue = ...)`，否则取无参构造器的值。
+已有列只检查是否有非 NULL 默认值，允许与构造值不同。缺少默认值时，即使设置 `createMissing(false)` 也会启动失败，
+框架不会修改已有列。
+
+数值主键的 `DEFAULT 0` 只用于表结构占位。包括直接执行 SQL 在内，插入时都应显式指定有效主键。
+加载时会逐行拒绝零主键和空白主键。按需加载的表不会在启动时扫描所有数据，请在升级前清理这些记录。
 
 启动时也会检查 `@Id` 和 `@GroupKey` 的列类型，设置 `createMissing(false)` 时仍会检查。整数查询键需要整数列，
 避免用数字查询文本列时同时匹配 `'1'` 和 `'01'`。类型不兼容时构建报 `DATA_LOAD_FAILED`，Mapper 不自动转换已有列。
@@ -125,7 +143,8 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
 ## 写实体
 
 - **每批一个事务**。语句被拒绝时先回滚，再拆批重写。提交确认丢失时，数据库可能已提交。
-  提交结果未知时逐条上报 `UnknownWriteResultException`，跳过重放和拆批。已确认提交后，关闭连接报错也不会重复写入。
+  提交结果未知时逐条上报 `UnknownWriteResultException`，跳过重放和拆批。连接代理在 `commit()` 中抛出运行时异常也按此处理。
+  确认提交成功后，恢复自动提交或关闭连接失败只记录告警。
   重试时保留原操作，插入仍按插入执行。替换时在同一事务内先执行所有删除，再插入新行。
   同组替换也按 `batchSize` 分批。应用如果在组键和槽位上建了唯一索引，换位跨批次或拆成单行重试时可能发生唯一键冲突。
 - **INSERT** 使用 JDBC 批处理。开启 `rewriteBatchedStatements=true` 后，驱动可以把插入合并成多行语句。
@@ -134,12 +153,12 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
   至少 8 行且 id 为 int 或 long 的批次使用
   [VALUES ROW](https://dev.mysql.com/doc/refman/8.0/en/values.html) 构造数据表，按 id 关联更新，每条语句最多 100 行。
   其他情况使用批量 `UPDATE ... WHERE id = ?`。更新数量不确定时，在同一事务中批量核对 id
-  并补插缺失行。唯一值被其他 id 占用时会报告冲突。
+  并补插缺失行，复用事务开始前编码的字段值。只有键字段的实体也会检查 id，只补插缺失的行。唯一值被其他 id 占用时会报告冲突。
 - **DELETE** 按单个 id 删除，或用每条最多 100 个 id 的 `IN` 语句分批删除。
 - 启动时通常每张表只读取一次索引元数据。更改索引后要重新构建 Mapper。
-- **哪些失败会重试。** 连接断开或被拒、超时、死锁（1213）或锁等待（1205），以及 MySQL 暂时无法写入的情况，包括
-  只读（主库被切走之后就是这样，错误 1290、1792、1836）、磁盘或表满（1021、1114）、内存或资源不足（1037、1038、1041）、
-  用户的连接数或资源用尽（1203、1226）、语句被杀（1317）。提交前发生这类故障或明确回滚后，原批次立即重试一次。
+- **哪些失败会重试。** 提交前根据 JDBC 异常类型识别连接失败、超时和事务回滚，原批次立即重试一次。
+  提交时只有 `SQLTransactionRollbackException` 允许重试。驱动仅返回普通 `SQLException`（如部分只读故障）
+  时不按临时故障重试，若发生在提交时则上报结果未知，禁止重放。表结构通过元数据检查。
   明确拒绝的批次拆成单行写入。最终失败的记录在本轮交给 `DataErrorHandler`。
   `MysqlLogWriter` 也遵循这套规则，避免因提交回执丢失而重复追加日志。
 - 连接池要大于 GameData 的 `writeThreads` 加上同时进行的加载数。
@@ -178,9 +197,10 @@ public class ItemLog {
 
 - 日志类遵守实体的规则（字段不能是 final、有无参构造器），但没有 key。
 - `@PartitionKey` 用于分表：VALUE 直接用整数或 String 字段作为后缀，DAY、MONTH、YEAR 把毫秒时间戳按 Writer 的分区时区
-  （默认 UTC）格式化。首次用到时不存在的分区表会在事务之外用 `CREATE TABLE IF NOT EXISTS ... LIKE` 基表创建，因为 DDL 会
-  提交事务。
+  （默认 UTC）格式化。首次写入分表前，Writer 通过 JDBC 元数据核对完整表名。缺表时在事务外用
+  `CREATE TABLE IF NOT EXISTS ... LIKE` 基表创建。后续批次复用已准备的 SQL，运行期间请保留仍在写入的分表。
 - 一批日志一个事务，不管它们分到几张分区表。
+- 没有 `@PartitionKey` 时，启动时生成 INSERT 语句，每批日志直接写入基表。
 
 ## 日志
 

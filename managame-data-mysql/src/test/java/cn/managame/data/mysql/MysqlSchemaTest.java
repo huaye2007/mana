@@ -22,14 +22,21 @@ import cn.managame.data.mysql.Fixtures.ReportedFailures;
 import cn.managame.data.mysql.annotation.Column;
 import cn.managame.data.mysql.annotation.Table;
 import cn.managame.data.spi.EntityMapper;
+import cn.managame.data.spi.EntityType;
+import java.lang.reflect.Type;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CopyOnWriteArraySet;
 import org.junit.jupiter.api.Test;
 
 /** What the entity mapper creates of its tables while GameData is built, and how a field is kept by a codec of the application's. */
@@ -82,7 +89,7 @@ class MysqlSchemaTest {
 
     @Test
     void refusesToInventIdsOrUpdateByAPartOfACompositeKey() {
-        database.execute("CREATE TABLE pet (owner_id BIGINT, slot INT, kind INT, PRIMARY KEY(owner_id, slot))");
+        database.execute("CREATE TABLE pet (owner_id BIGINT DEFAULT 0, slot INT DEFAULT 0, kind INT DEFAULT 0, PRIMARY KEY(owner_id, slot))");
         database.execute("INSERT INTO pet VALUES (101, 1, 2), (102, 1, 5)");
         MysqlEntityMapper mapper = new MysqlEntityMapper(database);
         assertEquals(DATA_LOAD_FAILED, assertThrows(DataException.class, () -> build(mapper, List.of(Pets.class))).errorCode());
@@ -97,6 +104,289 @@ class MysqlSchemaTest {
     }
 
     @Test
+    void rejectsNullableUniqueIdsBeforePreloadingOrAddingColumns() {
+        database.execute("CREATE TABLE pet (uid BIGINT UNIQUE, owner_id BIGINT, slot INT)");
+        database.execute("INSERT INTO pet VALUES (0, 1, 1), (NULL, 1, 2), (NULL, 1, 3)");
+        for (boolean create : List.of(true, false)) {
+            if (!create) database.execute("ALTER TABLE pet ADD COLUMN kind INT");
+            var mapper = MysqlEntityMapper.builder(database).createMissing(create).build();
+            var error = assertThrows(DataException.class, () -> GameData.builder().errorHandler(new ReportedFailures())
+                    .preloadedRepositories(mapper, List.of(Pets.class)).build().close());
+            assertEquals(DATA_LOAD_FAILED, error.errorCode());
+            assertTrue(error.getMessage().contains("pet.uid"));
+            assertTrue(error.getMessage().contains("NOT NULL"));
+            if (create) assertThrows(IllegalStateException.class, () -> database.rows("SELECT kind FROM pet"));
+        }
+    }
+
+    public static class Scores extends ConcurrentHashMap<String, Integer> {}
+
+    @Test
+    void requiresNonNullGroupAndMapKeysEvenWithDefaults() {
+        for (String key : List.of("owner_id", "slot")) {
+            database.execute("CREATE TABLE pet (uid BIGINT DEFAULT 0 PRIMARY KEY, owner_id BIGINT DEFAULT 0 NOT NULL,"
+                    + " slot INT DEFAULT 0 NOT NULL, kind INT DEFAULT 0 NOT NULL)");
+            database.execute("ALTER TABLE pet ALTER COLUMN " + key + " DROP NOT NULL");
+            for (boolean create : List.of(true, false)) {
+                var mapper = MysqlEntityMapper.builder(database).createMissing(create).build();
+                var error = assertThrows(DataException.class, () -> build(mapper, List.of(Pets.class)).close());
+                assertTrue(error.getMessage().contains("pet." + key), error::getMessage);
+                assertTrue(error.getMessage().contains("NOT NULL"));
+            }
+            database.execute("DROP TABLE pet");
+        }
+    }
+
+    @Test
+    void rejectsZeroIdsAtTheMapperBoundary() {
+        var mapper = new MysqlEntityMapper(database);
+        var type = EntityType.of(Pet.class);
+        mapper.prepare(type);
+        assertThrows(IllegalArgumentException.class, () -> mapper.load(type, 0L));
+        record Row(Object id, Object entity) implements cn.managame.data.spi.Change {}
+        var batch = List.of(new Row(0L, new Pet()));
+        for (var operation : cn.managame.data.DataOperation.values())
+            assertThrows(IllegalArgumentException.class, () -> mapper.write(type, operation, batch));
+        assertTrue(database.rows("SELECT uid FROM pet").isEmpty());
+        database.execute("INSERT INTO pet (uid) VALUES (0)");
+        assertThrows(IllegalArgumentException.class, () -> mapper.write(type, cn.managame.data.DataOperation.DELETE, List.of(new Row("0", null))));
+        assertEquals(1, database.rows("SELECT uid FROM pet").size());
+    }
+
+    @Table(name = "account")
+    static class Account {
+        @Id String id;
+        @GroupKey String owner;
+        @MapKey int slot;
+    }
+
+    @Test
+    void refusesNumericArgumentsForTextKeysBeforeJdbcCanCoerceThem() {
+        var mapper = new MysqlEntityMapper(database);
+        var type = EntityType.of(Account.class);
+        mapper.prepare(type);
+        database.execute("INSERT INTO account VALUES ('1', '1', 1), ('01', '01', 2)");
+        record Row(Object id, Object entity) implements cn.managame.data.spi.Change {}
+        assertThrows(IllegalArgumentException.class, () -> mapper.load(type, 1L));
+        assertThrows(IllegalArgumentException.class, () -> mapper.loadGroup(type, GroupKeys.of(1L)));
+        assertThrows(IllegalArgumentException.class, () -> mapper.write(type, cn.managame.data.DataOperation.DELETE, List.of(new Row(1L, null))));
+        assertEquals(2, database.rows("SELECT id FROM account").size());
+    }
+
+    @Table(name = "options")
+    static class Options {
+        @Id long id;
+        boolean enabled;
+        @Column(defaultValue = "42") int points = 8;
+        short rank = 3;
+    }
+
+    @Table(name = "bad_default")
+    static class BadDefault {
+        @Id long id;
+        @Column(defaultValue = "NULL") int score;
+    }
+
+    @Test
+    void usesFalseConstructorValuesAndExplicitDefaultsAndRejectsNull() {
+        var mapper = new MysqlEntityMapper(database);
+        mapper.prepare(EntityType.of(Options.class));
+        database.execute("INSERT INTO options (id) VALUES (1)");
+        var options = database.rows("SELECT enabled, points, rank FROM options").getFirst();
+        assertEquals(0, ((Number) options.get(0)).intValue());
+        assertEquals(42, options.get(1));
+        assertEquals(3, ((Number) options.get(2)).intValue());
+        assertThrows(IllegalArgumentException.class, () -> mapper.prepare(EntityType.of(BadDefault.class)));
+    }
+
+    @Test
+    void createsDefaultsForPrimitiveKeysAndOrdinaryColumns() {
+        build(new MysqlEntityMapper(database), List.of(Pets.class)).close();
+        database.execute("INSERT INTO pet (kind) VALUES (5)");
+        assertEquals(List.of(List.of(0L, 0L, 0, 5)), database.rows("SELECT uid, owner_id, slot, kind FROM pet"));
+        try (var data = build(new MysqlEntityMapper(database), List.of(Pets.class))) {
+            var pets = data.repository(Pets.class);
+            assertEquals(DATA_LOAD_FAILED, assertThrows(DataException.class, () -> pets.getGroup(GroupKeys.of(0L))).errorCode());
+        }
+        assertThrows(DataException.class, () -> GameData.builder().errorHandler(new ReportedFailures())
+                .preloadedRepositories(new MysqlEntityMapper(database), List.of(Pets.class)).build().close());
+    }
+
+    @Test
+    void rejectsMissingPrimitiveDefaultsOnExistingTables() {
+        for (String column : List.of("uid", "owner_id", "slot", "kind")) {
+            database.execute("CREATE TABLE pet (uid BIGINT DEFAULT 0 PRIMARY KEY, owner_id BIGINT DEFAULT 0 NOT NULL,"
+                    + " slot INT DEFAULT 0 NOT NULL, kind INT DEFAULT 0 NOT NULL)");
+            database.execute("ALTER TABLE pet ALTER COLUMN " + column + " DROP DEFAULT");
+            for (boolean create : List.of(true, false)) {
+                var mapper = MysqlEntityMapper.builder(database).createMissing(create).build();
+                var error = assertThrows(DataException.class, () -> build(mapper, List.of(Pets.class)).close());
+                assertTrue(error.getMessage().contains("pet." + column), error::getMessage);
+                assertTrue(error.getMessage().contains("DEFAULT"));
+            }
+            database.execute("DROP TABLE pet");
+        }
+    }
+
+    static class Titles extends CopyOnWriteArrayList<String> {}
+
+    @Table(name = "profile")
+    static class Profile {
+        static int created;
+        @Id long id;
+        Map<String, Integer> scores = new Scores();
+        List<String> titles = new Titles();
+        Profile() { created++; }
+    }
+
+    static final class Profiles extends SingleRepository<Long, Profile> {}
+
+    @Test
+    void preparesOnceAndRestoresConcurrentSubclassesWithFixedTypeArguments() {
+        Profile.created = 0;
+        try (var data = build(new MysqlEntityMapper(database, new Json()), List.of(Profiles.class))) {
+            assertEquals(1, Profile.created);
+            var profiles = data.repository(Profiles.class);
+            var profile = new Profile();
+            profile.id = 1L;
+            profile.scores.put("ann", 42);
+            profile.titles.add("one");
+            profiles.insert(profile);
+            data.flush();
+            var loaded = profiles.get(1L);
+            assertInstanceOf(Scores.class, loaded.scores);
+            assertInstanceOf(Titles.class, loaded.titles);
+            assertEquals(profile.scores, loaded.scores);
+            assertEquals(profile.titles, loaded.titles);
+        }
+    }
+
+    @Test
+    void jsonLoadsKeepConcurrentCollectionsIncludingNestedValues() {
+        try (var data = build(new MysqlEntityMapper(database, new Json()), List.of(Loadouts.class))) {
+            var bags = data.repository(Loadouts.class);
+            var original = new Loadout();
+            original.id = 1;
+            original.amounts.putAll(Map.of(1, 3L, 2, 4L));
+            original.titles.addAll(List.of("one", "two"));
+            original.badges.addAll(Set.of(1, 2));
+            original.rewards.put("daily", new CopyOnWriteArrayList<>(List.of(5L, 8L)));
+            bags.insert(original);
+            data.flush();
+            var loaded = bags.get(1L);
+            assertInstanceOf(ConcurrentHashMap.class, loaded.amounts);
+            assertInstanceOf(CopyOnWriteArrayList.class, loaded.titles);
+            assertInstanceOf(CopyOnWriteArraySet.class, loaded.badges);
+            assertInstanceOf(ConcurrentHashMap.class, loaded.rewards);
+            assertInstanceOf(CopyOnWriteArrayList.class, loaded.rewards.get("daily"));
+            loaded.amounts.merge(1, 1L, Long::sum);
+            loaded.titles.add("three");
+            loaded.badges.add(3);
+            loaded.rewards.get("daily").add(13L);
+            bags.update(loaded);
+            data.flush();
+            var stored = bags.get(1L);
+            assertEquals(Map.of(1, 4L, 2, 4L), stored.amounts);
+            assertEquals(List.of("one", "two", "three"), stored.titles);
+            assertEquals(Set.of(1, 2, 3), stored.badges);
+            assertEquals(List.of(5L, 8L, 13L), stored.rewards.get("daily"));
+        }
+    }
+
+    @Table(name = "loadout")
+    static class Loadout {
+        @Id long id;
+        Map<Integer, Long> amounts = new ConcurrentHashMap<>();
+        List<String> titles = new CopyOnWriteArrayList<>();
+        Collection<Integer> badges = new CopyOnWriteArraySet<>();
+        Map<String, List<Long>> rewards = new ConcurrentHashMap<>();
+    }
+
+    static final class Loadouts extends SingleRepository<Long, Loadout> {}
+
+    @Test
+    void refusesAPlainMapFromACustomCodecBeforePreloadingIt() {
+        var json = new JsonCodec() {
+            @Override public String encode(Object value) { return "{}"; }
+            @Override public Object decode(String json, Type type) { return new HashMap<>(); }
+        };
+        var mapper = new MysqlEntityMapper(database, json);
+        try (var data = build(mapper, List.of(Heroes.class))) {
+            data.repository(Heroes.class).insert(new Hero(1L, "ann"));
+        }
+        var failure = assertThrows(DataException.class, () -> GameData.builder().errorHandler(new ReportedFailures())
+                .preloadedRepositories(mapper, List.of(Heroes.class)).build().close());
+        assertEquals(DATA_LOAD_FAILED, failure.errorCode());
+        assertTrue(failure.getCause().getMessage().contains("Hero.skills"));
+        assertTrue(failure.getCause().getMessage().contains("java.util.HashMap"));
+    }
+
+    static class NestedLists extends ConcurrentHashMap<String, List<Long>> {}
+    static class NestedRewards {
+        Map<String, List<Long>> rewards = new NestedLists();
+    }
+
+    static class Direct {
+        NestedLists rewards = new NestedLists();
+    }
+
+    @Test
+    void resolvesNestedListsInAConcreteFieldDeclaration() {
+        var field = EntityType.of(Direct.class).fields().getFirst();
+        var loaded = new Direct();
+        field.set(loaded, new Json().decode("{\"daily\":[7]}", field.valueType()));
+        assertInstanceOf(NestedLists.class, loaded.rewards);
+        assertInstanceOf(CopyOnWriteArrayList.class, loaded.rewards.get("daily"));
+        assertEquals(List.of(7L), loaded.rewards.get("daily"));
+    }
+
+    @Test
+    void resolvesNestedListsWhenTheOuterMapBindsBothTypeArguments() {
+        var field = EntityType.of(NestedRewards.class).fields().getFirst();
+        var decoded = assertInstanceOf(ConcurrentHashMap.class, new Json().decode("{\"daily\":[1]}", field.valueType()));
+        assertInstanceOf(CopyOnWriteArrayList.class, decoded.get("daily"));
+        assertEquals(List.of(1L), decoded.get("daily"));
+    }
+
+    @SuppressWarnings("rawtypes")
+    static class Unbound {
+        Map scores = new ConcurrentHashMap<>();
+        Map<String, List> lists = new ConcurrentHashMap<>();
+        Map<String, Long> amounts = new StringMap<>();
+    }
+
+    static class StringMap<V> extends ConcurrentHashMap<String, V> {}
+
+    @Test
+    void jsonUsesOneIteratorEvenIfTheListIsClearedWhileEncoding() {
+        var titles = new CopyOnWriteArrayList<>(List.of("one", "two")) {
+            @Override public Iterator<String> iterator() {
+                var snapshot = super.iterator();
+                clear();
+                return snapshot;
+            }
+
+            @Override public String get(int index) {
+                throw new AssertionError("a concurrent clear can invalidate an index");
+            }
+        };
+        assertEquals("{\"daily\":[\"one\",\"two\"]}", new Json().encode(Map.of("daily", titles)));
+        assertTrue(titles.isEmpty());
+    }
+
+    @Test
+    void jsonDoesNotFallBackToOrdinaryCollectionsWhenTypeArgumentsDiffer() {
+        var json = new Json();
+        for (var field : EntityType.of(Unbound.class).fields()) {
+            boolean lists = field.name().equals("lists");
+            Object copy = json.decode(lists ? "{\"x\":[1]}" : "{\"x\":1}", field.valueType());
+            var map = assertInstanceOf(ConcurrentHashMap.class, copy);
+            if (lists) assertInstanceOf(CopyOnWriteArrayList.class, map.get("x"));
+            if (field.name().equals("amounts")) assertEquals(1L, map.get("x"));
+        }
+    }
+
+    @Test
     void rejectsNumericLookupsOnStringIdsAndGroupKeys() {
         database.execute("CREATE TABLE pet (uid VARCHAR(32) PRIMARY KEY, owner_id BIGINT, slot INT, kind INT)");
         database.execute("INSERT INTO pet VALUES ('1', 7, 1, 1), ('01', 7, 2, 2)");
@@ -107,7 +397,7 @@ class MysqlSchemaTest {
             assertTrue(failure.getMessage().contains("pet.uid"));
         }
         database.execute("DROP TABLE pet");
-        database.execute("CREATE TABLE pet (uid BIGINT PRIMARY KEY, owner_id VARCHAR(32), slot INT)");
+        database.execute("CREATE TABLE pet (uid BIGINT DEFAULT 0 PRIMARY KEY, owner_id VARCHAR(32), slot INT DEFAULT 0)");
         DataException failure = assertThrows(DataException.class, () -> build(new MysqlEntityMapper(database), List.of(Pets.class)));
         assertTrue(failure.getMessage().contains("pet.owner_id"));
         assertThrows(IllegalStateException.class, () -> database.rows("SELECT kind FROM pet"));
@@ -137,7 +427,7 @@ class MysqlSchemaTest {
 
     @Test
     void addsTheColumnsOfFieldsAddedSinceTheTableWasMade() {
-        database.execute("CREATE TABLE hero (id BIGINT PRIMARY KEY, name VARCHAR(32))");
+        database.execute("CREATE TABLE hero (id BIGINT DEFAULT 0 PRIMARY KEY, name VARCHAR(32))");
         database.execute("INSERT INTO hero VALUES (7, 'old')");
         try (GameData data = build(new MysqlEntityMapper(database, new Json()), List.of(Heroes.class))) {
             Hero stored = data.repository(Heroes.class).get(7L);
@@ -172,7 +462,7 @@ class MysqlSchemaTest {
 
     @Test
     void addsTheGroupIndexEvenWhenStoredMapKeysRepeat() {
-        database.execute("CREATE TABLE pet (uid BIGINT PRIMARY KEY, owner_id BIGINT NOT NULL, slot INT NOT NULL, kind INT NOT NULL)");
+        database.execute("CREATE TABLE pet (uid BIGINT DEFAULT 0 PRIMARY KEY, owner_id BIGINT NOT NULL DEFAULT 0, slot INT NOT NULL DEFAULT 0, kind INT NOT NULL DEFAULT 0)");
         database.execute("INSERT INTO pet VALUES (1, 100, 0, 0), (2, 100, 0, 0)");
         try (GameData data = build(new MysqlEntityMapper(database), List.of(Pets.class))) {
             assertEquals(List.of(List.of("owner_id", false)), secondaryIndexColumns("pet"));
@@ -183,7 +473,7 @@ class MysqlSchemaTest {
 
     @Test
     void reusesAnExistingUniqueIndexStartingWithTheGroup() {
-        database.execute("CREATE TABLE pet (uid BIGINT PRIMARY KEY, owner_id BIGINT NOT NULL, slot INT NOT NULL, kind INT NOT NULL)");
+        database.execute("CREATE TABLE pet (uid BIGINT DEFAULT 0 PRIMARY KEY, owner_id BIGINT NOT NULL DEFAULT 0, slot INT NOT NULL DEFAULT 0, kind INT NOT NULL DEFAULT 0)");
         database.execute("CREATE UNIQUE INDEX pet_owner_slot ON pet (owner_id, slot)");
         build(new MysqlEntityMapper(database), List.of(Pets.class)).close();
         assertEquals(List.of(List.of("owner_id", true), List.of("slot", true)), secondaryIndexColumns("pet"));
@@ -216,11 +506,11 @@ class MysqlSchemaTest {
         assertEquals(DATA_LOAD_FAILED, assertThrows(DataException.class, () -> build(checksOnly, List.of(Heroes.class))).errorCode(), "no table");
         assertThrows(IllegalStateException.class, () -> database.rows("SELECT id FROM hero"));
 
-        database.execute("CREATE TABLE hero (id BIGINT PRIMARY KEY, name VARCHAR(32))");
+        database.execute("CREATE TABLE hero (id BIGINT DEFAULT 0 PRIMARY KEY, name VARCHAR(32))");
         assertEquals(DATA_LOAD_FAILED, assertThrows(DataException.class, () -> build(checksOnly, List.of(Heroes.class))).errorCode(), "no column");
         assertThrows(IllegalStateException.class, () -> database.rows("SELECT level FROM hero"));
 
-        database.execute("CREATE TABLE pet (uid BIGINT PRIMARY KEY, owner_id BIGINT, slot INT, kind INT)");
+        database.execute("CREATE TABLE pet (uid BIGINT DEFAULT 0 PRIMARY KEY, owner_id BIGINT NOT NULL DEFAULT 0, slot INT NOT NULL DEFAULT 0, kind INT DEFAULT 0)");
         build(checksOnly, List.of(Pets.class)).close();
         assertTrue(secondaryIndexColumns("pet").isEmpty());
     }
@@ -291,7 +581,7 @@ class MysqlSchemaTest {
 
     @Test
     void createsAColumnAsItsAnnotationSays() {
-        database.execute("CREATE TABLE knight (id BIGINT PRIMARY KEY)");
+        database.execute("CREATE TABLE knight (id BIGINT DEFAULT 0 PRIMARY KEY)");
         database.execute("INSERT INTO knight VALUES (1)");
         try (GameData data = build(withCodecs(), List.of(Knights.class))) {
             Knight stored = data.repository(Knights.class).get(1L);

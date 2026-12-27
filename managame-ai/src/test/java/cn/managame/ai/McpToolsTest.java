@@ -35,7 +35,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -174,9 +174,9 @@ class McpToolsTest {
             assertEquals("ok", invokeSync(tools, "kick_player", "{\"roleId\":88}").data());
             assertEquals(List.of(88L), target.kicked);
 
-            CompletableFuture<McpToolResult> async = new CompletableFuture<>();
-            tools.call("query_rank", "{\"roleId\":99}", Map.of("X-Agent", "npc-ai"), null, async::complete);
-            assertEquals("rank#99@1(npc-ai)", async.get(5, TimeUnit.SECONDS).data());
+            var async = new ArrayBlockingQueue<McpToolResult>(1);
+            tools.call("query_rank", "{\"roleId\":99}", Map.of("X-Agent", "npc-ai"), null, async::add);
+            assertEquals("rank#99@1(npc-ai)", async.poll(5, TimeUnit.SECONDS).data());
 
             assertEquals("pong:hello", invokeSync(tools, "ping_tool", "{\"msg\":\"hello\"}").data());
 
@@ -246,19 +246,19 @@ class McpToolsTest {
             assertFalse(npcVisible.stream().anyMatch(d -> d.name().equals("kick_player")));
 
             // Async query_rank calls ctx.reply on "simulated-rpc-io", yet `after` runs on "player-route" via complete()!
-            CompletableFuture<McpToolResult> ok = new CompletableFuture<>();
+            var ok = new ArrayBlockingQueue<McpToolResult>(1);
             String verbatimArgs = "{ \"roleId\" : 99 }";
-            tools.call("query_rank", verbatimArgs, Map.of("X-Role", "npc", "X-Agent", "bot"), null, ok::complete);
-            assertEquals(SUCCESS, ok.get(5, TimeUnit.SECONDS).code());
+            tools.call("query_rank", verbatimArgs, Map.of("X-Role", "npc", "X-Agent", "bot"), null, ok::add);
+            assertEquals(SUCCESS, ok.poll(5, TimeUnit.SECONDS).code());
             assertNotEquals("simulated-rpc-io", afterThreadName.get(), "after must not block the RPC I/O thread");
             assertEquals("player-route", afterThreadName.get());
             assertEquals(verbatimArgs, auditedRawJson.get());
             assertEquals(List.of("auth:before", "audit:before", "audit:after:0", "auth:after:0:verified-npc"), trace);
 
             trace.clear();
-            CompletableFuture<McpToolResult> refused = new CompletableFuture<>();
-            tools.call("kick_player", "{\"roleId\":1}", Map.of("X-Role", "npc"), null, refused::complete);
-            assertEquals(AI_TOOL_REJECTED, refused.get(5, TimeUnit.SECONDS).code());
+            var refused = new ArrayBlockingQueue<McpToolResult>(1);
+            tools.call("kick_player", "{\"roleId\":1}", Map.of("X-Role", "npc"), null, refused::add);
+            assertEquals(AI_TOOL_REJECTED, refused.poll(5, TimeUnit.SECONDS).code());
             assertEquals(List.of("auth:before"), trace);
         }
     }
@@ -418,19 +418,19 @@ class McpToolsTest {
             }
             @Override public void after(McpToolCall call, McpToolResult result) { order.add("after:" + result.code()); }
         };
-        CompletableFuture<Integer> answer = new CompletableFuture<>();
+        var answer = new ArrayBlockingQueue<Integer>(1);
         try (McpTools tools = McpTools.builder().timeout(null).intercept(List.of(slow)).register(List.of(new GameTools())).build()) {
             tools.call("online_count", "{}", result -> {
                 order.add("callback:" + result.code());
-                answer.complete(result.code());
+                answer.add(result.code());
             });
             assertTrue(entered.await(5, TimeUnit.SECONDS));
             tools.close();
-            assertFalse(answer.isDone());
+            assertTrue(answer.isEmpty());
         } finally {
             release.countDown();
         }
-        assertEquals(AI_CLOSED, answer.get(5, TimeUnit.SECONDS));
+        assertEquals(AI_CLOSED, answer.poll(5, TimeUnit.SECONDS));
         assertEquals(List.of("after:" + AI_CLOSED, "callback:" + AI_CLOSED), order);
     }
 
@@ -477,9 +477,9 @@ class McpToolsTest {
 
         assertTrue(tools.definitions().stream().filter(d -> d.name().equals("grant_once")).findFirst().orElseThrow().idempotent());
 
-        CompletableFuture<McpToolResult> timedOut = new CompletableFuture<>();
-        tools.call("grant_once", "{}", timedOut::complete);
-        McpToolResult queuedTimeout = timedOut.get(5, TimeUnit.SECONDS);
+        var timedOut = new ArrayBlockingQueue<McpToolResult>(1);
+        tools.call("grant_once", "{}", timedOut::add);
+        McpToolResult queuedTimeout = timedOut.poll(5, TimeUnit.SECONDS);
         assertEquals(AI_TIMEOUT, queuedTimeout.code());
         assertTrue(queuedTimeout.message().contains("before it started; it will not run"), queuedTimeout.message());
         assertNotNull(deferredTask.get());
@@ -496,8 +496,8 @@ class McpToolsTest {
                 .metrics(metrics)
                 .register(List.of(target))
                 .build();
-        CompletableFuture<McpToolResult> first = new CompletableFuture<>();
-        limited.call("hold", "{}", first::complete);
+        var first = new ArrayBlockingQueue<McpToolResult>(1);
+        limited.call("hold", "{}", first::add);
         assertTrue(holdEntered.await(5, TimeUnit.SECONDS));
         assertEquals(1, limited.inFlight());
 
@@ -507,7 +507,7 @@ class McpToolsTest {
 
         limited.close();
         assertTrue(limited.isClosed());
-        assertEquals(AI_CLOSED, first.get(5, TimeUnit.SECONDS).code());
+        assertEquals(AI_CLOSED, first.poll(5, TimeUnit.SECONDS).code());
         assertEquals(0, limited.inFlight());
         assertEquals(AI_CLOSED, invokeSync(limited, "grant_once", "{}").code());
         assertEquals(2L, metrics.counterValue("managame.ai.mcp.closed", ""));
@@ -629,21 +629,21 @@ class McpToolsTest {
                             call.context().reply("forwarded:" + call.toolName() + ":" + call.routeKey()));
                 })
                 .build()) {
-            CompletableFuture<McpToolResult> ok = new CompletableFuture<>();
+            var ok = new ArrayBlockingQueue<McpToolResult>(1);
             gateTools.call("proxy_bag",
                     "{\"roleId\":\"1795519194523264001\",\"itemId\":\"2001\"}",
                     Map.of("X-Role-Id", "1795519194523264001"),
                     null,
-                    ok::complete);
-            assertEquals("forwarded:proxy_bag:" + snowflake, ok.get(5, TimeUnit.SECONDS).data());
+                    ok::add);
+            assertEquals("forwarded:proxy_bag:" + snowflake, ok.poll(5, TimeUnit.SECONDS).data());
 
-            CompletableFuture<McpToolResult> denied = new CompletableFuture<>();
+            var denied = new ArrayBlockingQueue<McpToolResult>(1);
             gateTools.call("proxy_bag",
                     "{\"roleId\":\"1795519194523264002\",\"itemId\":2001}",
                     Map.of("X-Role-Id", "1795519194523264001"),
                     null,
-                    denied::complete);
-            assertEquals(AI_TOOL_REJECTED, denied.get(5, TimeUnit.SECONDS).code());
+                    denied::add);
+            assertEquals(AI_TOOL_REJECTED, denied.poll(5, TimeUnit.SECONDS).code());
 
             assertEquals("forwarded:proxy_grant:1795519194523264001",
                     invokeSync(gateTools, "proxy_grant", "{\"roleId\":\"1795519194523264001\",\"count\":5}").data());
@@ -702,13 +702,13 @@ class McpToolsTest {
             }
 
             // Inbound X-Ai-Timeout-Ms narrows the default 30s timeout, runs `after` before `callback`, and never on AiTimer
-            CompletableFuture<McpToolResult> timedOut = new CompletableFuture<>();
+            var timedOut = new ArrayBlockingQueue<McpToolResult>(1);
             tools.call("hang_async", "{}", Map.of("X-Ai-Timeout-Ms", "80"), null, res -> {
                 callbackThread.set(Thread.currentThread().getName());
                 order.add("callback:" + res.code());
-                timedOut.complete(res);
+                timedOut.add(res);
             });
-            assertEquals(AI_TIMEOUT, timedOut.get(5, TimeUnit.SECONDS).code());
+            assertEquals(AI_TIMEOUT, timedOut.poll(5, TimeUnit.SECONDS).code());
             assertEquals(List.of("after:" + AI_TIMEOUT, "callback:" + AI_TIMEOUT), order);
             assertNotEquals("managame-ai-timer", afterThread.get());
             assertNotEquals("managame-ai-timer", callbackThread.get());
@@ -716,8 +716,8 @@ class McpToolsTest {
     }
 
     private static McpToolResult invokeSync(McpTools tools, String name, String argsJson) throws Exception {
-        CompletableFuture<McpToolResult> f = new CompletableFuture<>();
-        tools.call(name, argsJson, f::complete);
-        return f.get(5, TimeUnit.SECONDS);
+        var f = new ArrayBlockingQueue<McpToolResult>(1);
+        tools.call(name, argsJson, f::add);
+        return f.poll(5, TimeUnit.SECONDS);
     }
 }

@@ -1,19 +1,25 @@
 package cn.managame.data.mysql;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import cn.managame.data.DataException;
 import cn.managame.data.GameData;
+import cn.managame.data.LogRepository;
+import cn.managame.data.annotation.Id;
 import cn.managame.data.mysql.Fixtures.Database;
 import cn.managame.data.mysql.Fixtures.ItemLog;
 import cn.managame.data.mysql.Fixtures.ItemLogs;
 import cn.managame.data.mysql.Fixtures.ReportedFailures;
+import cn.managame.data.mysql.annotation.Table;
 import cn.managame.data.spi.UnknownWriteResultException;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
+import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -26,6 +32,120 @@ class MysqlLogWriterTest {
     private GameData start(MysqlLogWriter writer) {
         return GameData.builder().logRepositories(writer, List.of(ItemLogs.class)).errorHandler(reported)
                 .flushInterval(Duration.ofMinutes(1)).cacheExpire(Duration.ofMinutes(2)).build();
+    }
+
+    @Test
+    void requiresPrimitiveDefaultsOnTheLogBaseTable() {
+        database.execute("ALTER TABLE item_log ALTER COLUMN delta DROP DEFAULT");
+        var writer = new MysqlLogWriter(database);
+        var error = assertThrows(DataException.class, () -> writer.prepare(ItemLog.class));
+        assertTrue(error.getMessage().contains("item_log.delta"), error::getMessage);
+    }
+
+    @Table(name = "event_log")
+    static class Event { @Id long id; }
+
+    @Test
+    void refusesAnUnsetIdOnALogWithAnExplicitPrimaryKey() {
+        database.execute("CREATE TABLE event_log (id BIGINT DEFAULT 0 PRIMARY KEY)");
+        var writer = new MysqlLogWriter(database);
+        writer.prepare(Event.class);
+        assertThrows(IllegalArgumentException.class, () -> writer.write(Event.class, List.of(new Event())));
+        assertTrue(database.rows("SELECT id FROM event_log").isEmpty());
+    }
+
+    @Test
+    void writesAnUnpartitionedBatchWithOneTransaction() {
+        try (var data = GameData.builder().logRepositories(new MysqlLogWriter(database), List.of(Logins.class))
+                .errorHandler(reported).flushInterval(Duration.ofMinutes(1)).build()) {
+            var logs = data.repository(Logins.class);
+            logs.insert(new Login(100));
+            logs.insert(new Login(200));
+            database.failAfterNextCommit = true;
+            assertThrows(DataException.class, data::flushLogs);
+            assertEquals(2, reported.all().size());
+            assertInstanceOf(UnknownWriteResultException.class, reported.all().getFirst().cause());
+            logs.insert(new Login(300));
+            data.flushLogs();
+        }
+        assertEquals(List.of(List.of(100L), List.of(200L), List.of(300L)), database.rows("SELECT player_id FROM item_log ORDER BY player_id"));
+    }
+
+    @Table(name = "item_log")
+    static class Login {
+        long playerId;
+        Login() {}
+        Login(long playerId) { this.playerId = playerId; }
+    }
+
+    static class Logins extends LogRepository<Login> {}
+
+    @Table(name = "item_log")
+    static class UnsafeLog {
+        List<Long> playerIds = new ArrayList<>();
+    }
+
+    static class UnsafeLogs extends LogRepository<UnsafeLog> {}
+
+    @Test
+    void aBadLogMappingFailsBeforeAnyEntityTableIsCreated() {
+        database.execute("DROP TABLE item");
+        assertThrows(IllegalArgumentException.class, () -> GameData.builder().errorHandler(reported)
+                .repositories(new MysqlEntityMapper(database), List.of(Fixtures.Items.class))
+                .logRepositories(new MysqlLogWriter(database), List.of(UnsafeLogs.class)).build());
+        assertTrue(database.rows("SELECT table_name FROM information_schema.tables WHERE table_name='item'").isEmpty());
+    }
+
+    @Test
+    void rejectsUnsafeLogCollectionsBeforePreparingSql() {
+        var error = assertThrows(IllegalArgumentException.class, () -> new MysqlLogWriter(database).prepare(UnsafeLog.class));
+        assertTrue(error.getMessage().contains("UnsafeLog.playerIds"));
+    }
+
+    @Test
+    void neverReplaysLogsWhenAConnectionHookFailsDuringOrAfterCommit() {
+        try (var data = GameData.builder().logRepositories(new MysqlLogWriter(database), List.of(Logins.class))
+                .errorHandler(reported).flushInterval(Duration.ofMinutes(1)).build()) {
+            var logs = data.repository(Logins.class);
+            int expected = 0;
+            for (String method : List.of("commit", "setAutoCommit", "close")) {
+                logs.insert(new Login(100));
+                logs.insert(new Login(200));
+                expected += 2;
+                database.failAfter = method;
+                if (method.equals("commit")) {
+                    assertThrows(DataException.class, data::flushLogs);
+                    var unknown = assertInstanceOf(UnknownWriteResultException.class, reported.all().getFirst().cause());
+                    assertInstanceOf(IllegalStateException.class, unknown.getCause());
+                } else data.flushLogs();
+                assertEquals(2, reported.all().size());
+                assertEquals(expected, database.rows("SELECT player_id FROM item_log").size(), method);
+            }
+        }
+    }
+
+    @Test
+    void uncheckedRollbackFailureDoesNotMaskAnUncertainCommit() {
+        database.failAfterNextCommit = true;
+        database.failAfter = "rollback";
+        var unknown = assertThrows(UnknownWriteResultException.class, () -> Jdbc.inTransaction(database, connection -> {}));
+        assertInstanceOf(IllegalStateException.class, unknown.getSuppressed()[0]);
+    }
+
+    @Test
+    void checksTheExactPartitionNameOnceBeforeWriting() throws Exception {
+        database.execute("CREATE TABLE itemXlogX20261101 (id BIGINT)");
+        try (var connection = database.getConnection()) {
+            assertTrue(MysqlSchema.tableExists(connection, "item_log_20261030"));
+            assertFalse(MysqlSchema.tableExists(connection, "item_log_20261101"));
+        }
+        var writer = new MysqlLogWriter(database);
+        writer.prepare(ItemLog.class);
+        int before = database.tableReads.get();
+        writer.write(ItemLog.class, List.of(new ItemLog(100, 1, 1, OCT_30)));
+        writer.write(ItemLog.class, List.of(new ItemLog(100, 1, 2, OCT_30)));
+        assertEquals(before + 1, database.tableReads.get());
+        assertEquals(2, database.rows("SELECT * FROM item_log_20261030").size());
     }
 
     @Test
@@ -95,11 +215,15 @@ class MysqlLogWriterTest {
     @Test
     void aCloseFailureAfterCommitDoesNotReplayLogs() {
         try (GameData data = start(new MysqlLogWriter(database))) {
-            data.repository(ItemLogs.class).insert(new ItemLog(100, 5001, 1, OCT_30));
+            var logs = data.repository(ItemLogs.class);
+            logs.insert(new ItemLog(100, 5001, 1, OCT_30));
+            data.flushLogs(); // Prepare the partition before failing the transaction's close.
+            logs.insert(new ItemLog(100, 5001, 2, OCT_30));
             database.failAfterNextClose = true;
             data.flushLogs();
+            assertEquals(0, data.stats().logs().getFirst().failures());
         }
-        assertEquals(1, database.rows("SELECT * FROM item_log_20261030").size());
+        assertEquals(2, database.rows("SELECT * FROM item_log_20261030").size());
         assertEquals(List.of(), reported.all());
     }
 }

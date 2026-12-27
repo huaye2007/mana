@@ -1,5 +1,6 @@
 package cn.managame.data;
 
+import static cn.managame.FrameworkErrorCodes.DATA_LOAD_FAILED;
 import static cn.managame.FrameworkErrorCodes.DATA_LOG_SAVE_FAILED;
 import static cn.managame.FrameworkErrorCodes.DATA_SAVE_FAILED;
 
@@ -27,10 +28,9 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
-import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.function.IntSupplier;
+import java.util.function.Consumer;
 
 /**
  * The repositories of a game server and the threads that write what they change. The application picks where each
@@ -97,16 +97,20 @@ public final class GameData implements AutoCloseable {
         this.logWriter = logWriter;
         long flushIntervalNanos = builder.flushInterval.toNanos();
         shutdownTimeoutNanos = builder.shutdownTimeout.toNanos();
-        scheduler = new ScheduledThreadPoolExecutor(1, Thread.ofPlatform().name("game-data").factory());
-        scheduler.scheduleWithFixedDelay(this::writeAndCleanUp, flushIntervalNanos, flushIntervalNanos, TimeUnit.NANOSECONDS);
-        logScheduler = new ScheduledThreadPoolExecutor(1, Thread.ofPlatform().name("game-data-log").factory());
-        logScheduler.scheduleWithFixedDelay(this::writeLogs, flushIntervalNanos, flushIntervalNanos, TimeUnit.NANOSECONDS);
+        scheduler = singles.isEmpty() && groups.isEmpty() ? null : schedule("game-data", this::writeAndCleanUp, flushIntervalNanos);
+        logScheduler = logs.isEmpty() ? null : schedule("game-data-log", this::writeLogs, flushIntervalNanos);
         LOG.log(System.Logger.Level.INFO, () -> "Game data started; " + (singles.size() + groups.size()) + " entity and " + logs.size()
                 + " log repositories, written every " + builder.flushInterval + " on " + builder.writeThreads + " threads");
         repositories.forEach((type, repository) -> LOG.log(System.Logger.Level.DEBUG, () -> "Repository " + type.getName()));
     }
 
     public static Builder builder() { return new Builder(); }
+
+    private static ScheduledThreadPoolExecutor schedule(String name, Runnable task, long interval) {
+        var executor = new ScheduledThreadPoolExecutor(1, Thread.ofPlatform().name(name).factory());
+        executor.scheduleWithFixedDelay(task, interval, interval, TimeUnit.NANOSECONDS);
+        return executor;
+    }
 
     /** The repository of this class, as registered with the builder. */
     public <R> R repository(Class<R> type) {
@@ -163,44 +167,37 @@ public final class GameData implements AutoCloseable {
      * down. A change made while it closes is written or refused, but a log inserted meanwhile may be left unwritten.
      */
     @Override public void close() {
+        long droppedBefore;
         synchronized (this) {
             if (closed) return;
+            // A round already running can give up rows before the final round gets its turn.
+            droppedBefore = writer.dropped() + logWriter.dropped();
+            long deadline = System.nanoTime() + shutdownTimeoutNanos;
+            writer.refuseChanges(deadline);
+            logWriter.refuseChanges(deadline);
             closed = true;
         }
-        writer.refuseChanges();
-        logWriter.refuseChanges();
-        scheduler.shutdown();
-        logScheduler.shutdown();
-        long deadline = System.nanoTime() + shutdownTimeoutNanos;
-        FutureTask<Integer> logs = new FutureTask<>(() -> finish(logWriter, deadline));
-        Thread.ofPlatform().name("game-data-log").start(logs);
-        int notWritten = finish(writer, deadline);
-        boolean interrupted = false;
-        while (true) {
-            try {
-                notWritten += logs.get();
-                break;
-            } catch (InterruptedException e) {
-                interrupted = true;   // the logs stop at the deadline in any case
-            } catch (ExecutionException e) {
-                LOG.log(System.Logger.Level.ERROR, "writing logs at close failed", e.getCause());
-                break;
-            }
+        if (scheduler != null) scheduler.shutdown();
+        Future<?> logs = logScheduler == null ? null : logScheduler.submit(() -> finish(logWriter));
+        if (logScheduler != null) logScheduler.shutdown();
+        try {
+            finish(writer);
+            if (logs != null) ChangeWriter.await(logs);
+        } catch (ExecutionException e) {
+            throw new DataException(DATA_SAVE_FAILED, "writing logs at close failed", e.getCause());
+        } finally {
+            meters.forEach(Meter::close);
         }
-        if (interrupted) Thread.currentThread().interrupt();
-        meters.forEach(Meter::close);
-        if (logs.state() == Future.State.FAILED)
-            throw new DataException(DATA_SAVE_FAILED, "writing logs at close failed", logs.exceptionNow());
+        long notWritten = writer.dropped() + logWriter.dropped() - droppedBefore;
         if (notWritten > 0)
             throw new DataException(DATA_SAVE_FAILED, notWritten + " changes and logs went to the DataErrorHandler during close", null);
         LOG.log(System.Logger.Level.INFO, "Game data closed");
     }
 
-    private static int finish(ChangeWriter writer, long deadline) {
-        int dropped = System.nanoTime() - deadline < 0 ? writer.writeAllBefore(deadline).dropped() : 0;
-        dropped += writer.dropAll(new IllegalStateException("GameData closed before this was written"));
+    private static void finish(ChangeWriter writer) {
+        writer.writeAll();
+        writer.dropAll(new IllegalStateException("GameData closed before this was written"));
         writer.shutdown();
-        return dropped;
     }
 
     /** Runs every flush interval on the scheduler's thread. */
@@ -246,7 +243,7 @@ public final class GameData implements AutoCloseable {
 
         /**
          * As {@link #repositories(EntityMapper, Collection)}, for tables kept whole in memory, such as guilds: build reads
-         * every row through the mapper's {@code loadTable}, and nothing leaves memory after, whatever the
+         * every row through the mapper's {@code loadTable}, and entries never expire, whatever the
          * {@code cacheExpire}, so no read asks the database. Only for tables that fit.
          */
         public Builder preloadedRepositories(EntityMapper mapper, Collection<? extends Class<?>> types) {
@@ -320,7 +317,8 @@ public final class GameData implements AutoCloseable {
 
         /**
          * Reads every entity class, has each mapper and writer prepare for its types, loads the preloaded tables, then
-         * starts writing. A class that does not fit throws IllegalArgumentException, a missing setting
+         * starts writing. Saved collection fields must be initialized with concurrent collections. A class
+         * that does not fit throws IllegalArgumentException, a missing setting
          * IllegalStateException, what a mapper or writer throws while preparing comes out as it is, and a table that
          * cannot be loaded throws DataException ({@code DATA_LOAD_FAILED}); nothing is started then.
          */
@@ -331,6 +329,7 @@ public final class GameData implements AutoCloseable {
             Set<Class<?>> entityClasses = new HashSet<>();
             List<ChangeSet> changeSets = new ArrayList<>();
             Map<LogRepository<?>, LogQueue> logRepositories = new LinkedHashMap<>();
+            List<Runnable> preloads = new ArrayList<>();
             for (Map.Entry<Class<?>, Object> registration : registrations.entrySet()) {
                 Class<?> type = registration.getKey();
                 if (!(type.getGenericSuperclass() instanceof ParameterizedType superclass))
@@ -345,38 +344,28 @@ public final class GameData implements AutoCloseable {
                 if (registration.getValue() instanceof LogWriter logWriter) {
                     // A log is never loaded back, so any class will do, records included; its writer decides what it reads.
                     if (base != LogRepository.class) throw new IllegalArgumentException(type.getName() + " is registered with a LogWriter but is no LogRepository");
-                    logWriter.prepare(entityClass);
                     logRepositories.put((LogRepository<?>) repository, new LogQueue(entityClass, logWriter, logQueueCapacity));
                     continue;
                 }
-                EntityType entityType = EntityType.of(entityClass);
-                EntityKeys keys = new EntityKeys(entityType);
                 EntityMapper mapper = (EntityMapper) registration.getValue();
-                boolean single = base == SingleRepository.class, group = base == GroupRepository.class;
-                if (!single && !group)
-                    throw new IllegalArgumentException(type.getName() + " is registered with an EntityMapper but is no SingleRepository or GroupRepository");
-                boolean keyedById = entityType.groupKeys().isEmpty() && entityType.mapKeys().isEmpty();
-                boolean keyedInGroups = !entityType.groupKeys().isEmpty() && !entityType.mapKeys().isEmpty();
-                if (entityType.id() == null || (single ? !keyedById : !keyedInGroups))
-                    throw new IllegalArgumentException(entityClass.getName() + (single ? " needs one @Id and no @GroupKey or @MapKey"
-                            : " needs one @Id, a @GroupKey and a @MapKey"));
-                if (arguments[0] != keys.keyType())
-                    throw new IllegalArgumentException(type.getName() + " must be keyed by " + keys.keyType().getSimpleName() + ", not " + arguments[0].getTypeName());
-                keys.warnNonThreadSafeCollections();
-                mapper.prepare(entityType);
-                ChangeSet changes = new ChangeSet(entityType, mapper);
+                EntityType entityType = EntityType.of(entityClass);
+                EntityKeys keys = validateKeys(type, superclass, entityType);
+                ChangeSet changes = new ChangeSet(keys, mapper);
                 changeSets.add(changes);
                 boolean preload = preloaded.contains(type);
-                if (single) {
-                    SingleRepository<?, ?> byId = (SingleRepository<?, ?>) repository;
-                    byId.bind(changes, keys, cacheExpire, preload);
-                    if (preload) preload(byId::preload, entityClass);
+                if (repository instanceof SingleRepository<?, ?> byId) {
+                    byId.bind(changes, cacheExpire, preload);
+                    if (preload) preloads.add(() -> preload(mapper, entityType, byId::preload));
                 } else {
                     GroupRepository<?, ?> inGroups = (GroupRepository<?, ?>) repository;
-                    inGroups.bind(changes, keys, cacheExpire, preload);
-                    if (preload) preload(inGroups::preload, entityClass);
+                    inGroups.bind(changes, cacheExpire, preload);
+                    if (preload) preloads.add(() -> preload(mapper, entityType, inGroups::preload));
                 }
             }
+            // Check log mappings and their application-owned tables before entity mappers can create tables.
+            logRepositories.values().forEach(LogQueue::prepare);
+            changeSets.forEach(changes -> changes.mapper().prepare(changes.type()));
+            preloads.forEach(Runnable::run);
             // One failure at a time, whether the entities' writer, the logs' or a business thread reports it.
             DataErrorHandler handler = errorHandler;
             DataErrorHandler oneAtATime = new DataErrorHandler() {
@@ -389,10 +378,30 @@ public final class GameData implements AutoCloseable {
             return new GameData(this, repositories, writer, logWriter);
         }
 
-        private static void preload(IntSupplier load, Class<?> entityClass) {
+        private static EntityKeys validateKeys(Class<?> repository, ParameterizedType superclass, EntityType type) {
+            boolean single = superclass.getRawType() == SingleRepository.class;
+            if (!single && superclass.getRawType() != GroupRepository.class)
+                throw new IllegalArgumentException(repository.getName() + " is registered with an EntityMapper but is no SingleRepository or GroupRepository");
+            if (type.id() == null || type.groupKeys().isEmpty() != single || type.mapKeys().isEmpty() != single)
+                throw new IllegalArgumentException(type + (single ? " needs one @Id and no @GroupKey or @MapKey"
+                        : " needs one @Id, a @GroupKey and a @MapKey"));
+            EntityKeys keys = new EntityKeys(type);
+            Type key = superclass.getActualTypeArguments()[0];
+            if (key != keys.keyType())
+                throw new IllegalArgumentException(repository.getName() + " must be keyed by " + keys.keyType().getSimpleName() + ", not " + key.getTypeName());
+            return keys;
+        }
+
+        private static void preload(EntityMapper mapper, EntityType type, Consumer<List<Object>> populate) {
             long start = System.nanoTime();
-            int rows = load.getAsInt();
-            LOG.log(System.Logger.Level.INFO, () -> "Preloaded " + rows + " " + entityClass.getSimpleName() + " in "
+            List<Object> rows;
+            try {
+                rows = Objects.requireNonNull(mapper.loadTable(type), "loadTable returned null");
+            } catch (Exception e) {
+                throw new DataException(DATA_LOAD_FAILED, "cannot load the table of " + type.entityClass().getSimpleName(), e);
+            }
+            populate.accept(rows);
+            LOG.log(System.Logger.Level.INFO, () -> "Preloaded " + rows.size() + " " + type.entityClass().getSimpleName() + " in "
                     + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start) + " ms");
         }
 

@@ -5,6 +5,7 @@ import static cn.managame.FrameworkErrorCodes.DATA_LOAD_FAILED;
 import cn.managame.data.DataException;
 import cn.managame.data.DataOperation;
 import cn.managame.data.GroupKeys;
+import cn.managame.data.internal.EntityKeys;
 import cn.managame.data.mongo.annotation.Collection;
 import cn.managame.data.mongo.annotation.Field;
 import cn.managame.data.spi.Change;
@@ -36,6 +37,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -50,7 +52,7 @@ import org.bson.codecs.configuration.CodecRegistry;
  * Keeps entities in one MongoDB database, each entity type in its {@link Collection}, its {@code @Id} as {@code _id}
  * and every other saved field named after the field in snake case or by {@link Field}. Collections and maps are saved
  * as arrays and documents; other classes through the database's codec registry, where the application registers its
- * own. A field missing from a document keeps the value the constructor gives it.
+ * own. A missing ordinary field keeps its constructor value. Each id, group key and map key must be present and non-null.
  *
  * <p>Every write is idempotent, so a batch that failed part way is simply written again: an insert, and a delete
  * followed by an insert, replace the document with its {@code _id} or create it, so an insert also replaces a document
@@ -118,8 +120,8 @@ public final class MongoEntityMapper implements EntityMapper {
     /**
      * Maps {@code type}'s fields to document fields, and for a grouped type creates the group index its collection
      * lacks, unless told not to. IllegalArgumentException when the class has no {@code @Collection}, two fields of one
-     * name, or a field the codec registry cannot save; DataException ({@code DATA_LOAD_FAILED}) when the index cannot be
-     * created.
+     * name, a collection the mapper cannot recreate, or a field the codec registry cannot save.
+     * DataException ({@code DATA_LOAD_FAILED}) when the index cannot be created.
      */
     @Override public void prepare(EntityType type) {
         CollectionMapping mapping = new CollectionMapping(type);
@@ -155,6 +157,7 @@ public final class MongoEntityMapper implements EntityMapper {
     }
 
     @Override public Object load(EntityType type, Object id) {
+        EntityKeys.requireId(type.id(), id);
         CollectionMapping mapping = mappingOf(type);
         return mapping.decode(mapping.collection.find(new BsonDocument("_id", mapping.idField.codec.encode(id))).first());
     }
@@ -168,6 +171,7 @@ public final class MongoEntityMapper implements EntityMapper {
     }
 
     @Override public List<Object> loadGroup(EntityType type, GroupKeys key) {
+        EntityKeys.requireGroupKey(type, key);
         CollectionMapping mapping = mappingOf(type);
         BsonDocument filter = new BsonDocument();
         for (int i = 0; i < key.size(); i++) {
@@ -196,7 +200,7 @@ public final class MongoEntityMapper implements EntityMapper {
             }
             case DELETE -> {
                 BsonArray ids = new BsonArray();
-                for (Change change : batch) ids.add(mapping.idField.codec.encode(change.id()));
+                for (Change change : batch) ids.add(mapping.idField.codec.encode(EntityKeys.requireId(type.id(), change.id())));
                 mapping.collection.deleteMany(new BsonDocument("_id", new BsonDocument("$in", ids)));
             }
             case LOG_INSERT -> throw new IllegalArgumentException(operation.name());
@@ -229,7 +233,7 @@ public final class MongoEntityMapper implements EntityMapper {
         }
     }
 
-    BsonDocument encode(EntityType type, Object entity) { return mappingOf(type).encode(entity); }
+    BsonDocument encode(EntityType type, Object entity) { return mappingOf(type).encode(entity, type.id().get(entity)); }
 
     Object decode(EntityType type, BsonDocument document) { return mappingOf(type).decode(document); }
 
@@ -239,7 +243,7 @@ public final class MongoEntityMapper implements EntityMapper {
         return mapping;
     }
 
-    private record MongoField(EntityField field, String name, MongoValueCodec codec) {}
+    private record MongoField(EntityField field, String name, MongoValueCodec codec, boolean key) {}
 
     /** One entity type's collection and how its fields map to document fields. */
     private final class CollectionMapping {
@@ -265,7 +269,8 @@ public final class MongoEntityMapper implements EntityMapper {
                 String fieldName = isId ? "_id" : checkName(rename == null ? snakeCase(field.name()) : rename.name());
                 if (!names.add(fieldName)) throw new IllegalArgumentException(type + " has two fields named " + fieldName);
                 try {
-                    mapped.add(new MongoField(field, fieldName, MongoValueCodec.of(field.valueType(), codecRegistry)));
+                    boolean key = isId || type.groupKeys().contains(field) || type.mapKeys().contains(field);
+                    mapped.add(new MongoField(field, fieldName, MongoValueCodec.of(field.valueType(), codecRegistry), key));
                 } catch (RuntimeException e) {
                     throw new IllegalArgumentException("cannot save " + field.field() + " in MongoDB", e);
                 }
@@ -275,11 +280,15 @@ public final class MongoEntityMapper implements EntityMapper {
             groupFields = type.groupKeys().stream().map(this::fieldOf).toList();
         }
 
-        BsonDocument encode(Object entity) {
+        BsonDocument encode(Object entity, Object id) {
             BsonDocument document = new BsonDocument();
             for (MongoField field : fields) {
                 try {
-                    document.append(field.name, field.codec.encode(field.field.get(entity)));
+                    Object value = field.field.get(entity);
+                    if (field.key && value == null) throw new IllegalArgumentException("null BSON key " + field.name);
+                    if (field == idField && !EntityKeys.requireId(type.id(), value).equals(id))
+                        throw new IllegalArgumentException(type + " document does not match @Id " + id);
+                    document.append(field.name, field.codec.encode(value));
                 } catch (RuntimeException e) {
                     throw new IllegalArgumentException("cannot encode " + field.field.field() + " as BSON", e);
                 }
@@ -292,6 +301,8 @@ public final class MongoEntityMapper implements EntityMapper {
             Object entity = type.newInstance();
             for (MongoField field : fields) {
                 BsonValue value = document.get(field.name);
+                if (field.key && (value == null || value.isNull()))
+                    throw new IllegalArgumentException("missing or null BSON key " + field.field.field());
                 if (value == null) continue;
                 Object decoded;
                 try {
@@ -299,6 +310,9 @@ public final class MongoEntityMapper implements EntityMapper {
                 } catch (RuntimeException e) {
                     throw new IllegalArgumentException("cannot decode " + field.field.field() + " from BSON", e);
                 }
+                if (field == idField) EntityKeys.requireId(type.id(), decoded);
+                if (decoded == null && (Map.class.isAssignableFrom(field.field.type())
+                        || java.util.Collection.class.isAssignableFrom(field.field.type()))) continue;
                 field.field.set(entity, decoded);
             }
             return entity;
@@ -326,7 +340,7 @@ public final class MongoEntityMapper implements EntityMapper {
             List<BsonDocument> documents = new ArrayList<>(batch.size());
             BsonArray ids = new BsonArray();
             for (Change change : batch) {
-                BsonDocument document = encode(change.entity());
+                BsonDocument document = encode(change.entity(), change.id());
                 documents.add(document);
                 ids.add(document.get("_id"));
             }
@@ -341,7 +355,7 @@ public final class MongoEntityMapper implements EntityMapper {
         List<WriteModel<BsonDocument>> replaces(List<? extends Change> batch, ReplaceOptions options) {
             List<WriteModel<BsonDocument>> models = new ArrayList<>(batch.size());
             for (Change change : batch) {
-                BsonDocument document = encode(change.entity());
+                BsonDocument document = encode(change.entity(), change.id());
                 models.add(new ReplaceOneModel<>(new BsonDocument("_id", document.get("_id")), document, options));
             }
             return models;

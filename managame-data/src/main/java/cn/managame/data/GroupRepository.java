@@ -15,7 +15,6 @@ import cn.managame.metrics.Metrics;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -35,9 +34,12 @@ import java.util.function.Consumer;
  * {@link #update(Object)}, and keep its collections thread-safe. A group unused for the builder's {@code cacheExpire}
  * leaves memory. A later load recovers its unwritten entities as the same instances.
  *
+ * <p>The application serializes changes to the same entity or the same slot (group key and map key), even when
+ * replacing an entity with a different id. Order a group deletion with every change to that group. Reads may overlap.
+ *
  * <p>A repository registered with {@code preloadedRepositories} reads its whole table while GameData is built and
- * keeps every group in memory for good: a group not in memory has no entities, so no read asks the database, and
- * {@link #all()} lists every group.
+ * keeps every nonempty group in memory. Removing its last entity releases the group. Reads never query the database
+ * and {@link #all()} lists every nonempty group.
  *
  * @param <MK> the type of the {@code @MapKey} field, boxed for primitives, or {@link String} for several
  *             fields combined by {@link MapKeys#of}
@@ -50,15 +52,17 @@ public abstract class GroupRepository<MK, E> {
     private EntityKeys keys;
     private EntityMapper mapper;
     private ChangeSet changes;
+    /** Replaced before reading pending changes. An unchanged stamp rules out any intervening reload. */
+    private volatile Object loadStamp;
     /** Whether the whole table is in memory, so a group not in memory has no entities. */
     private boolean preloaded;
 
     protected GroupRepository() {}
 
     /** A preloaded repository's cache never expires. */
-    final void bind(ChangeSet changes, EntityKeys keys, Duration cacheExpire, boolean preloaded) {
+    final void bind(ChangeSet changes, Duration cacheExpire, boolean preloaded) {
         entityType = changes.type();
-        this.keys = keys;
+        keys = changes.keys();
         mapper = changes.mapper();
         this.changes = changes;
         this.preloaded = preloaded;
@@ -66,10 +70,9 @@ public abstract class GroupRepository<MK, E> {
         groups = cache.recordStats().build(this::load);
     }
 
-    /** Reads the whole table into memory; GameData calls it while building a preloaded repository. */
-    final int preload() {
-        List<Object> rows = loadTable();
+    final void preload(List<Object> rows) {
         for (Object row : rows) {
+            keys.loadedId(row);
             GroupKeys key = keys.groupKeyOf(row);
             ConcurrentHashMap<MK, E> group = groups.asMap().get(key);
             if (group == null) {
@@ -78,7 +81,6 @@ public abstract class GroupRepository<MK, E> {
             }
             addLoaded(key, group, row);
         }
-        return rows.size();
     }
 
     /** The group, live and for reading, loaded first when not in memory; empty when the database has none. */
@@ -109,16 +111,27 @@ public abstract class GroupRepository<MK, E> {
 
     /**
      * Changes the entity at {@code mapKey} and records the update in one call; false, changing nothing, when the group
-     * has no such entity. {@code change} runs on this thread and must not change the entity's keys.
+     * has no such entity. {@code change} runs on this thread outside the cache lock and must not change the entity's
+     * keys. Key changes are reverted and rejected, even when the callback throws. Other fields are not rolled back.
+     * If a concurrent read reloads the group meanwhile, the updated instance replaces the reloaded one.
      */
     public final boolean update(GroupKeys groupKey, MK mapKey, Consumer<? super E> change) {
         Objects.requireNonNull(change, "change");
+        Object stamp = loadStamp;
         E entity = get(groupKey, mapKey);
         if (entity == null) return false;
-        change.accept(entity);
-        // Memory gave the entity at these keys a moment ago: recorded under them, without making the keys from the
-        // entity and looking it up again as update(entity) must.
-        changes.add(UPDATE, keys.idOf(entity), groupKey, mapKey, entity);
+        Object id = keys.idOf(entity);
+        // A composite slot is a joined String. Only that case needs the original typed components.
+        Object slot = entityType.mapKeys().size() == 1 ? mapKey : keys.mapKeyParts(entity);
+        boolean changed;
+        try {
+            change.accept(entity);
+        } finally {
+            changed = keys.restoreId(entity, id) | keys.restoreSlot(entity, groupKey, slot);
+        }
+        if (changed) throw new IllegalArgumentException(entityName() + " update changed a key of " + id);
+        changes.add(UPDATE, id, groupKey, mapKey, entity);
+        if (stamp != loadStamp) updateReloaded(groupKey, mapKey, id, entity);
         return true;
     }
 
@@ -126,12 +139,22 @@ public abstract class GroupRepository<MK, E> {
     public final void insert(E entity) {
         Object id = keys().idOf(entity);
         GroupKeys groupKey = keys.groupKeyOf(entity);
-        ConcurrentHashMap<MK, E> group = preloaded ? groups.asMap().computeIfAbsent(groupKey, key -> new ConcurrentHashMap<>()) : groups.get(groupKey);
-        group.compute(mapKeyOf(entity), (key, existing) -> {
-            if (existing != null) throw new IllegalStateException(entityName() + " " + key + " already exists in group " + groupKey);
-            changes.add(INSERT, id, groupKey, key, entity);
-            return entity;
-        });
+        if (preloaded) {
+            // Creation and removal of an empty group must be ordered with each insertion into it.
+            groups.asMap().compute(groupKey, (key, group) -> {
+                if (group == null) group = new ConcurrentHashMap<>();
+                insert(group, key, id, entity);
+                return group;
+            });
+        } else insert(groups.get(groupKey), groupKey, id, entity);
+    }
+
+    private void insert(ConcurrentHashMap<MK, E> group, GroupKeys groupKey, Object id, E entity) {
+        MK key = mapKeyOf(entity);
+        if (group.containsKey(key)) throw new IllegalStateException(entityName() + " " + key + " already exists in group " + groupKey);
+        changes.add(INSERT, id, groupKey, key, entity);
+        group.put(key, entity);
+        if (!preloaded && groups.policy().getIfPresentQuietly(groupKey) != group) updateReloaded(groupKey, key, id, entity);
     }
 
     /**
@@ -142,33 +165,45 @@ public abstract class GroupRepository<MK, E> {
         Object id = keys().idOf(entity);
         GroupKeys groupKey = keys.groupKeyOf(entity);
         MK mapKey = mapKeyOf(entity);
-        ConcurrentHashMap<MK, E> group = group(groupKey);
-        if (group == null) throw new IllegalStateException(entityName() + " " + mapKey + " does not exist in group " + groupKey);
-        if (group.get(mapKey) == entity) {   // the usual case: the entity in memory changed
-            changes.add(UPDATE, id, groupKey, mapKey, entity);
-            return;
-        }
-        group.compute(mapKey, (key, existing) -> {
-            if (existing == null) throw new IllegalStateException(entityName() + " " + key + " does not exist in group " + groupKey);
-            if (!id.equals(keys.idOf(existing)))
-                throw new IllegalStateException(entityName() + " " + key + " of group " + groupKey + " is " + keys.idOf(existing) + ", not " + id);
-            changes.add(UPDATE, id, groupKey, key, entity);
-            return entity;
-        });
+        Object stamp = loadStamp;
+        var group = group(groupKey);
+        E current = group == null ? null : group.get(mapKey);
+        if (current == null) throw new IllegalStateException(entityName() + " " + mapKey + " does not exist in group " + groupKey);
+        if (current != entity && !keys.hasId(current, id))
+            throw new IllegalStateException(entityName() + " " + mapKey + " of group " + groupKey + " is " + keys.idOf(current) + ", not " + id);
+        changes.add(UPDATE, id, groupKey, mapKey, entity);
+        if (current != entity) group.put(mapKey, entity);
+        if (stamp != loadStamp) updateReloaded(groupKey, mapKey, id, entity);
     }
 
     /** Deletes the entity only if its group and map key still hold the same id. */
     public final void delete(E entity) {
-        GroupKeys groupKey = keys().groupKeyOf(entity);
-        ConcurrentHashMap<MK, E> group = group(groupKey);
-        if (group != null) delete(group, groupKey, mapKeyOf(entity), entity);
+        Object id = keys().idOf(entity);
+        GroupKeys key = keys.groupKeyOf(entity);
+        var group = group(key);
+        if (group == null) return;
+        MK slot = mapKeyOf(entity);
+        E existing = group.get(slot);
+        if (existing == null || existing != entity && !keys.hasId(existing, id)) return;
+        changes.add(DELETE, id, key, slot, existing);
+        group.remove(slot);
+        if (preloaded) {
+            // An insertion into another slot can still race with removal of the empty group.
+            if (group.isEmpty()) groups.asMap().computeIfPresent(key, (k, current) -> current.isEmpty() ? null : current);
+        } else if (groups.policy().getIfPresentQuietly(key) != group) updateReloaded(key, slot, id, null);
     }
 
     /** Deletes every entity of the group. */
     public final void deleteGroup(GroupKeys groupKey) {
-        ConcurrentHashMap<MK, E> group = group(keys().checkGroupKey(groupKey));
-        if (group == null) return;
-        for (MK mapKey : new ArrayList<>(group.keySet())) delete(group, groupKey, mapKey, null);
+        var group = group(keys().checkGroupKey(groupKey));
+        if (group == null || group.isEmpty()) return;
+        group.forEach((slot, row) -> changes.add(DELETE, keys.idOf(row), groupKey, slot, row));
+        group.clear();
+        // Join an overlapping load once. Readers may already hold the reloaded map.
+        groups.asMap().compute(groupKey, (key, current) -> {
+            if (current != null && current != group) current.clear();
+            return preloaded ? null : current;
+        });
     }
 
     /** Drops what expired now rather than at the next use; GameData calls it every flush interval. */
@@ -182,13 +217,12 @@ public abstract class GroupRepository<MK, E> {
     /** Reports what {@link #stats} reads to {@code metrics}; GameData closes the meters. */
     final List<Meter> report(Metrics metrics) { return DataMetrics.entity(metrics, entityType.entityClass(), groups, changes); }
 
-    private void delete(ConcurrentHashMap<MK, E> group, GroupKeys groupKey, MK mapKey, E expected) {
-        group.computeIfPresent(mapKey, (key, existing) -> {
-            Object id = keys.idOf(existing);
-            if (expected != null && expected != existing && !id.equals(keys.idOf(expected))) return existing;
-            changes.add(DELETE, id, groupKey, key, existing);
-            return null;
-        });
+    /** Join an overlapping load. A later load already sees this change. */
+    private void updateReloaded(GroupKeys key, MK slot, Object id, E replacement) {
+        var current = groups.policy().getIfPresentQuietly(key);
+        if (current == null) current = groups.asMap().compute(key, (k, value) -> value);
+        if (current != null && current.get(slot) != replacement)
+            current.compute(slot, (k, row) -> row == null || keys.hasId(row, id) ? replacement : row);
     }
 
     /**
@@ -200,6 +234,7 @@ public abstract class GroupRepository<MK, E> {
 
     /** What the database has for the group with its unwritten changes laid over; runs inside the cache. */
     private ConcurrentHashMap<MK, E> load(GroupKeys groupKey) {
+        loadStamp = new Object();
         Map<Object, PendingChange> unwritten = changes.findGroup(groupKey);
         List<Object> rows;
         try {
@@ -216,9 +251,12 @@ public abstract class GroupRepository<MK, E> {
      */
     @SuppressWarnings("unchecked")
     private ConcurrentHashMap<MK, E> groupOf(GroupKeys groupKey, List<Object> rows, Map<Object, PendingChange> unwritten) {
-        ConcurrentHashMap<MK, E> group = new ConcurrentHashMap<>();
+        ConcurrentHashMap<MK, E> group = rows.isEmpty() ? new ConcurrentHashMap<>() : new ConcurrentHashMap<>(rows.size());
         for (Object entity : rows) {
-            if (!unwritten.isEmpty() && unwritten.containsKey(keys.idOf(entity))) continue;
+            Object id = keys.loadedId(entity);
+            if (!keys.inGroup(entity, groupKey))
+                throw new DataException(DATA_LOAD_FAILED, entityName() + " " + id + " does not belong to group " + groupKey, null);
+            if (!unwritten.isEmpty() && unwritten.containsKey(id)) continue;
             addLoaded(groupKey, group, entity);
         }
         for (PendingChange change : unwritten.values()) if (change.operation() != DELETE) group.put((MK) change.mapKey(), (E) change.entity());
@@ -230,14 +268,6 @@ public abstract class GroupRepository<MK, E> {
         MK mapKey = mapKeyOf((E) row);
         if (group.putIfAbsent(mapKey, (E) row) != null)
             throw new DataException(DATA_LOAD_FAILED, "group " + groupKey + " of " + entityName() + " has two rows with map key " + mapKey, null);
-    }
-
-    private List<Object> loadTable() {
-        try {
-            return mapper.loadTable(entityType);
-        } catch (Exception e) {
-            throw new DataException(DATA_LOAD_FAILED, "cannot load the table of " + entityName(), e);
-        }
     }
 
     @SuppressWarnings("unchecked")

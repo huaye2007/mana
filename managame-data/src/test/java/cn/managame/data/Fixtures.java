@@ -7,10 +7,25 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 /** Entities, repositories and an error handler the core tests share. */
 final class Fixtures {
     private Fixtures() {}
+
+    /** Use the idle writer to observe refusal without waiting behind the batch held by the test. */
+    static void awaitClose(Runnable flushIdle) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadline) {
+            try {
+                flushIdle.run();
+            } catch (IllegalStateException closed) {
+                return;
+            }
+            Thread.yield();
+        }
+        throw new AssertionError("GameData did not refuse flush");
+    }
 
     static class Player {
         @Id long id;

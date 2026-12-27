@@ -1,5 +1,6 @@
 package cn.managame.example.ai;
 
+import cn.managame.data.annotation.Id;
 import cn.managame.data.mysql.annotation.Column;
 import cn.managame.data.mysql.annotation.Table;
 
@@ -13,7 +14,7 @@ import cn.managame.data.mysql.annotation.Table;
 @Table(name = "ai_audit_log")
 public class AiAuditLog {
 
-    private long id;
+    @Id private long id;
     private String kind;
     private String caller;
 

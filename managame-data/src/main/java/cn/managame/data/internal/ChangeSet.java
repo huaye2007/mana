@@ -35,7 +35,7 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 public final class ChangeSet {
     private static final int SEGMENTS = 64;
-    final EntityType type;
+    final EntityKeys keys;
     final EntityMapper mapper;
     private final boolean grouped;
     private final Segment[] segments = new Segment[SEGMENTS];
@@ -52,14 +52,19 @@ public final class ChangeSet {
     @SuppressWarnings("unused")
     private static final class Segment {
         /** An ungrouped type's changes by id. */
-        final HashMap<Object, PendingChange> byId = new HashMap<>();
+        final HashMap<Object, PendingChange> byId;
         /** A grouped type's changes by group, each group's by id. */
-        final HashMap<GroupKeys, HashMap<Object, PendingChange>> byGroup = new HashMap<>();
+        final HashMap<GroupKeys, HashMap<Object, PendingChange>> byGroup;
         /** How many changes the segment holds, those a round is writing included. */
         int size;
         long capturedRound;
         Map<GroupKeys, List<PendingChange>> captured;
         long p1, p2, p3, p4, p5, p6, p7;
+
+        Segment(boolean grouped) {
+            byId = grouped ? null : new HashMap<>();
+            byGroup = grouped ? new HashMap<>() : null;
+        }
 
         void takeGroups(long round, List<PendingChange> taken) {
             if (captured == null) {
@@ -74,14 +79,16 @@ public final class ChangeSet {
         }
     }
 
-    public ChangeSet(EntityType type, EntityMapper mapper) {
-        this.type = type;
+    public ChangeSet(EntityKeys keys, EntityMapper mapper) {
+        this.keys = keys;
         this.mapper = mapper;
-        grouped = !type.groupKeys().isEmpty();
-        for (int i = 0; i < SEGMENTS; i++) segments[i] = new Segment();
+        grouped = !keys.type.groupKeys().isEmpty();
+        for (int i = 0; i < SEGMENTS; i++) segments[i] = new Segment(grouped);
     }
 
-    public EntityType type() { return type; }
+    public EntityType type() { return keys.type; }
+
+    public EntityKeys keys() { return keys; }
 
     public EntityMapper mapper() { return mapper; }
 
@@ -130,11 +137,12 @@ public final class ChangeSet {
                 return;
             }
             if (waiting.writing) {
-                // Resolve the next change as if the insert succeeded. endRound corrects it on rejection.
-                DataOperation next = merge(waiting.operation == INSERT ? UPDATE : waiting.operation, operation);
+                // A successful insert or replacement leaves a row. Only a new delete/insert can replace it again.
+                boolean inserting = waiting.operation == INSERT || waiting.operation == DELETE_INSERT;
+                DataOperation next = merge(inserting ? UPDATE : waiting.operation, operation);
                 if (next == DELETE && waiting.operation == DELETE) return;
                 PendingChange successor = new PendingChange(next, id, mapKey, entity != null ? entity : waiting.entity);
-                if (waiting.operation == INSERT) successor.priorInsert = waiting;
+                if (inserting) successor.priorInsert = waiting;
                 changes.put(id, successor);
                 return;
             }
@@ -261,9 +269,12 @@ public final class ChangeSet {
         for (Iterator<PendingChange> taken = changes.values().iterator(); taken.hasNext(); ) {
             PendingChange change = taken.next();
             if (change.priorInsert != null) {
-                if (change.priorInsert.rejected) {
+                if (change.priorInsert.rejected && change.priorInsert.operation == INSERT) {
                     if (change.operation == DELETE) change.finished = true;
                     else change.operation = INSERT;
+                } else if (change.priorInsert.rejected && change.operation == UPDATE) {
+                    // A rejected replacement left the old row and its old keys in storage.
+                    change.operation = DELETE_INSERT;
                 }
                 change.priorInsert = null;
             }

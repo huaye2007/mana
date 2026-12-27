@@ -4,6 +4,8 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import cn.managame.FrameworkErrorCodes;
 import cn.managame.IdLayout;
+import cn.managame.data.DataException;
+import cn.managame.data.GameData;
 import cn.managame.example.client.GameClient;
 import cn.managame.example.login.LoginService;
 import cn.managame.example.login.User;
@@ -20,8 +22,9 @@ import java.time.Duration;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.core.env.MapPropertySource;
@@ -34,13 +37,13 @@ class GameServerIntegrationTest {
 
     @Test void worldRosterUsesOnePlatformWorker() throws Exception {
         try (var runtime = new WorldServerConfig().gameRuntime()) {
-            var first = new CompletableFuture<Thread>();
-            var second = new CompletableFuture<Thread>();
-            runtime.execute(GameContext.of(DomainConstant.WORLD, DomainConstant.WORLD_KEY), _ -> first.complete(Thread.currentThread()));
-            Thread worker = first.get(5, TimeUnit.SECONDS);
+            var workers = new ArrayBlockingQueue<Thread>(1);
+            runtime.execute(GameContext.of(DomainConstant.WORLD, DomainConstant.WORLD_KEY), _ -> workers.add(Thread.currentThread()));
+            Thread worker = workers.poll(5, TimeUnit.SECONDS);
+            assertNotNull(worker);
             assertFalse(worker.isVirtual());
-            runtime.handOn(GameContext.of(DomainConstant.WORLD, DomainConstant.WORLD_KEY), _ -> second.complete(Thread.currentThread()));
-            assertSame(worker, second.get(5, TimeUnit.SECONDS));
+            runtime.handOn(GameContext.of(DomainConstant.WORLD, DomainConstant.WORLD_KEY), _ -> workers.add(Thread.currentThread()));
+            assertSame(worker, workers.poll(5, TimeUnit.SECONDS));
         }
     }
 
@@ -55,6 +58,24 @@ class GameServerIntegrationTest {
                 assertEquals(2, IdLayout.DEFAULT.data(roleId));
                 assertTrue(roleIds.add(roleId));
                 assertEquals(roleId, ((Login.LoginRes) login.login(request).data()).getRoleId());
+            }
+        }
+    }
+
+    @Test void conflictingStoredServerIdsRejectLoginWithoutOverwritingTheRow() throws Exception {
+        try (var world = startWorld();
+             var game = startGame(world.getBean(RpcNode.class).port());
+             var connection = game.getBean(DataSource.class).getConnection();
+             var statement = connection.createStatement()) {
+            String json = "{\"1\":111,\"01\":222}";
+            statement.executeUpdate("INSERT INTO `user` VALUES (1, '" + json + "')");
+            var request = Login.LoginReq.newBuilder().setUserId(1).setServerId(3).build();
+            var error = assertThrows(DataException.class, () -> game.getBean(LoginService.class).login(request));
+            assertEquals(FrameworkErrorCodes.DATA_LOAD_FAILED, error.errorCode());
+            game.getBean(GameData.class).flush();
+            try (var rows = statement.executeQuery("SELECT role_id_map FROM `user` WHERE user_id = 1")) {
+                assertTrue(rows.next());
+                assertEquals(json, rows.getString(1));
             }
         }
     }
@@ -149,10 +170,6 @@ class GameServerIntegrationTest {
     private static AnnotationConfigApplicationContext startGame(int worldRpcPort, int nodeId) throws Exception {
         String jdbcUrl = "jdbc:h2:mem:example_" + UUID.randomUUID().toString().replace("-", "")
                 + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1";
-        try (var conn = java.sql.DriverManager.getConnection(jdbcUrl, "sa", "test");
-             var stmt = conn.createStatement()) {
-            stmt.executeUpdate("CREATE TABLE `user` (`user_id` BIGINT NOT NULL, `role_id_map` MEDIUMTEXT NOT NULL, PRIMARY KEY (`user_id`))");
-        }
         var ctx = new AnnotationConfigApplicationContext();
         ctx.getEnvironment().getPropertySources().addFirst(new MapPropertySource("game-test", Map.of(
                 "rpc.node", nodeId,

@@ -97,7 +97,7 @@ final class DataFixture implements AutoCloseable {
         /** The guilds, 0 to {@value #GUILDS} - 1; no other table. */
         @Override public List<Object> loadTable(EntityType type) {
             List<Object> guilds = new ArrayList<>(GUILDS);
-            if (type.entityClass() == Guild.class) for (long id = 0; id < GUILDS; id++) guilds.add(new Guild(id));
+            if (type.entityClass() == Guild.class) for (long id = 1; id <= GUILDS; id++) guilds.add(new Guild(id));
             return guilds;
         }
 

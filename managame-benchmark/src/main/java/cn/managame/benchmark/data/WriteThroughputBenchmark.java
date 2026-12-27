@@ -43,13 +43,13 @@ public class WriteThroughputBenchmark {
         fixture = new DataFixture();
         players = fixture.players();
         for (int i = 0; i < ROWS; i++) {
-            entities[i] = new Player(i);
+            entities[i] = new Player(i + 1);
             players.insert(entities[i]);
         }
         items = fixture.items();
         for (int i = 0; i < ROWS; i++) {
-            items.insert(bag[i] = new Item(i, i, 0));
-            items.insert(oneGroup[i] = new Item(ROWS + i, 2 * ROWS, i));
+            items.insert(bag[i] = new Item(i + 1, i, 0));
+            items.insert(oneGroup[i] = new Item(ROWS + i + 1, 2 * ROWS, i));
         }
         fixture.data.flush();
     }

@@ -2,6 +2,7 @@ package cn.managame.data.mysql;
 
 import cn.managame.data.DataOperation;
 import cn.managame.data.GroupKeys;
+import cn.managame.data.internal.EntityKeys;
 import cn.managame.data.mysql.annotation.Column;
 import cn.managame.data.mysql.annotation.Table;
 import cn.managame.data.spi.Change;
@@ -28,6 +29,7 @@ import javax.sql.DataSource;
  * Keeps entities in one MySQL database, each entity type in its {@link Table}, a column per saved field named after
  * the field in snake case or by {@link Column}. While GameData is built, {@link #prepare} creates what a table lacks:
  * the table itself, non-id columns for new fields, and a non-unique index on the group columns alone.
+ * All key columns must be NOT NULL and every primitive column needs a non-null DEFAULT.
  * Existing tables need a primary or unique key on the full id alone. String ids and group keys must use
  * variable-length columns with utf8mb4_0900_bin collation. These checks apply even with schema creation off.
  * It never drops or changes anything. A mapper built with {@code createMissing(false)} creates nothing
@@ -128,6 +130,7 @@ public final class MysqlEntityMapper implements EntityMapper {
     }
 
     @Override public Object load(EntityType type, Object id) throws SQLException {
+        EntityKeys.requireId(type.id(), id);
         TableMapping mapping = mappingOf(type);
         try (Connection connection = dataSource.getConnection(); PreparedStatement statement = connection.prepareStatement(mapping.selectById)) {
             statement.setObject(1, id);
@@ -138,6 +141,7 @@ public final class MysqlEntityMapper implements EntityMapper {
     }
 
     @Override public List<Object> loadGroup(EntityType type, GroupKeys key) throws SQLException {
+        EntityKeys.requireGroupKey(type, key);
         TableMapping mapping = mappingOf(type);
         try (Connection connection = dataSource.getConnection(); PreparedStatement statement = connection.prepareStatement(mapping.selectByGroup)) {
             for (int i = 0; i < key.size(); i++) statement.setObject(i + 1, key.valueAt(i));
@@ -170,11 +174,13 @@ public final class MysqlEntityMapper implements EntityMapper {
                 Jdbc.inTransaction(dataSource, connection -> Jdbc.executeBatch(connection, mapping.insert, rows));
             }
             case UPDATE -> {
-                if (mapping.update == null) return; // nothing but keys
                 List<Object[]> rows = mapping.encodeRows(mapping.updateColumns, batch);
                 Jdbc.inTransaction(dataSource, connection -> mapping.update(connection, rows, batch));
             }
-            case DELETE -> Jdbc.inTransaction(dataSource, connection -> mapping.delete(connection, batch));
+            case DELETE -> {
+                for (Change change : batch) EntityKeys.requireId(type.id(), change.id());
+                Jdbc.inTransaction(dataSource, connection -> mapping.delete(connection, batch));
+            }
             case DELETE_INSERT -> {
                 List<Object[]> rows = mapping.encodeRows(mapping.columns, batch);
                 Jdbc.inTransaction(dataSource, connection -> {
@@ -185,9 +191,6 @@ public final class MysqlEntityMapper implements EntityMapper {
             case LOG_INSERT -> throw new IllegalArgumentException(operation.name());
         }
     }
-
-    /** Includes MySQL's transient server errors. An uncertain commit is reported without replay. */
-    @Override public boolean isRetryable(Throwable failure) { return Jdbc.isRetryable(failure); }
 
     private TableMapping mappingOf(EntityType type) {
         TableMapping mapping = tables.get(type);
@@ -215,10 +218,7 @@ public final class MysqlEntityMapper implements EntityMapper {
             idColumn = columnOf(type.id());
             List<MysqlColumn> groups = type.groupKeys().stream().map(this::columnOf).toList();
             mode = MysqlSchema.prepare(dataSource, table, columns, idColumn, groups, createMissing);
-            Set<EntityField> keys = new HashSet<>(type.groupKeys());
-            keys.addAll(type.mapKeys());
-            keys.add(type.id());
-            List<MysqlColumn> updated = columns.stream().filter(column -> !keys.contains(column.field)).toList();
+            List<MysqlColumn> updated = columns.stream().filter(column -> !column.key).toList();
             selectFrom = "SELECT " + Jdbc.columnList(columns) + " FROM " + MysqlColumn.quote(table);
             selectById = selectFrom + " WHERE " + idColumn.quotedName() + " = ?";
             delete = "DELETE FROM " + MysqlColumn.quote(table) + " WHERE " + idColumn.quotedName() + " = ?";
@@ -245,7 +245,7 @@ public final class MysqlEntityMapper implements EntityMapper {
         private BatchSql batchSql(int width) {
             String byIds = " WHERE " + idColumn.quotedName() + " IN (" + String.join(", ", Collections.nCopies(width, "?")) + ")";
             String from = " FROM " + MysqlColumn.quote(table) + byIds;
-            String existing = mode == MysqlSchema.UpdateMode.UPSERT ? null : "SELECT " + idColumn.quotedName() + from;
+            String existing = mode == MysqlSchema.UpdateMode.UPSERT && update != null ? null : "SELECT " + idColumn.quotedName() + from;
             String join = mode == MysqlSchema.UpdateMode.JOIN && update != null ? joinSql(width) : null;
             return new BatchSql(width, "DELETE" + from, existing, join);
         }
@@ -258,7 +258,13 @@ public final class MysqlEntityMapper implements EntityMapper {
 
         List<Object[]> encodeRows(List<MysqlColumn> encoded, List<? extends Change> batch) {
             List<Object[]> rows = new ArrayList<>(batch.size());
-            for (Change change : batch) rows.add(Jdbc.encodeRow(encoded, change.entity()));
+            int id = encoded.indexOf(idColumn);
+            for (Change change : batch) {
+                Object[] row = Jdbc.encodeRow(encoded, change.entity());
+                if (!row[id].equals(change.id()))
+                    throw new IllegalArgumentException(type + " row does not match @Id " + change.id());
+                rows.add(row);
+            }
             return rows;
         }
 
@@ -282,14 +288,21 @@ public final class MysqlEntityMapper implements EntityMapper {
                     for (int i = from; i < end; i++)
                         for (Object value : rows.get(i)) statement.setObject(parameter++, value);
                     while (parameter <= sql.width * updateColumns.size()) statement.setObject(parameter++, null);
-                    if (statement.executeUpdate() < end - from)
-                        insertMissing(connection, new ArrayList<>(batch.subList(from, end)));
+                    if (statement.executeUpdate() < end - from) {
+                        var part = batch.subList(from, end);
+                        insertMissing(connection, part, rows.subList(from, end), missingIds(connection, part));
+                    }
                 }
             }
         }
 
         /** Zero may mean the values were unchanged. A driver may also return SUCCESS_NO_INFO. */
         void update(Connection connection, List<Object[]> rows, List<? extends Change> batch) throws SQLException {
+            if (update == null) {
+                // A key-only entity still needs a row.
+                insertMissing(connection, batch, rows, missingIds(connection, batch));
+                return;
+            }
             if (mode == MysqlSchema.UpdateMode.UPSERT) {
                 Jdbc.executeBatch(connection, update, rows);
                 return;
@@ -306,22 +319,45 @@ public final class MysqlEntityMapper implements EntityMapper {
                 if (uncertain == null) uncertain = new ArrayList<>();
                 uncertain.add(batch.get(i));
             }
-            if (uncertain != null) insertMissing(connection, uncertain);
+            if (uncertain != null) insertMissing(connection, batch, rows, missingIds(connection, uncertain));
         }
 
-        private void insertMissing(Connection connection, List<Change> uncertain) throws SQLException {
-            Set<Object> existing = new HashSet<>();
+        private Set<Object> missingIds(Connection connection, List<? extends Change> uncertain) throws SQLException {
+            Set<Object> missing = HashSet.newHashSet(uncertain.size());
+            for (Change change : uncertain) missing.add(change.id());
             BatchSql sql = sqlFor(uncertain.size());
             try (PreparedStatement check = connection.prepareStatement(sql.existingIds)) {
                 for (int from = 0; from < uncertain.size(); from += sql.width) {
                     bindIds(check, uncertain, from, sql.width);
                     try (ResultSet result = check.executeQuery()) {
-                        while (result.next()) existing.add(idColumn.decode(result, 1));
+                        while (result.next()) missing.remove(idColumn.decode(result, 1));
                     }
                 }
             }
-            uncertain.removeIf(change -> existing.contains(change.id()));
-            if (!uncertain.isEmpty()) Jdbc.executeBatch(connection, insert, encodeRows(columns, uncertain));
+            return missing;
+        }
+
+        private void insertMissing(Connection connection, List<? extends Change> batch, List<Object[]> rows, Set<Object> ids) throws SQLException {
+            if (ids.isEmpty()) return;
+            List<Object[]> missing = new ArrayList<>(ids.size());
+            for (int i = 0; i < batch.size(); i++) {
+                Change change = batch.get(i);
+                if (ids.contains(change.id())) missing.add(insertRow(change, rows.get(i)));
+            }
+            Jdbc.executeBatch(connection, insert, missing);
+        }
+
+        /** UPDATE binds mutable columns in field order followed by id. Only immutable keys can be absent. */
+        private Object[] insertRow(Change change, Object[] updated) {
+            if (updateColumns == columns) return updated;
+            Object[] row = new Object[columns.size()];
+            for (int i = 0, next = 0; i < row.length; i++) {
+                MysqlColumn column = columns.get(i);
+                if (column == idColumn) row[i] = change.id();
+                else if (column == updateColumns.get(next)) row[i] = updated[next++];
+                else row[i] = column.encode(change.entity());
+            }
+            return row;
         }
 
         /** Reuse one IN statement for a batch, including the deletes before a group's replacements. */

@@ -12,6 +12,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import cn.managame.data.Fixtures.Player;
 import cn.managame.data.Fixtures.Players;
 import cn.managame.data.Fixtures.ReportedFailures;
+import cn.managame.data.annotation.Id;
+import cn.managame.data.spi.EntityType;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -38,6 +40,75 @@ class SingleRepositoryTest {
     }
 
     private List<Object> levels() { return database.rows(Player.class).stream().map(row -> row.get("level")).toList(); }
+
+    static class Account { @Id String name; }
+    static class Accounts extends SingleRepository<String, Account> {}
+    static class Zone { @Id int id; }
+    static class Zones extends SingleRepository<Integer, Zone> {}
+
+    @Test
+    void comparesPrimitiveIdsOutsideTheBoxCacheAndChecksCallbackChanges() {
+        try (var game = GameData.builder().errorHandler(new ReportedFailures()).repositories(database, List.of(Zones.class))
+                .flushInterval(Duration.ofMinutes(1)).build()) {
+            var zones = game.repository(Zones.class);
+            var zone = new Zone();
+            assertThrows(IllegalArgumentException.class, () -> zones.insert(zone));
+            zone.id = 5000;
+            zones.insert(zone);
+            game.flush();
+            assertTrue(zones.update(5000, row -> {}));
+            game.flush();
+            assertThrows(IllegalArgumentException.class, () -> zones.update(5000, row -> row.id = 0));
+            assertEquals(5000, zones.get(5000).id);
+            assertThrows(IllegalStateException.class, () -> zones.update(5000, row -> {
+                row.id = 0;
+                throw new IllegalStateException("failed update");
+            }));
+            assertEquals(5000, zones.get(5000).id);
+            assertEquals(0, game.stats().entities().getFirst().waiting());
+        }
+    }
+
+    @Test
+    void rejectsUnsetIdsBeforeLoadingOrRecordingChanges() {
+        assertThrows(IllegalArgumentException.class, () -> players.get(null));
+        assertThrows(IllegalArgumentException.class, () -> players.get(0L));
+        assertThrows(IllegalArgumentException.class, () -> players.getOrCreate(0L, key -> { throw new AssertionError(); }));
+        assertThrows(IllegalArgumentException.class, () -> players.insert(new Player()));
+        assertThrows(IllegalArgumentException.class, () -> players.update(new Player()));
+        assertThrows(IllegalArgumentException.class, () -> players.delete(0L));
+        try (var accounts = GameData.builder().errorHandler(new ReportedFailures()).repositories(database, List.of(Accounts.class)).build()) {
+            var repository = accounts.repository(Accounts.class);
+            assertThrows(IllegalArgumentException.class, () -> repository.get(""));
+            assertThrows(IllegalArgumentException.class, () -> repository.get("  \t"));
+            assertThrows(IllegalArgumentException.class, () -> repository.insert(new Account()));
+        }
+        assertEquals(0, database.loads.get());
+        assertEquals(0, data.stats().entities().getFirst().waiting());
+    }
+
+    @Test
+    void rejectsInvalidIdsLoadedByCustomMappersAndDuringPreload() {
+        var storage = new MemoryMapper() {
+            @Override public Object load(EntityType type, Object id) { return new Player(); }
+            @Override public List<Object> loadTable(EntityType type) { return List.of(new Player()); }
+        };
+        try (var lazy = GameData.builder().errorHandler(new ReportedFailures()).repositories(storage, List.of(Players.class)).build()) {
+            assertEquals(DATA_LOAD_FAILED, assertThrows(DataException.class, () -> lazy.repository(Players.class).get(1L)).errorCode());
+        }
+        var builder = GameData.builder().errorHandler(new ReportedFailures()).preloadedRepositories(storage, List.of(Players.class));
+        assertEquals(DATA_LOAD_FAILED, assertThrows(DataException.class, builder::build).errorCode());
+    }
+
+    @Test
+    void changingAnIdAfterRegistrationCannotWriteTheWrongRow() {
+        var player = new Player(7, "p");
+        players.insert(player);
+        player.id = 0;
+        assertThrows(DataException.class, data::flush);
+        assertTrue(database.rows(Player.class).isEmpty());
+        assertEquals(1, data.stats().entities().getFirst().dropped());
+    }
 
     @Test
     void writesInsertsUpdatesAndDeletes() {

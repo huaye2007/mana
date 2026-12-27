@@ -8,13 +8,16 @@ import cn.managame.example.ai.PlayerAiStateRepository;
 import cn.managame.example.login.UserRepository;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
+import java.io.IOException;
 import java.lang.System.Logger.Level;
+import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.util.List;
 import javax.sql.DataSource;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
+import org.springframework.core.io.ClassPathResource;
 
 /**
  * 数据的装配：MySQL 连接池、GameData，以及 GameData 创建的各个实体仓储与日志仓储。表结构见 {@code resources/sql/schema.sql}。
@@ -28,20 +31,6 @@ public class DataConfig {
     private static final System.Logger LOG = System.getLogger(DataConfig.class.getName());
     private static final String DEFAULT_URL = "jdbc:mysql://127.0.0.1:3306/managame_example?createDatabaseIfNotExist=true"
             + "&rewriteBatchedStatements=true&cachePrepStmts=true&prepStmtCacheSqlLimit=1000000";
-    private static final String ENSURE_AI_AUDIT_LOG = """
-            CREATE TABLE IF NOT EXISTS `ai_audit_log` (
-                `id`         BIGINT       NOT NULL,
-                `kind`       VARCHAR(32)  NOT NULL,
-                `caller`     VARCHAR(32)  NOT NULL,
-                `role_id`    BIGINT       NOT NULL,
-                `name`       VARCHAR(64)  NOT NULL,
-                `trace_id`   VARCHAR(128) NOT NULL,
-                `detail`     TEXT         NOT NULL,
-                `code`       INT          NOT NULL,
-                `tokens`     INT          NOT NULL,
-                `created_at` BIGINT       NOT NULL,
-                PRIMARY KEY (`id`)
-            )""";
 
     @Bean
     public HikariDataSource dataSource(Environment env) {
@@ -53,9 +42,10 @@ public class DataConfig {
     }
 
     @Bean
-    public GameData gameData(DataSource dataSource) throws SQLException {
+    public GameData gameData(DataSource dataSource) throws SQLException, IOException {
+        String auditTable = new ClassPathResource("sql/ai_audit_log.sql").getContentAsString(StandardCharsets.UTF_8);
         try (var conn = dataSource.getConnection(); var stmt = conn.createStatement()) {
-            stmt.executeUpdate(ENSURE_AI_AUDIT_LOG);
+            stmt.executeUpdate(auditTable);
         }
         return GameData.builder()
                 .repositories(new MysqlEntityMapper(dataSource, new JacksonJsonCodec()),

@@ -85,11 +85,23 @@ data.close();                                            // 写完剩下的修�
 - **字段。** 既不是 static 也不是 transient 的实例字段都会保存，父类字段在前；不能是 final。字段的命名和存储方式由 Mapper
   决定，给它准备位置也是：MySQL 和 MongoDB 的 Mapper 默认在构建 GameData 时把表或集合缺的东西建出来，也可以设置成交给
   应用自己管。
-- **无参构造器**，可以是私有的。加载时用它创建实体，因此在构造时初始化的集合字段加载后仍是同一种类：
-  `items = new ConcurrentHashMap<>()` 加载回来还是 ConcurrentHashMap（`EntityField.valueType()` 把这个类型告诉 Mapper）。
+- **无参构造器**可以是私有的。每个持久化的 `Map` 或 `Collection` 字段都必须初始化为并发集合，
+  如 `Map<Integer, Long> items = new ConcurrentHashMap<>();`。List 可以用 `CopyOnWriteArrayList`，
+  Set 可以用 `CopyOnWriteArraySet` 或 `ConcurrentSkipListSet`。`build()` 检查样本实例的实际字段值，
+  包括继承的字段，以及构造时已经放进集合或 Map 值里的嵌套集合。
+  也可以用 `ConcurrentHashMap.newKeySet()`。普通的 `map.keySet()` 无法在加载时添加元素，启动检查会拒绝它。
+  未初始化、普通集合、只读集合都会让构建失败，抛出的 `IllegalArgumentException` 会指出字段和建议类型。
+  `Collections.synchronized*` 包装类在遍历时仍需外部加锁，也无法通过检查。
+  排序集合解码时先保留列表中的所有元素，由实体构造器指定的比较器决定哪些元素重复。
 - **Key。** `@Id`、`@GroupKey`、`@MapKey` 字段是整数类型或 String，由应用分配（没有自增 id，因为插入是之后才写的），且永不
   修改。多个 GroupKey 或 MapKey 字段各需一个不同的 `order`：组 key 按这个顺序写成 `GroupKeys.of(a, b)`，map key 写成
-  `MapKeys.of(a, b)`，即各值用 `':'` 连接。多个 `@MapKey` 字段组成联合键时，`MK` 使用 `String`。
+  `MapKeys.of(a, b)`，即各值用 `':'` 连接。空字符串也保留位置，例如 `MapKeys.of("", "axe")` 返回 `":axe"`。
+  多个 `@MapKey` 字段组成联合键时，`MK` 使用 `String`。
+  建议在构造时指定键值，不公开键的 setter。更新回调改键会被拒绝，即使回调抛异常也会恢复原键，其他字段不回滚。
+  `@Id` 必须是非零整数或非空白字符串。传入 null、数值 0、空串或纯空白字符串会被拒绝。
+  按需加载和预加载读到无效主键都会失败。分组键和 Map 键可以为 0。
+  直接调用 Mapper 时，主键、各分组键的类型必须与字段装箱后的类型一致。
+  `loadGroup` 返回了其他组的记录时，仓库拒绝加载整组，避免错误缓存或删除其他组的记录。
   `@MapKey` 的组内唯一性只由 `GroupRepository` 在内存中检查。同组插入重复键会抛出 `IllegalStateException`，
   加载时发现重复键会报 `DATA_LOAD_FAILED`。这个注解不要求数据库建立索引或唯一约束。
   `delete(entity)` 在内存中核对该组、该 Map 键对应的主键。同一槽位换成另一件道具后，重复删除旧道具不会影响新道具。
@@ -103,11 +115,15 @@ data.close();                                            // 写完剩下的修�
 - **读取多个 id 时逐个调用 `get(id)`。** 同一仓库内并发读取同一个 id 时共用一次成功的加载。不同的 id 如果都没命中缓存，
   可能各查一次数据库。加载失败后，下次读取可以重试。
 - **修改实体后要登记**：`update(entity)`，或通过 `update(id, change)` / `update(groupKey, mapKey, change)` 修改，这样不会
-  忘记登记。写入的是写入那一刻实体的状态，由写入线程在那时读取。
-- **实体的集合字段要线程安全**（ConcurrentHashMap、CopyOnWriteArrayList），因为写入线程可能在业务代码修改它们时读取。集合
-  字段用普通 java.util 类初始化或没有初始化时，`build` 会记一条 WARNING。
-- **同一实体一次只改一处。** 每个方法都可以在任何线程调用，但同一个实体的修改由应用保证串行，例如放在实体所属的 Route 上
-  执行。
+  忘记登记。业务回调在缓存锁外执行。登记前若有其他线程因缓存过期重新加载，两种更新方式都会让缓存指向修改后的实例。
+  分组插入和删除也会同步到重新加载的组。写入线程在写入时读取实体当时的状态。
+- **并发创建。** 如果其他调用者在 `getOrCreate` 的工厂执行期间先插入了同一 id，返回先插入的数据。
+  如果缓存中记录的“不存在”已过期，按需加载的仓库会重新检查待写修改，必要时再查询数据库。
+- **集合必须支持并发遍历。** 业务修改实体时，后台写入线程可能正在读取它，`putAll` 等批量操作的中间状态也可能被读到。
+  加载时，`EntityField.set` 会拒绝解码器返回的普通集合。框架不会逐个扫描解码后的元素，
+  自定义解码器和业务代码在赋值、添加嵌套集合时也要遵守这个约定。
+- **同一实体或同一槽位的修改由业务串行执行。** 同一个组键和 Map 键确定一个槽位，即便先后占用它的实体 id 不同，
+  对它的修改也要按顺序执行。`deleteGroup` 与该组的所有修改串行。例如把背包操作都放在玩家的 Route 上。读取可以并发。
 - **每个任务都用 id 去 `get` 实体**，不要跨任务持有，例如存在会话对象里：超过 `cacheExpire` 没用到的实体会离开内存，之后的
   `get` 会加载出另一个实例，这时再改手里那个旧实例，就会把它替换掉，丢失在另一个实例上做的修改。
 - **内存知道哪些行存在。** 对内存中已有的 id 调用 `insert` 会抛 `IllegalStateException`；对已知不存在的 id 调用 `update`
@@ -116,8 +132,8 @@ data.close();                                            // 写完剩下的修�
 - **离开内存。** 实体或组在 `cacheExpire`（默认 30 分钟）内无人访问就会自动过期。之后再读会重新加载，并把
   还没写入的修改叠加在数据库返回的结果上：用的是同一批实例，所以重新加载永远不会比内存里的数据旧。
 - **整表常驻。** 能放进内存又一直要读的表（例如公会）用 `preloadedRepositories(mapper, types)` 注册：build 时通过 Mapper 的
-  `loadTable` 整表读入，之后什么都不离开内存。内存里没有的 id 或组就是不存在，所以读取从不查库；`all()` 列出全部实体（或组）。
-  修改照常写入。
+  `loadTable` 整表读入，常驻数据不会过期。内存里没有的 id 或组就是不存在，所以读取从不查库，`all()` 列出全部实体（或组）。
+  常驻组删除最后一行时释放组，之后重新插入会创建新的组 Map。
 
 ## 新数据免查库
 
@@ -181,6 +197,7 @@ GameData data = GameData.builder()
 - **同一行的多次修改在一轮内合并为一个操作**，写入时读取最新状态。插入后又更新，写为一次插入；插入后又删除，什么都不写；删除后又
   插入，写为 `DELETE_INSERT`，即替换。与等待中的修改不能衔接的修改（例如更新一行已删除的数据）会在调用线程上抛异常。
   一行在某一轮正在写它的时候又被修改，下一轮会再写一次。
+  替换成功后，期间登记的普通修改在下一轮只执行 `UPDATE`。如果替换被明确拒绝，后续修改仍需替换原来的行。
 - **不同类型并行写入**，每种实体同一时刻只由 `writeThreads`（4）个线程中的一个写入，因此同一行的修改按顺序写入。每种
   类型先写删除，所以一行可以使用同一轮里被删掉那行的唯一值。修改按 `batchSize`（500）分批交给 Mapper，每批只有一种操作。
   同组替换也遵守批次上限。一个组可以分到多个批次，保存失败或进程中途退出时，可能只有部分记录写入成功。
@@ -191,14 +208,16 @@ GameData data = GameData.builder()
   重试后仍是临时故障时，整批结束尝试。
 - **明确拒绝的批次**拆成单行写入。单行仍被拒绝时交给 `DataErrorHandler`，其他批次继续保存。
 - **结果未知**且重放可能造成重复或覆盖时，Mapper 或 Writer 抛出 `UnknownWriteResultException`。
+  即使它被其他异常包装，或出现在 suppressed 异常、JDBC 异常链中，也优先于临时故障处理。
   整批逐条上报，跳过重试和拆批。应用补写前应先核对数据库。
 - **最终失败的记录**每条上报一次并移出待写队列。整批都失败或重试判断本身抛异常时也这样处理。
   数据库长时间不可用可能丢数据。缓存保持原样，此后业务主动发起的更新或删除会作为该 id 的新操作执行。
 - **`flush()`** 立即写入待保存的实体修改，等待本轮结束。本轮有记录被放弃时抛
   `DataException`（`DATA_SAVE_FAILED`）。日志单独处理。
-- **`close()`** 拒绝新修改，按相同策略保存待写数据。`shutdownTimeout`（默认 30 秒）到期后停止发起新写入，
+- **`close()`** 拒绝新修改，按相同策略保存待写数据。`shutdownTimeout`（默认 30 秒）到期后，正在执行的轮次和关闭轮次都停止发起新批次和重试，
   等待已发出的调用结束，将尚未尝试的记录逐条交给 `DataErrorHandler`。关闭期间有记录被放弃时抛出
-  `DATA_SAVE_FAILED`。关闭前先停业务线程，关闭过程中插入的日志可能无法写入。
+  `DATA_SAVE_FAILED`，包括关闭前已经开始、在关闭期间才放弃的写入。之前已上报的失败不会重复计算。
+  关闭前先停业务线程，关闭过程中插入的日志可能无法写入。
 - **崩溃**会丢失尚在内存中等待写入的修改。数据库变慢或发生故障时，积压可能超过一个 flush 间隔。
 
 `DataErrorHandler` 收到一个 `DataFailure`：错误码（`DATA_SAVE_FAILED`，日志是 `DATA_LOG_SAVE_FAILED`）、实体类型、操作、
@@ -290,8 +309,17 @@ for (EntityStats stats : data.stats().entities())
 一个 `EntityMapper`（在 `cn.managame.data.spi` 包里）服务注册给它的所有实体类型：build 时每种类型调用一次
 `prepare(EntityType)`，整表常驻的 Repository 还会调用 `loadTable`（默认抛异常，让 build 失败）。按需读取用 `load` 或
 `loadGroup`。写入用 `write(type, operation, batch)`，批里的每个 `Change` 给出实体的 id 和
-要读取的实体。`EntityType` 列出要保存的字段（`EntityField`：名字、类型、`valueType`、读、写，以及用于读注解的 Java 字段）、
-key 字段，并能创建新实例。失败后重写同一批必须无害：一批在一个事务里写，或者每个实体都幂等地写。更新一个数据库里已没有的
+要读取的实体。`EntityType` 列出要保存的字段和键，并能创建新实例。`EntityField` 提供 Java 字段、读写方法和解码类型 `valueType()`。
+准备映射时，`initialClass()` 返回字段初始值的实际类，未初始化的引用返回 null。`primitiveDefault()` 返回基本类型的装箱默认值，
+引用类型返回 null。这些信息都来自同一个样本实例。
+构建时先检查全部实体和仓库，再依次准备日志 Writer、实体 Mapper，最后预加载。
+单实体仓库预加载遇到重复主键会报 `DATA_LOAD_FAILED`。后续 Mapper 准备失败时，之前已执行的建表操作仍可能保留。
+`valueType()` 在构建时解析集合继承链的泛型参数。自定义子类会按并发集合基类解码，
+再通过 `EntityField.set` 把内容填入构造器初始化的子类实例。
+嵌套的 `Map`、`List`、`Set` 接口分别按 `ConcurrentHashMap`、
+`CopyOnWriteArrayList`、`CopyOnWriteArraySet` 解码。例如 `Map<String, List<Long>>` 中的值会解码为 `CopyOnWriteArrayList<Long>`。
+
+一批在一个事务里写，或者每个实体都幂等地写，确保失败后可以安全重试。更新一个数据库里已没有的
 实体时，可以把这一行重新写入（MySQL 的 Mapper 是这样），也可以失败（MongoDB 的是这样）。`isRetryable` 的默认规则是
 `RetryableFailures.isRetryable`，检查通用 JDBC 异常、网络异常与超时，包括异常链和被抑制的异常。
 各数据库适配器补充自己的错误码和驱动异常。以前依赖默认规则识别 MySQL 错误码或 MongoDB 异常类名的自定义 Mapper，
@@ -332,7 +360,7 @@ key 字段，并能创建新实例。失败后重写同一批必须无害：一�
 
 | Logger | 内容 |
 | --- | --- |
-| `cn.managame.data` | INFO：GameData 启动（Repository 数量、写入间隔与写线程数）、每张整表常驻的表读入的行数与耗时、关闭完成。DEBUG：每个 Repository、每轮有内容的写入（写入数、丢弃数、耗时）。WARNING：不是线程安全的实体集合；当场重试及其原因。ERROR：写入轮次或 DataErrorHandler 出错。 |
+| `cn.managame.data` | INFO：GameData 启动（Repository 数量、写入间隔与写线程数）、每张整表常驻的表读入的行数与耗时、关闭完成。DEBUG：每个 Repository、每轮有内容的写入（写入数、丢弃数、耗时）。WARNING：当场重试及其原因。ERROR：写入轮次或 DataErrorHandler 出错。 |
 
 ## 构建与测试
 

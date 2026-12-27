@@ -12,7 +12,7 @@ import cn.managame.runtime.GameRuntimeException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -141,21 +141,21 @@ class StripedRouteExecutorTest {
 
     @Test void workerParksAfterABurstAndWakesAcrossAChunkBoundary() throws Exception {
         RouteExecutor executor = RouteExecutors.striped(1);
-        var worker = new CompletableFuture<Thread>();
-        var resumed = new CompletableFuture<Thread>();
+        var worker = new ArrayBlockingQueue<Thread>(1);
+        var resumed = new ArrayBlockingQueue<Thread>(1);
         Semaphore release = new Semaphore(0);
         try {
             executor.execute(1, release::acquireUninterruptibly);
             for (int i = 1; i < 1023; i++) executor.execute(1, () -> {});
-            executor.execute(1, () -> worker.complete(Thread.currentThread()));
+            executor.execute(1, () -> worker.add(Thread.currentThread()));
             release.release();
-            Thread thread = worker.get(5, TimeUnit.SECONDS);
+            Thread thread = worker.poll(5, TimeUnit.SECONDS);
             awaitParked(thread);
             assertEquals(1024, executor.completedTasks().getAsLong());
             assertEquals(0, executor.pending());
 
-            executor.handOn(1, () -> resumed.complete(Thread.currentThread()));
-            assertEquals(thread, resumed.get(5, TimeUnit.SECONDS));
+            executor.handOn(1, () -> resumed.add(Thread.currentThread()));
+            assertEquals(thread, resumed.poll(5, TimeUnit.SECONDS));
             awaitParked(thread);
         } finally {
             release.release();

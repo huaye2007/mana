@@ -47,8 +47,8 @@ public class LoadBenchmark {
             server = new MongoServer(Duration.ofNanos(1));
             players = server.data.repository(Players.class);
             items = server.data.repository(Items.class);
-            for (long id = 0; id < PLAYERS; id++) players.insert(new Player(id));
-            for (long uid = 0; uid < GROUPS * GROUP_SIZE; uid++) items.insert(new Item(uid, uid / GROUP_SIZE, (int) (uid % GROUP_SIZE)));
+            for (long id = 1; id <= PLAYERS; id++) players.insert(new Player(id));
+            for (long uid = 0; uid < GROUPS * GROUP_SIZE; uid++) items.insert(new Item(uid + 1, uid / GROUP_SIZE, (int) (uid % GROUP_SIZE)));
             server.data.flush();
         }
 
@@ -67,7 +67,7 @@ public class LoadBenchmark {
             firstGroup = thread.getThreadIndex() * groups;
         }
 
-        long player() { return firstPlayer + nextPlayer++ % players; }
+        long player() { return firstPlayer + 1 + nextPlayer++ % players; }
 
         long group() { return firstGroup + nextGroup++ % groups; }
     }
