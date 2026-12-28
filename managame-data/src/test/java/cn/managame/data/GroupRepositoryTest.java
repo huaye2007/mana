@@ -298,6 +298,54 @@ class GroupRepositoryTest {
     }
 
     @Test
+    void aSecondSlotAndAnUpdateDuringTheFirstInsertBothReachTheNextRound() throws Exception {
+        GroupKeys group = GroupKeys.of(100L);
+        items.insert(new Item(7, 100, 1, 5001, 1));
+        database.writeGate = new CountDownLatch(1);
+        try (var thread = Executors.newSingleThreadExecutor()) {
+            Future<?> flush = thread.submit(data::flush);
+            try {
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (database.writes.get() == 0 && System.nanoTime() < deadline) Thread.sleep(1);
+                assertEquals(1, database.writes.get());
+                assertTrue(items.update(group, 1, row -> row.amount++));
+                items.insert(new Item(8, 100, 2, 5002, 3));
+            } finally {
+                database.writeGate.countDown();
+            }
+            flush.get(5, TimeUnit.SECONDS);
+        }
+        assertEquals(List.of(List.of(7L, 1, 1)), rows());
+        assertEquals(2, items.stats().waiting());
+        data.flush();
+        assertEquals(List.of(List.of(7L, 1, 2), List.of(8L, 2, 3)), rows());
+        assertEquals(0, items.stats().waiting());
+    }
+
+    @Test
+    void reloadingAGroupFollowsACancelledInsertAndANewItemAtTheSameSlot() {
+        restart(Duration.ofNanos(1));
+        GroupKeys group = GroupKeys.of(100L);
+        Item cancelled = new Item(6, 100, 1, 5000, 1);
+        items.insert(cancelled);
+        items.delete(cancelled);
+        assertEquals(0, items.stats().waiting());
+        assertTrue(items.getGroup(group).isEmpty());
+
+        database.put(Item.class, new Item(7, 100, 1, 5001, 1));
+        items.delete(items.get(group, 1));
+        assertTrue(items.getGroup(group).isEmpty());
+        Item replacement = new Item(8, 100, 1, 5002, 1);
+        items.insert(replacement);
+        assertTrue(items.update(group, 1, item -> item.amount++));
+        assertSame(replacement, items.get(group, 1));
+        assertEquals(2, items.stats().waiting());
+        data.flush();
+        assertEquals(0, items.stats().waiting());
+        assertEquals(List.of(List.of(8L, 1, 2)), rows());
+    }
+
+    @Test
     void anExpiredGroupComesBackWithItsUnwrittenChanges() {
         restart(Duration.ofNanos(1));
         database.put(Item.class, new Item(1, 100, 0, 5001, 1));

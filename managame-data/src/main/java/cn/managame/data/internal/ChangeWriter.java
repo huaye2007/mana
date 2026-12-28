@@ -25,7 +25,6 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Consumer;
 import java.util.function.Predicate;
 
 /**
@@ -64,6 +63,11 @@ public final class ChangeWriter {
         private final AtomicInteger written = new AtomicInteger(), dropped = new AtomicInteger();
 
         public int dropped() { return dropped.get(); }
+
+        void failed(Throwable cause) {
+            dropped.incrementAndGet();
+            LOG.log(System.Logger.Level.ERROR, "writing data failed", cause);
+        }
     }
 
     private boolean expired() {
@@ -136,7 +140,7 @@ public final class ChangeWriter {
                 for (var rows : changes.takeAll().values()) {
                     changes.dropped.addAndGet(rows.size());
                     for (PendingChange change : rows) {
-                        change.finished = true;
+                        change.failed(true);
                         reportFailure(null, DATA_SAVE_FAILED, changes.type().entityClass(), change.operation, change.entityOrId(changes.keys), cause);
                     }
                 }
@@ -170,25 +174,30 @@ public final class ChangeWriter {
         synchronized (roundLock) {
             long start = measure || LOG.isLoggable(System.Logger.Level.DEBUG) ? System.nanoTime() : 0;
             if (expired()) return 0;
-            List<Consumer<Round>> writes = null;
+            Round round = null;
+            for (LogQueue logs : logQueues) {
+                if (logs.isEmpty()) continue;
+                if (round == null) round = new Round();
+                try {
+                    writeLogs(logs, round);
+                } catch (Throwable e) {
+                    round.failed(e);
+                }
+            }
+            List<ChangeSet> writes = null;
             for (ChangeSet changes : changeSets) {
                 if (changes.isEmpty()) continue;
                 if (writes == null) writes = new ArrayList<>();
-                writes.add(round -> writeChanges(changes, round));
+                writes.add(changes);
             }
-            for (LogQueue logs : logQueues) {
-                if (logs.isEmpty()) continue;
-                if (writes == null) writes = new ArrayList<>();
-                writes.add(round -> writeLogs(logs, round));
-            }
-            if (writes == null) return 0;
-            Round round = new Round();
+            if (writes == null) return round == null ? 0 : report(round, start);
+            Round entities = round == null ? new Round() : round;
             if (writePool == null || writes.size() < 2) {
-                for (var write : writes) run(write, round);
-                return report(round, start);
+                for (var changes : writes) run(changes, entities);
+                return report(entities, start);
             }
             List<Future<?>> futures = new ArrayList<>(writes.size());
-            for (var write : writes) futures.add(writePool.submit(() -> run(write, round)));
+            for (var changes : writes) futures.add(writePool.submit(() -> run(changes, entities)));
             for (Future<?> future : futures) {
                 try {
                     await(future);
@@ -196,7 +205,7 @@ public final class ChangeWriter {
                     // run() has logged it
                 }
             }
-            return report(round, start);
+            return report(entities, start);
         }
     }
 
@@ -234,12 +243,11 @@ public final class ChangeWriter {
         return dropped;
     }
 
-    private static void run(Consumer<Round> write, Round round) {
+    private void run(ChangeSet changes, Round round) {
         try {
-            write.accept(round);
+            writeChanges(changes, round);
         } catch (Throwable e) {
-            round.dropped.incrementAndGet();
-            LOG.log(System.Logger.Level.ERROR, "writing data failed", e);
+            round.failed(e);
         }
     }
 
@@ -280,15 +288,17 @@ public final class ChangeWriter {
             }
         } else {
             changes.dropped.addAndGet(batch.size());
-            var checked = cause instanceof CheckedInsertFailure check ? check : null;
+            var check = insert == null ? InsertFailureException.IdCheck.UNCHECKED : insert.idCheck();
             for (PendingChange row : batch) {
-                row.finished = true;
-                row.rejected = !(cause instanceof UnknownWriteResultException);
-                if (checked != null) {
-                    if (checked.blockWrites) changes.blockWrites(row.id);
-                } else if (operation == INSERT && failure.split) checkRejectedInsert(changes, row.id, cause);
-                reportFailure(round, DATA_SAVE_FAILED, changes.type().entityClass(), operation, row.entityOrId(changes.keys),
-                        checked == null ? cause : checked.getCause());
+                row.failed(!(cause instanceof UnknownWriteResultException));
+                switch (check) {
+                    case PRESENT, FAILED -> changes.blockWrites(row.id);
+                    case ABSENT -> { }
+                    case UNCHECKED -> {
+                        if (operation == INSERT && failure.split) checkRejectedInsert(changes, row.id, cause);
+                    }
+                }
+                reportFailure(round, DATA_SAVE_FAILED, changes.type().entityClass(), operation, row.entityOrId(changes.keys), cause);
             }
         }
     }
@@ -296,7 +306,7 @@ public final class ChangeWriter {
     private static void written(Round round, ChangeSet changes, List<PendingChange> batch) {
         changes.written.addAndGet(batch.size());
         round.written.addAndGet(batch.size());
-        for (PendingChange row : batch) row.finished = true;
+        for (PendingChange row : batch) row.written();
     }
 
     /** Only a rejected individual insert needs a lookup. Never let a later change overwrite an unverified row. */

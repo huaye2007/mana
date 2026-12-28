@@ -69,6 +69,12 @@ MongoEntityMapper mapper = MongoEntityMapper.builder(database).createMissing(fal
 
 ## 写入
 
+数据库必须确认写入。使用 `WriteConcern.UNACKNOWLEDGED`（`w=0`）时，Mapper 构造器和 Builder 的
+`build()` 都会在访问集合前抛出 `IllegalArgumentException`。
+
+每次更新都会编码完整文档。大背包每轮只改少量物品时，可以用 `GroupRepository` 每件物品保存一个文档。
+缓存未命中时仍加载整组。
+
 无事务的批量写入可能在部分文档已保存后中断。每个操作都按 id 幂等写入，数据错误可以拆成单条重放，
 幂等批次遇到临时故障可以立即重试。整文档替换只写映射的字段，旧版本服务回写时可能移除新版本增加的字段。
 

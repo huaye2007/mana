@@ -5,7 +5,6 @@ import static cn.managame.FrameworkErrorCodes.DATA_LOAD_FAILED;
 import cn.managame.data.DataException;
 import cn.managame.data.DataOperation;
 import cn.managame.data.GroupKeys;
-import cn.managame.data.internal.CheckedInsertFailure;
 import cn.managame.data.internal.EntityKeys;
 import cn.managame.data.mongo.annotation.Collection;
 import cn.managame.data.mongo.annotation.Field;
@@ -14,6 +13,7 @@ import cn.managame.data.spi.EntityField;
 import cn.managame.data.spi.EntityMapper;
 import cn.managame.data.spi.EntityType;
 import cn.managame.data.spi.InsertFailureException;
+import cn.managame.data.spi.InsertFailureException.IdCheck;
 import cn.managame.data.spi.RetryableFailures;
 import com.mongodb.ErrorCategory;
 import com.mongodb.MongoBulkWriteException;
@@ -55,7 +55,8 @@ import org.bson.codecs.configuration.CodecRegistry;
  * as arrays and documents; other classes through the database's codec registry, where the application registers its
  * own. A missing ordinary field keeps its constructor value. Each id, group key and map key must be present and non-null.
  *
- * <p>Inserts never overwrite a different document. A replay of an identical insert succeeds. An explicit delete
+ * <p>The database must acknowledge writes. An unacknowledged write concern is rejected at construction.
+ * Inserts never overwrite a different document. A replay of an identical insert succeeds. An explicit delete
  * followed by an insert replaces the document or creates it. An update fails when its document is missing.
  */
 public final class MongoEntityMapper implements EntityMapper {
@@ -76,6 +77,8 @@ public final class MongoEntityMapper implements EntityMapper {
     MongoEntityMapper(MongoDatabase database, CodecRegistry codecRegistry) { this(database, codecRegistry, true); }
 
     private MongoEntityMapper(MongoDatabase database, CodecRegistry codecRegistry, boolean createMissing) {
+        if (database != null && !database.getWriteConcern().isAcknowledged())
+            throw new IllegalArgumentException("MongoEntityMapper requires acknowledged writes");
         this.database = database;
         this.codecRegistry = codecRegistry;
         this.createMissing = createMissing;
@@ -339,17 +342,16 @@ public final class MongoEntityMapper implements EntityMapper {
 
         /** A duplicate is a definite rejection. Only the read may need retrying, never the insert. */
         private void checkDuplicate(BsonDocument document, MongoBulkWriteException duplicate) {
-            CheckedInsertFailure failure;
-            try {
-                BsonDocument stored = collection.find(byId(document.get("_id"))).first();
-                if (document.equals(stored)) return;
-                // A different unique index can reject the insert even when this id is free.
-                failure = new CheckedInsertFailure(duplicate, stored != null);
-            } catch (RuntimeException unreadable) {
-                failure = new CheckedInsertFailure(unreadable, true);
-            }
             Runnable retry = () -> checkDuplicate(document, duplicate);
-            throw new InsertFailureException(failure, 0, retry, i -> retry.run());
+            BsonDocument stored;
+            try {
+                stored = collection.find(byId(document.get("_id"))).first();
+            } catch (RuntimeException unreadable) {
+                throw new InsertFailureException(unreadable, IdCheck.FAILED, retry);
+            }
+            if (document.equals(stored)) return;
+            // A different unique index can reject the insert even when this id is free.
+            throw new InsertFailureException(duplicate, stored == null ? IdCheck.ABSENT : IdCheck.PRESENT, retry);
         }
 
         List<WriteModel<BsonDocument>> replaces(List<? extends Change> batch, ReplaceOptions options) {

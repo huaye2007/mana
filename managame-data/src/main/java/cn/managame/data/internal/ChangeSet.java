@@ -1,8 +1,6 @@
 package cn.managame.data.internal;
 
 import static cn.managame.data.DataOperation.DELETE;
-import static cn.managame.data.DataOperation.DELETE_INSERT;
-import static cn.managame.data.DataOperation.INSERT;
 import static cn.managame.data.DataOperation.UPDATE;
 
 import cn.managame.data.DataOperation;
@@ -10,9 +8,9 @@ import cn.managame.data.GroupKeys;
 import cn.managame.data.spi.EntityMapper;
 import cn.managame.data.spi.EntityType;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -51,6 +49,13 @@ public final class ChangeSet {
     /** Advanced before the writer visits the first segment of a grouped type. */
     private volatile long groupRound;
 
+    /** A group stores its first pending row directly. A second id needs a map. */
+    sealed interface Rows permits PendingChange, ById {}
+
+    private static final class ById extends HashMap<Object, PendingChange> implements Rows {
+        ById(int capacity) { super(capacity); }
+    }
+
     /**
      * The changes of the rows of one segment. Padded to a cache line of its own, so threads locking neighbouring
      * segments do not slow each other down.
@@ -58,9 +63,8 @@ public final class ChangeSet {
     @SuppressWarnings("unused")
     private static final class Segment {
         /** An ungrouped type's changes by id. */
-        final HashMap<Object, PendingChange> byId;
-        /** A grouped type's changes by group, each group's by id. */
-        final HashMap<GroupKeys, HashMap<Object, PendingChange>> byGroup;
+        final ById byId;
+        final HashMap<GroupKeys, Rows> byGroup;
         /** How many changes the segment holds, those a round is writing included. */
         int size;
         long capturedRound;
@@ -68,8 +72,24 @@ public final class ChangeSet {
         long p1, p2, p3, p4, p5, p6, p7;
 
         Segment(boolean grouped) {
-            byId = grouped ? null : new HashMap<>();
+            byId = grouped ? null : new ById(16);
             byGroup = grouped ? new HashMap<>() : null;
+        }
+
+        /** Keep the old rows of just this group for the writer, even if the group was empty. */
+        void capture(GroupKeys group, Rows rows) {
+            if (captured == null) captured = new HashMap<>();
+            if (captured.containsKey(group)) return;
+            if (rows == null) {
+                captured.put(group, List.of());
+            } else if (rows instanceof PendingChange row) {
+                row.beginWrite();
+                captured.put(group, List.of(row));
+            } else {
+                var batch = new ArrayList<PendingChange>(((ById) rows).size());
+                take(rows, batch::add);
+                captured.put(group, batch);
+            }
         }
 
         void takeGroups(long round, Consumer<PendingChange> takeRow) {
@@ -145,42 +165,41 @@ public final class ChangeSet {
         synchronized (segment) {
             checkOpen();
             checkConflict(id);
-            HashMap<Object, PendingChange> changes = grouped ? segment.byGroup.computeIfAbsent(group, key -> new HashMap<>(4)) : segment.byId;
-            if (grouped && operation != UPDATE && segment.capturedRound != groupRound) {
-                // Preserve the boundary for this group only. The writer takes the rest of the segment.
-                if (segment.captured == null) segment.captured = new HashMap<>();
-                if (!segment.captured.containsKey(group)) {
-                    List<PendingChange> rows = new ArrayList<>(changes.size());
-                    take(changes, rows::add);
-                    segment.captured.put(group, rows);
-                }
-            }
-            PendingChange waiting = changes.get(id);
-            if (waiting == null) {
-                changes.put(id, new PendingChange(operation, id, group, slot, entity));
+            Rows rows = grouped ? segment.byGroup.get(group) : segment.byId;
+            if (grouped && operation != UPDATE && segment.capturedRound != groupRound)
+                segment.capture(group, rows);
+            if (rows == null) {
+                segment.byGroup.put(group, new PendingChange(operation, id, group, slot, entity));
                 segment.size++;
                 return;
             }
-            if (waiting.writing) {
-                // A successful insert or replacement leaves a row. Only a new delete/insert can replace it again.
-                boolean inserting = waiting.operation == INSERT || waiting.operation == DELETE_INSERT;
-                DataOperation next = merge(inserting ? UPDATE : waiting.operation, operation);
-                if (next == DELETE && waiting.operation == DELETE) return;
-                PendingChange successor = new PendingChange(next, id, group, slot, entity != null ? entity : waiting.entity);
-                if (inserting) successor.priorInsert = waiting;
-                changes.put(id, successor);
+            if (rows instanceof PendingChange first) {
+                if (first.id.equals(id)) {
+                    PendingChange merged = first.merge(operation, slot, entity);
+                    if (merged == null) {
+                        segment.byGroup.remove(group);
+                        segment.size--;
+                    } else if (merged != first) segment.byGroup.put(group, merged);
+                    return;
+                }
+                var byId = new ById(4);
+                byId.put(first.id, first);
+                segment.byGroup.put(group, byId);
+                rows = byId;
+            }
+            ById byId = (ById) rows;
+            PendingChange waiting = byId.get(id);
+            if (waiting == null) {
+                byId.put(id, new PendingChange(operation, id, group, slot, entity));
+                segment.size++;
                 return;
             }
-            DataOperation next = merge(waiting.operation, operation);
-            if (next == null) {
-                changes.remove(id);
+            PendingChange merged = waiting.merge(operation, slot, entity);
+            if (merged == null) {
+                byId.remove(id);
                 segment.size--;
-                if (grouped && changes.isEmpty()) segment.byGroup.remove(group);
-                return;
-            }
-            waiting.operation = next;
-            waiting.slot = slot;
-            if (entity != null) waiting.entity = entity;
+                if (grouped && byId.isEmpty()) segment.byGroup.remove(group);
+            } else if (merged != waiting) byId.put(id, merged);
         }
     }
 
@@ -201,13 +220,18 @@ public final class ChangeSet {
     public Map<Object, GroupRow> findGroup(GroupKeys group) {
         Segment segment = segmentOf(group);
         synchronized (segment) {
-            HashMap<Object, PendingChange> changes = segment.byGroup.get(group);
-            if (changes == null) return Map.of();
-            Map<Object, GroupRow> rows = HashMap.newHashMap(changes.size());
-            for (PendingChange change : changes.values())
-                rows.put(change.id, change.operation == DELETE ? null : new GroupRow(change.slot, change.entity));
-            return rows;
+            Rows rows = segment.byGroup.get(group);
+            if (rows == null) return Map.of();
+            if (rows instanceof PendingChange row) return Collections.singletonMap(row.id, snapshot(row));
+            ById changes = (ById) rows;
+            Map<Object, GroupRow> result = HashMap.newHashMap(changes.size());
+            for (PendingChange change : changes.values()) result.put(change.id, snapshot(change));
+            return result;
         }
+    }
+
+    private static GroupRow snapshot(PendingChange row) {
+        return row.operation == DELETE ? null : new GroupRow(row.slot, row.entity);
     }
 
     boolean isEmpty() {
@@ -216,8 +240,7 @@ public final class ChangeSet {
     }
 
     /**
-     * Starts a round: every change waiting, which stays here while it is written. The caller sets
-     * {@link PendingChange#finished} on those it wrote or gave up, then calls {@link #endRound} before taking again.
+     * Starts a round: every change waiting, which stays here while it is written. Call {@link #endRound} before taking again.
      */
     Map<DataOperation, List<PendingChange>> takeAll() {
         var taken = new EnumMap<DataOperation, List<PendingChange>>(DataOperation.class);
@@ -242,10 +265,17 @@ public final class ChangeSet {
                     segment.size -= endRound(segment.byId);
                     continue;
                 }
-                for (Iterator<HashMap<Object, PendingChange>> groups = segment.byGroup.values().iterator(); groups.hasNext(); ) {
-                    HashMap<Object, PendingChange> changes = groups.next();
-                    segment.size -= endRound(changes);
-                    if (changes.isEmpty()) groups.remove();
+                for (var groups = segment.byGroup.values().iterator(); groups.hasNext(); ) {
+                    Rows rows = groups.next();
+                    if (rows instanceof PendingChange row) {
+                        if (!row.endRound()) continue;
+                        segment.size--;
+                    } else {
+                        ById changes = (ById) rows;
+                        segment.size -= endRound(changes);
+                        if (!changes.isEmpty()) continue;
+                    }
+                    groups.remove();
                 }
             }
         }
@@ -254,67 +284,23 @@ public final class ChangeSet {
     /** Refuses every later change; what is waiting stays to be written. */
     void close() { closed = true; }
 
-    /**
-     * What a row with a {@code waiting} change that gets a {@code next} one is written as: the merged operation, or
-     * null when nothing is left to write (a row inserted and deleted before either was written).
-     */
-    static DataOperation merge(DataOperation waiting, DataOperation next) {
-        return switch (waiting) {
-            case INSERT -> switch (next) {
-                case UPDATE -> INSERT;
-                case DELETE -> null;
-                default -> throw invalidSequence(waiting, next);
-            };
-            case UPDATE -> switch (next) {
-                case UPDATE, DELETE -> next;
-                default -> throw invalidSequence(waiting, next);
-            };
-            case DELETE -> switch (next) {
-                case INSERT -> DELETE_INSERT;
-                case DELETE -> DELETE;
-                default -> throw invalidSequence(waiting, next);
-            };
-            case DELETE_INSERT -> switch (next) {
-                case UPDATE -> DELETE_INSERT;
-                case DELETE -> DELETE;
-                default -> throw invalidSequence(waiting, next);
-            };
-            case LOG_INSERT -> throw invalidSequence(waiting, next);
-        };
-    }
-
-    private static IllegalStateException invalidSequence(DataOperation waiting, DataOperation next) {
-        return new IllegalStateException("cannot " + next + " a row waiting to " + waiting);
-    }
-
-    private static void take(HashMap<Object, PendingChange> changes, Consumer<PendingChange> takeRow) {
-        for (PendingChange change : changes.values()) {
-            change.writing = true;
-            takeRow.accept(change);
-        }
-    }
-
-    /** Ends the round for these changes; returns how many left. */
-    private static int endRound(HashMap<Object, PendingChange> changes) {
-        int removed = 0;
-        for (Iterator<PendingChange> taken = changes.values().iterator(); taken.hasNext(); ) {
-            PendingChange change = taken.next();
-            if (change.priorInsert != null) {
-                if (change.priorInsert.rejected && change.priorInsert.operation == INSERT) {
-                    if (change.operation == DELETE) change.finished = true;
-                    else change.operation = INSERT;
-                } else if (change.priorInsert.rejected && change.operation == UPDATE) {
-                    // A rejected replacement left the old row and its old keys in storage.
-                    change.operation = DELETE_INSERT;
-                }
-                change.priorInsert = null;
+    private static void take(Rows rows, Consumer<PendingChange> takeRow) {
+        if (rows instanceof PendingChange row) {
+            row.beginWrite();
+            takeRow.accept(row);
+        } else {
+            for (PendingChange row : ((ById) rows).values()) {
+                row.beginWrite();
+                takeRow.accept(row);
             }
-            if (change.finished) {
-                taken.remove();
-                removed++;
-            } else change.writing = false;
         }
-        return removed;
+    }
+
+    private static int endRound(ById changes) {
+        int before = changes.size();
+        for (var it = changes.values().iterator(); it.hasNext(); )
+            if (it.next().endRound()) it.remove();
+        return before - changes.size();
     }
 
     private Segment segmentOf(Object key) {

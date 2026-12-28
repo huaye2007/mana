@@ -79,8 +79,13 @@ for a repository marked with `@Preload`. Both multi-document reads close their c
 
 ## Writing
 
+The database must acknowledge writes. Both the mapper constructor and the builder's `build()` reject
+`WriteConcern.UNACKNOWLEDGED` (`w=0`) with `IllegalArgumentException` before accessing any collection.
+
 An ordered bulk may stop after committing some documents. Each write is idempotent by id, so a data error can
 be isolated by replaying individual writes. An idempotent batch can be retried immediately.
+Updates encode the entire document. For large inventories with few changes per round, consider using
+a `GroupRepository` with one document per item. A cold read still loads the whole group.
 Replacement writes include only mapped fields. An older writer can erase fields introduced by a newer version.
 
 | Operation | Written as |

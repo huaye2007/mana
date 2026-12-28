@@ -14,6 +14,7 @@ import com.mongodb.MongoBulkWriteException;
 import com.mongodb.MongoClientSettings;
 import com.mongodb.MongoTimeoutException;
 import com.mongodb.ServerAddress;
+import com.mongodb.WriteConcern;
 import com.mongodb.bulk.BulkWriteError;
 import com.mongodb.bulk.BulkWriteResult;
 import com.mongodb.client.FindIterable;
@@ -32,6 +33,17 @@ import org.junit.jupiter.params.provider.EnumSource;
 
 /** Drive the real mapper through a timeout and a partial ordered insert without a server. */
 class MongoInsertTest {
+    @Test
+    void refusesUnacknowledgedWritesBeforeAccessingAnyCollection() {
+        var database = proxy(MongoDatabase.class, (p, method, args) -> switch (method.getName()) {
+            case "getCodecRegistry" -> MongoClientSettings.getDefaultCodecRegistry();
+            case "getWriteConcern" -> WriteConcern.UNACKNOWLEDGED;
+            default -> throw new AssertionError(method);
+        });
+        assertThrows(IllegalArgumentException.class, () -> new MongoEntityMapper(database));
+        assertThrows(IllegalArgumentException.class, () -> MongoEntityMapper.builder(database).createMissing(false).build());
+    }
+
     @Test
     void aRetryAndASplitReuseTheOriginalDocumentsAndSkipConfirmedRows() {
         var attempts = new ArrayList<List<?>>();
@@ -135,6 +147,7 @@ class MongoInsertTest {
     private static GameData game(MongoCollection<?> collection, List<DataFailure> failures) {
         var database = proxy(MongoDatabase.class, (p, method, args) -> switch (method.getName()) {
             case "getCodecRegistry" -> MongoClientSettings.getDefaultCodecRegistry();
+            case "getWriteConcern" -> WriteConcern.ACKNOWLEDGED;
             case "getCollection" -> collection;
             default -> throw new AssertionError(method);
         });

@@ -33,8 +33,7 @@ final class MysqlSchema {
 
     private MysqlSchema() {}
 
-    /** Returns whether this table supports joined updates by id. */
-    static boolean prepare(DataSource source, String table, List<MysqlColumn> columns, MysqlColumn id,
+    static void prepare(DataSource source, String table, List<MysqlColumn> columns, MysqlColumn id,
                               List<MysqlColumn> groups, boolean create) {
         try (Connection connection = source.getConnection()) {
             Map<String, MysqlColumn> keys = keys(columns);
@@ -70,7 +69,6 @@ final class MysqlSchema {
             }
 
             if (!groups.isEmpty()) checkGroupIndex(connection, table, indexes, groups, create);
-            return canJoin(connection, id);
         } catch (SQLException e) {
             throw new DataException(DATA_LOAD_FAILED, "cannot prepare table " + table + ": " + e.getMessage(), e);
         }
@@ -273,16 +271,6 @@ final class MysqlSchema {
         } else LOG.log(System.Logger.Level.WARNING, "Table " + table + " has no index starting with " + prefix);
     }
 
-    private static boolean canJoin(Connection connection, MysqlColumn id) {
-        Class<?> key = EntityType.boxed(id.field.type());
-        try {
-            return (key == Long.class || key == Integer.class) && supportsValues(connection.getMetaData());
-        } catch (SQLException e) {
-            LOG.log(System.Logger.Level.WARNING, "Cannot check support for VALUES, using updates by id", e);
-            return false;
-        }
-    }
-
     private record Index(boolean unique, List<String> columns) {
         boolean startsWith(Set<String> prefix) {
             return columns.size() >= prefix.size() && Set.copyOf(columns.subList(0, prefix.size())).equals(prefix);
@@ -312,16 +300,6 @@ final class MysqlSchema {
         List<Index> indexes = new ArrayList<>();
         columns.forEach((name, ordered) -> indexes.add(new Index(unique.contains(name), List.copyOf(ordered.values()))));
         return indexes;
-    }
-
-    /** MySQL added VALUES ROW as a table constructor in 8.0.19. */
-    private static boolean supportsValues(DatabaseMetaData metadata) throws SQLException {
-        if (!"MySQL".equals(metadata.getDatabaseProductName())) return false;
-        int major = metadata.getDatabaseMajorVersion();
-        if (major != 8) return major > 8;
-        if (metadata.getDatabaseMinorVersion() > 0) return true;
-        String[] version = metadata.getDatabaseProductVersion().split("\\D+");
-        return version.length >= 3 && Integer.parseInt(version[2]) >= 19;
     }
 
     /** JDBC treats underscores as wildcards in table patterns. Match the returned name as well. */

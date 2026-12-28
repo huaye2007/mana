@@ -185,18 +185,24 @@ class MysqlEntityMapperTest {
         data.flush();
         assertEquals(List.of(List.of(250)), database.rows("SELECT level FROM player WHERE id = 250"));
         assertEquals(List.of(List.of(250L)), database.rows("SELECT COUNT(*) FROM player WHERE level = id"));
+        players.update(1L, player -> player.gold++);
+        data.flush();
+        assertEquals(Set.of("INSERT INTO `player` (`id`, `name`, `level`, `gold`, `items`) VALUES (?, ?, ?, ?, ?)",
+                "UPDATE `player` SET `name` = ?, `level` = ?, `gold` = ?, `items` = ? WHERE `id` = ?"), database.prepared);
     }
 
     @Test
-    void deletesMoreRowsThanOneStatementHolds() {
+    void deletesAnyBatchSizeWithTheSameStatement() {
         StringBuilder values = new StringBuilder();
         for (long id = 1; id <= 250; id++) values.append(id == 1 ? "" : ", ").append("(").append(id).append(", 'p', 1, 0, '{}')");
         database.execute("INSERT INTO player VALUES " + values);
         for (long id = 1; id <= 120; id++) players.delete(id);
         data.flush();
         assertEquals(List.of(List.of(130L)), database.rows("SELECT COUNT(*) FROM player"));
-        assertEquals(List.of(20L, 100L), database.prepared.stream().filter(sql -> sql.startsWith("DELETE"))
-                .map(sql -> sql.chars().filter(c -> c == '?').count()).sorted().toList());
+        players.delete(121L);
+        data.flush();
+        assertEquals(Set.of("DELETE FROM `player` WHERE `id` = ?"), database.prepared);
+        assertEquals(List.of(List.of(129L)), database.rows("SELECT COUNT(*) FROM player"));
     }
 
     @Test
@@ -333,8 +339,7 @@ class MysqlEntityMapperTest {
                 repo.update(marker);
             }
             assertThrows(DataException.class, other::flush);
-            assertTrue(database.prepared.contains("SELECT `id` FROM `marker` WHERE `id` = ?"), database.prepared::toString);
-            assertTrue(database.prepared.stream().anyMatch(sql -> sql.startsWith("SELECT `id` FROM `marker` WHERE `id` IN (")));
+            assertEquals(Set.of("SELECT `id` FROM `marker` WHERE `id` = ?"), database.prepared);
             assertEquals(List.of(List.of(1L)), database.rows("SELECT id FROM marker ORDER BY id"));
             assertEquals(1, reported.all().size());
             assertEquals(2L, ((Marker) reported.all().getFirst().value()).id);

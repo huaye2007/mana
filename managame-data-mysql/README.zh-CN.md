@@ -152,12 +152,13 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
 
 ## 读实体
 
-每张表的 SQL 在 prepare 时生成。`load` 和 `loadGroup` 各用一条 SELECT。标有 `@Preload` 的仓库在启动时通过
-`loadTable` 用一条 SELECT 读取整张表。
-批量删除、核对 id 和关联更新在启动时预生成 1 到 100 行的 SQL，写入时直接按行数选取。
-例如 133 行在同一事务内使用 100 行和 33 行两条语句，只绑定实际数据。
+Mapper 在 `prepare` 时为每张表生成固定 SQL。`load` 按 id 查询，`loadGroup` 按组查询，
+标有 `@Preload` 的仓库在启动时通过 `loadTable` 读取整张表。每种查询各用一条 SELECT。
 
 ## 写实体
+
+INSERT、UPDATE 和 DELETE 各用一条固定 SQL。每行绑定参数后调用 `addBatch()`，
+每批的每种操作只调用一次 `executeBatch()`。MySQL 仍可能逐行执行 UPDATE 或 DELETE，大批量写入时吞吐量可能降低。
 
 - **每批一个事务**。语句被拒绝时先回滚，再拆批重写。提交确认丢失时，数据库可能已提交。
   提交结果未知时逐条上报 `UnknownWriteResultException`，跳过重放和拆批。连接代理在 `commit()` 中抛出运行时异常也按此处理。
@@ -165,13 +166,13 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
   重试时保留原操作，插入仍按插入执行。替换时在同一事务内先执行所有删除，再插入新行。
   同组替换也按 `batchSize` 分批。应用如果在组键和槽位上建了唯一索引，换位跨批次或拆成单行重试时可能发生唯一键冲突。
 - **INSERT** 使用 JDBC 批处理。开启 `rewriteBatchedStatements=true` 后，驱动可以把插入合并成多行语句。
-- **UPDATE** 只修改已有行的可变列。新增使用 `insert`。缺行会导致整批回滚，写线程逐行重试并将失败记录交给 `DataErrorHandler`。
-  MySQL 8.0.19 及以上版本对 int 或 long 主键使用 [VALUES ROW](https://dev.mysql.com/doc/refman/8.0/en/values.html)
-  按 id 关联更新，每条语句处理 2 到 100 行。单行使用 `UPDATE ... WHERE id = ?`。
-  不支持关联更新时，对单行 SQL 使用 JDBC 批处理。更新数为零或不确定时，在同一事务中核对 id，值未变化也算成功。
-  只核对一个 id 时只绑定一个参数，批次失败后拆成单行处理时也一样。
+- **UPDATE** 使用 `UPDATE ... WHERE id = ?`，即使只改一个字段，也写入已有行的全部非键列。
+  驱动返回更新数为零或不确定时，在同一事务中复用一条固定 SELECT 逐个核对这些 id。值未变化也算成功。
+  缺行会导致整批回滚，写线程逐行重试并将失败记录交给 `DataErrorHandler`。
   只有键字段的实体跳过行编码，直接校验 id 并检查记录是否存在。待写批次可能保留原数组，更新 `byte[]` 时要整体替换。
-- **DELETE** 按单个 id 删除，或用每条最多 100 个 id 的 `IN` 语句分批删除。
+- **DELETE** 将所有 id 用 `DELETE ... WHERE id = ?` 批量删除。
+- 每次更新都会重新编码整个 JSON 列。大背包每轮只改少量物品时，可以用 `GroupRepository` 每件物品保存一行。
+  缓存未命中时仍加载整组。
 - 启动时通常每张表只读取一次索引元数据。更改索引后要重新构建 Mapper。
 - **哪些失败会重试。** 提交前根据 JDBC 异常类型识别连接失败、超时和事务回滚，原批次立即重试一次。
   提交时只有 `SQLTransactionRollbackException` 允许重试。驱动仅返回普通 `SQLException`（如部分只读故障）

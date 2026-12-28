@@ -247,6 +247,8 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   A change set keeps one change per row. A row changed during a write gets a new change.
   Each batch contains at most `batchSize` rows, including replacements (`DELETE_INSERT`). Group keys have no
   effect on batching or retries. A mapper's transaction covers only its own call to write.
+  Assign a fresh id to each new item, including one replacing a deleted item in the same slot.
+  Update ordinary fields on the existing entity without changing its keys.
   To move a row between groups, delete the original and copy its data into a new object for the destination.
   Grouped inserts and deletes share a round boundary across segments, including when the copy retains the same id.
   When a business thread crosses that boundary, it takes only the affected group's changes for the writer.
@@ -292,12 +294,14 @@ These come from the maintainer. Follow them, and ask when a change would bend on
   entity or log base table. Numeric id DEFAULT 0 is only a schema placeholder. Check schema and log partition
   existence through database metadata. Prepare a new log partition outside the write transaction.
   Use JDBC exception types for retries. Only an explicit transaction rollback permits replay after a failed commit.
-  MongoDB group and map keys must be stored explicitly, even when zero. Validate all repository and entity
-  declarations, prepare log writers before entity mappers, then preload. Reject duplicate ids within each loaded
-  group and across a preloaded table. Restore all keys changed by an update callback and reject the change. Buffer sorted
-  sets and writable key sets as lists, and sorted maps as concurrent hash maps. Reject key collisions when filling
-  the constructor's sorted map. MySQL String ids and group keys use
-  utf8mb4_0900_bin. For on-demand groups MySQL and MongoDB
+  In MySQL, prepare one fixed SQL statement per operation and query shape. Batch inserts, updates and deletes
+  with JDBC `executeBatch`. Write all non-key columns on update. Check uncertain or zero counts by individual id.
+  MongoDB requires acknowledged writes. MongoDB group and map keys must be stored explicitly, even when zero.
+  Validate all repository and entity declarations, prepare log writers before entity mappers, then preload.
+  Reject duplicate ids within each loaded group and across a preloaded table. Restore all keys changed by an
+  update callback and reject the change. Buffer sorted sets and writable key sets as lists, and sorted maps as
+  concurrent hash maps. Reject key collisions when filling the constructor's sorted map.
+  MySQL String ids and group keys use utf8mb4_0900_bin. For on-demand groups MySQL and MongoDB
   create a non-unique index on the `@GroupKey` fields alone unless an existing index starts with all those fields.
   Skip group index checks and creation for preloaded types. Keep existing indexes and id checks.
   `@MapKey` is the in-memory lookup key. The application serializes changes to one entity or the same group and map key,

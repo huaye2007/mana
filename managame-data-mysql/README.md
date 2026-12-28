@@ -172,12 +172,14 @@ MysqlEntityMapper mapper = MysqlEntityMapper.builder(dataSource)
 
 ## Reading entities
 
-The mapper prepares SQL once per table. `load` and `loadGroup` each use one SELECT. For a repository marked with
-`@Preload`, `loadTable` reads the whole table at startup with one SELECT. For deletes, id checks and joined
-updates, the mapper builds SQL for 1 through 100 rows at startup. A batch of 133 rows uses the 100-row and
-33-row statements in one transaction. Only actual rows have parameters.
+The mapper prepares one fixed SELECT per table for each kind of lookup. `load` reads by id and `loadGroup`
+reads by group. For a repository marked with `@Preload`, `loadTable` reads the whole table at startup.
 
 ## Writing entities
+
+The mapper prepares one fixed statement each for INSERT, UPDATE and DELETE. Each batch binds one row at
+a time with `addBatch()` and calls `executeBatch()` once per operation. MySQL can still execute one UPDATE
+or DELETE per row, which can reduce throughput for large batches.
 
 - **Each batch runs in one transaction.** A rejected statement rolls back before the writer tries smaller batches.
   Each retry preserves the original operation, including INSERT. If the commit result is unknown, the writer
@@ -187,16 +189,15 @@ updates, the mapper builds SQL for 1 through 100 rows at startup. A batch of 133
   precede all inserts in one transaction. Replacements also respect `batchSize`. An application-defined
   unique index on group and slot can reject a swap split across batches or retried one row at a time.
 - **INSERT** uses a JDBC batch. With `rewriteBatchedStatements=true`, the driver can combine the rows.
-- **UPDATE** changes only mutable columns on existing rows. Use `insert` for new rows. A missing id rolls
-  back the batch. The writer retries each row separately and reports failures to `DataErrorHandler`.
-  MySQL 8.0.19 or later uses a [VALUES ROW](https://dev.mysql.com/doc/refman/8.0/en/values.html) join for
-  batches of 2 to 100 rows with `int` and `long` ids. Single rows use `UPDATE ... WHERE id = ?`.
-  Other id types or servers use the same single-row SQL in a JDBC batch.
-  When the driver reports zero or an uncertain count, the mapper checks the ids in the same transaction.
-  A single id uses one parameter, including when a failed batch is retried one row at a time.
-  Unchanged rows succeed. For key-only types, the mapper validates each id and checks that it exists
-  without encoding a row. Replace saved `byte[]` values as a whole because a pending batch can retain the original array.
-- **DELETE** uses one id or a batch of `IN` statements of up to 100 ids each.
+- **UPDATE** writes every non-key column of an existing row with `UPDATE ... WHERE id = ?` even when only
+  one field changed. When the driver reports zero or an uncertain count, the mapper reuses a single
+  parameterized SELECT to check each such id in the transaction. Unchanged rows succeed. A missing id
+  rolls back the batch. The writer retries each row separately and reports failures to `DataErrorHandler`.
+  Key-only entities skip row encoding and check each id directly. Replace saved `byte[]` values as a whole
+  because a pending batch can retain the original array.
+- **DELETE** batches `DELETE ... WHERE id = ?` for all ids.
+- Each update encodes an entire JSON column. For large inventories with a few changes per round,
+  consider a `GroupRepository` with one row per item. A cold read still loads the whole group.
 - The mapper normally reads index metadata once per table at startup. Rebuild it after changing the indexes.
 - **What is tried again.** JDBC exception types identify connection failures, timeouts and rollbacks.
   Retry once before commit for these failures. At commit only `SQLTransactionRollbackException` permits a retry.

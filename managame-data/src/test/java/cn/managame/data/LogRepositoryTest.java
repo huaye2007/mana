@@ -50,6 +50,27 @@ class LogRepositoryTest {
                 .logQueueCapacity(capacity).flushInterval(Duration.ofMinutes(1)).cacheExpire(Duration.ofMinutes(2)).build();
     }
 
+    record Login(long id) {}
+    static final class Logins extends LogRepository<Login> {}
+
+    @Test
+    void aRejectedLogDoesNotStopTheNextQueueInTheRound() {
+        var saved = new ArrayList<>();
+        LogWriter writer = (type, logs) -> {
+            if (type == ItemLog.class) throw new IllegalArgumentException("bad item log");
+            saved.addAll(logs);
+        };
+        try (var data = GameData.builder().logRepositories(writer, List.of(ItemLogs.class, Logins.class))
+                .flushInterval(Duration.ofHours(1)).errorHandler(reported).build()) {
+            data.repository(ItemLogs.class).insert(new ItemLog(1, 2, 3));
+            data.repository(Logins.class).insert(new Login(1));
+            assertThrows(DataException.class, data::flushLogs);
+            data.flushLogs();
+            assertEquals(List.of(new Login(1)), saved);
+            assertEquals(1, reported.all().size());
+        }
+    }
+
     @Test
     void wrappedUnknownResultsOverrideRetryAndSplit() {
         List<Object> written = new ArrayList<>();

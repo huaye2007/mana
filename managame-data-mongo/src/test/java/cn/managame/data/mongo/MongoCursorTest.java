@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import cn.managame.data.GroupKeys;
 import cn.managame.data.spi.EntityType;
 import com.mongodb.MongoClientSettings;
+import com.mongodb.WriteConcern;
 import com.mongodb.client.FindIterable;
 import com.mongodb.client.ListIndexesIterable;
 import com.mongodb.client.MongoCollection;
@@ -35,6 +36,7 @@ class MongoCursorTest {
             default -> throw new AssertionError(m);
         });
         var database = proxy(MongoDatabase.class, (p, m, args) -> switch (m.getName()) {
+            case "getWriteConcern" -> WriteConcern.ACKNOWLEDGED;
             case "getCollection" -> collection;
             case "getCodecRegistry" -> MongoClientSettings.getDefaultCodecRegistry();
             default -> throw new AssertionError(m);

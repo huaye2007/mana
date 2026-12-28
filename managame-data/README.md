@@ -251,12 +251,16 @@ GameData data = GameData.builder()
 
 Every `flushInterval` (1 second) a round writes what changed since the last one:
 
+- **Give each new item a fresh id.** To replace the item at a slot, delete the old item and insert a new
+  instance with its own id. When only an ordinary field such as quantity changes, update the existing
+  instance with `items.update(owner, slot, Item::addOne)`. Keep the id, group and slot unchanged.
 - **Changes to a row merge into one operation per round**, with its latest state, however often it changed. An insert followed by an update
-  is written as one insert, an insert followed by a delete not at all, and a delete followed by an insert as
-  `DELETE_INSERT`, a replacement. A change that cannot follow the waiting one, such as an update of a deleted row,
+  is written as one insert. An insert followed by a delete cancels out. A delete and an insert with the same id
+  in the same group merge into `DELETE_INSERT`. Different ids produce two separate changes.
+  A change that cannot follow the waiting one, such as an update of a deleted row,
   throws on the calling thread. A row changed while a round is writing it is written again by the next round.
-  An ordinary update during a successful replacement stays an `UPDATE` in the next round. If the replacement
-  was rejected, the next change still needs to replace the old row.
+  An ordinary update recorded during a replacement goes into the next round as an `UPDATE` if the replacement
+  succeeds or a `DELETE_INSERT` if it is definitively rejected.
 - **Types are written in parallel**, each entity type by one of `writeThreads` (4) threads at a time, so the
   changes of a row are written in order. A type's deletes are written first, so a row can take the unique value of one
   deleted in the same round. Changes go to the mapper in batches of `batchSize` (500), one operation per batch.
@@ -411,7 +415,11 @@ Use a transaction per batch or write each row idempotently so a retry is safe. B
 an UPDATE of a missing row. Create new rows with `insert` and assign unique ids in the application.
 For an ordered INSERT, `InsertFailureException` can report a confirmed prefix and provide the original
 encoded documents for retries. On a definite rejection, only unconfirmed rows are tried individually.
-An update recorded meanwhile is written in the next round. `isRetryable` starts from
+An update recorded meanwhile is written in the next round.
+After checking a rejected individual insert, a mapper can use `InsertFailureException(cause, idCheck, retryCheck)`
+to retry just the lookup. `IdCheck.PRESENT` and `FAILED` block subsequent writes to that id, while `ABSENT`
+leaves it usable. The original constructor leaves the check to the writer.
+`isRetryable` starts from
 `RetryableFailures.isRetryable`. It checks general JDBC, network and timeout exceptions, including nested and
 suppressed causes. The database adapters recognize their own error codes and driver exceptions. Custom mappers
 that previously relied on the default to recognize MySQL error numbers or MongoDB exception names must now
@@ -446,7 +454,8 @@ while preparing comes out as it is. A load that fails throws `DataException` (`D
 
 Business threads read, load what is not in memory and record changes; one thread named `game-data` starts the entities'
 rounds and drops expired entries, `game-data-write-N` write the entity types of a round, and `game-data-log` writes the
-logs in rounds of its own. Changes use 64 locks per entity type. If a grouped insert or delete arrives
+logs in rounds of its own. Changes use 64 locks per entity type. A group holds the first pending change directly
+and allocates a map when a second id changes. If a grouped insert or delete arrives
 during collection, the business thread captures only that group's pending changes. The writer scans the
 rest of the segment. No segment lock is held during database I/O.
 

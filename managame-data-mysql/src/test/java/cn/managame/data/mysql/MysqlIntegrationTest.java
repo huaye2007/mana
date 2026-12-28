@@ -480,7 +480,7 @@ class MysqlIntegrationTest {
     }
 
     @Test
-    void updatesLargeAdjacentIdsAndChecksShortTails() throws SQLException {
+    void updatesLargeAdjacentIdsAndDetectsMissingRowsInJdbcBatches() throws SQLException {
         MysqlDataSource source = scratchDatabase();
         long base = 1L << 58;
         var failures = new Fixtures.ReportedFailures();
